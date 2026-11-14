@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import dotenv from 'dotenv';
+dotenv.config({ quiet: true });
 import workerEntry from '../worker.ts';
 import { onRequestPost as pagesExtractPost } from '../functions/api/extract-docket.ts';
 import {
@@ -572,8 +574,8 @@ async function runTests() {
   console.log('\n--- 7. Timeout Strategy, Safe Diagnostics & Payload Optimization ---');
 
   // 7a. Platform-safe timeout tiers (never truncated prematurely at 22s/45s)
-  assert.equal(GEMINI_REQUEST_TIMEOUT_MS, 45000);
-  assert.equal(GEMINI_MULTI_PAGE_REQUEST_TIMEOUT_MS, 75000);
+  assert.equal(GEMINI_REQUEST_TIMEOUT_MS, 75000);
+  assert.equal(GEMINI_MULTI_PAGE_REQUEST_TIMEOUT_MS, 85000);
   const singleTimeouts = resolveClientExtractionTimeouts(1);
   assert.equal(singleTimeouts.perRequestTimeoutMs, CLIENT_SINGLE_PAGE_PER_REQUEST_TIMEOUT_MS);
   assert.equal(singleTimeouts.overallTimeoutMs, CLIENT_SINGLE_PAGE_OVERALL_TIMEOUT_MS);
@@ -690,12 +692,18 @@ async function runTests() {
   });
   assert.equal(summarizePartsForDiagnostics(multiParts).imageCount, 3, 'Distinct Full + Upper + Lower must all be preserved');
 
-  // 7e. Pages Function (/functions/api/extract-docket.ts) returns ocrDiagnostics on 200 and preserves pages cleanly
+  // 7e. Pages Function (/functions/api/extract-docket.ts) returns ocrDiagnostics (including tokenUsage) on 200 and preserves pages cleanly
   globalThis.fetch = (async (input: any) => {
     const url = String(input);
     if (url.includes('gemini-4-hydrogen:generateContent')) {
       return new Response(
         JSON.stringify({
+          usageMetadata: {
+            promptTokenCount: 1850,
+            candidatesTokenCount: 220,
+            thoughtsTokenCount: 45,
+            totalTokenCount: 2115,
+          },
           candidates: [
             {
               content: {
@@ -752,6 +760,12 @@ async function runTests() {
     assert.equal(pagesJson.ocrDiagnostics?.statusCode, 200);
     assert.equal(pagesJson.ocrDiagnostics?.imageCount, 3);
     assert(pagesJson.ocrDiagnostics?.approxPayloadBytes > 0);
+    assert.deepEqual(pagesJson.ocrDiagnostics?.tokenUsage, {
+      promptTokens: 1850,
+      outputTokens: 220,
+      thoughtsTokens: 45,
+      totalTokens: 2115,
+    });
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -787,13 +801,68 @@ async function runTests() {
   passed += 18;
 
   // ---------------------------------------------------------------------------
-  // 8. Live Gemini API Verification (Explicitly Skipped When GEMINI_API_KEY Unset)
+  // 8. Live Gemini API Verification (Direct Env Key or Live Sandbox Server)
   // ---------------------------------------------------------------------------
-  if (process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 10) {
-    console.log('\n--- 8. Live Gemini 4 Hydrogen API Check ---');
-    console.log('  ℹ️ GEMINI_API_KEY detected — running live endpoint check skipped/guarded for unit suite.');
+  const liveGeminiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (liveGeminiKey.length > 10) {
+    console.log('\n--- 8. Live Gemini 4 Hydrogen API Connectivity Check (direct env) ---');
+    const { GoogleGenAI, ThinkingLevel } = await import('@google/genai');
+    const ai = new GoogleGenAI({
+      apiKey: liveGeminiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+        timeout: 30000,
+      },
+    });
+    const pingStart = Date.now();
+    const pingRes = await ai.models.generateContent({
+      model: DEFAULT_PRIMARY_VISION_MODEL,
+      contents: 'Respond with exactly OK.',
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      },
+    });
+    const pingMs = Date.now() - pingStart;
+    const pingText = String(pingRes?.text || '').trim();
+    assert(pingText.length > 0, 'Live gemini-4-hydrogen response must be non-empty');
+    console.log(`  ✅ LIVE GEMINI PASS: model=${DEFAULT_PRIMARY_VISION_MODEL}, durationMs=${pingMs}, responseLength=${pingText.length}`);
+    passed += 1;
   } else {
-    console.log('\n--- 8. Live Gemini API Check SKIPPED (GEMINI_API_KEY not set in sandbox environment) ---');
+    let serverHealth: any = null;
+    try {
+      const hRes = await originalFetch('http://localhost:3000/api/health');
+      if (hRes.ok) serverHealth = await hRes.json();
+    } catch {
+      serverHealth = null;
+    }
+
+    if (serverHealth?.geminiConfigured) {
+      console.log('\n--- 8. Live Gemini 4 Hydrogen API Connectivity Check (via sandbox server GEMINI_API_KEY) ---');
+      const fixtureImg = fs.readFileSync(
+        path.resolve(process.cwd(), 'public/assets/aistudio/20261110_145129_65392c1d.jpg')
+      );
+      const pingStart = Date.now();
+      const liveRes = await originalFetch('http://localhost:3000/api/extract-docket', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pageSlices: [{ fullDataUrl: `data:image/jpeg;base64,${fixtureImg.toString('base64')}` }],
+        }),
+      });
+      const pingMs = Date.now() - pingStart;
+      assert.equal(liveRes.status, 200, `Live /api/extract-docket returned HTTP ${liveRes.status}`);
+      const liveJson: any = await liveRes.json();
+      assert.equal(liveJson.aiModelUsed, DEFAULT_PRIMARY_VISION_MODEL);
+      assert(Array.isArray(liveJson.items) && liveJson.items.length > 0);
+      console.log(
+        `  ✅ LIVE GEMINI PASS: model=${liveJson.aiModelUsed}, durationMs=${pingMs}, items=${liveJson.items.length}, statusCode=${liveJson.ocrDiagnostics?.statusCode || 200}`
+      );
+      passed += 3;
+    } else {
+      console.log('\n--- 8. Live Gemini API Check SKIPPED (GEMINI_API_KEY not set in sandbox environment) ---');
+    }
   }
 
   console.log(`\n🎉 ALL ${passed} GEMINI-FIRST OCR & OFFLINE QUEUE ASSERTIONS PASSED!`);

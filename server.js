@@ -29,6 +29,7 @@ __export(docketOcr_exports, {
   extractDocketWithGeminiVision: () => extractDocketWithGeminiVision,
   extractGciFieldsFromSelectableText: () => extractGciFieldsFromSelectableText,
   extractPartCodeWithGeminiVision: () => extractPartCodeWithGeminiVision,
+  extractTokenUsageFromGeminiResponse: () => extractTokenUsageFromGeminiResponse,
   generateWithRetryAndFallback: () => generateWithRetryAndFallback,
   isGciExcludedNonPartItem: () => isGciExcludedNonPartItem,
   isGciSupplierHint: () => isGciSupplierHint,
@@ -41,6 +42,7 @@ __export(docketOcr_exports, {
   resolveConfiguredVisionModels: () => resolveConfiguredVisionModels,
   resolveGciPageHeaderFields: () => resolveGciPageHeaderFields,
   sanitizeVisionModelIdentifier: () => sanitizeVisionModelIdentifier,
+  sumTokenUsageSummaries: () => sumTokenUsageSummaries,
   summarizePartsForDiagnostics: () => summarizePartsForDiagnostics,
   validateAndParseOcrJsonResponse: () => validateAndParseOcrJsonResponse
 });
@@ -75,6 +77,59 @@ function resolveConfiguredVisionModels(envOverride) {
   return {
     primaryModel,
     fallbackModels: fallbackModels.length > 0 ? fallbackModels : DEFAULT_FALLBACK_VISION_MODELS.filter((m) => m !== primaryModel)
+  };
+}
+function extractTokenUsageFromGeminiResponse(rawResponse) {
+  const um = rawResponse?.usageMetadata;
+  if (!um || typeof um !== "object") return void 0;
+  const promptTokens = typeof um.promptTokenCount === "number" ? um.promptTokenCount : void 0;
+  const outputTokens = typeof um.candidatesTokenCount === "number" ? um.candidatesTokenCount : void 0;
+  const thoughtsTokens = typeof um.thoughtsTokenCount === "number" ? um.thoughtsTokenCount : void 0;
+  const totalTokens = typeof um.totalTokenCount === "number" ? um.totalTokenCount : void 0;
+  if (promptTokens === void 0 && outputTokens === void 0 && thoughtsTokens === void 0 && totalTokens === void 0) {
+    return void 0;
+  }
+  return {
+    ...promptTokens !== void 0 ? { promptTokens } : {},
+    ...outputTokens !== void 0 ? { outputTokens } : {},
+    ...thoughtsTokens !== void 0 ? { thoughtsTokens } : {},
+    ...totalTokens !== void 0 ? { totalTokens } : {}
+  };
+}
+function sumTokenUsageSummaries(entries) {
+  let promptSum = 0;
+  let outputSum = 0;
+  let thoughtsSum = 0;
+  let totalSum = 0;
+  let hasPrompt = false;
+  let hasOutput = false;
+  let hasThoughts = false;
+  let hasTotal = false;
+  for (const e of entries) {
+    if (!e) continue;
+    if (typeof e.promptTokens === "number") {
+      promptSum += e.promptTokens;
+      hasPrompt = true;
+    }
+    if (typeof e.outputTokens === "number") {
+      outputSum += e.outputTokens;
+      hasOutput = true;
+    }
+    if (typeof e.thoughtsTokens === "number") {
+      thoughtsSum += e.thoughtsTokens;
+      hasThoughts = true;
+    }
+    if (typeof e.totalTokens === "number") {
+      totalSum += e.totalTokens;
+      hasTotal = true;
+    }
+  }
+  if (!hasPrompt && !hasOutput && !hasThoughts && !hasTotal) return void 0;
+  return {
+    ...hasPrompt ? { promptTokens: promptSum } : {},
+    ...hasOutput ? { outputTokens: outputSum } : {},
+    ...hasThoughts ? { thoughtsTokens: thoughtsSum } : {},
+    ...hasTotal ? { totalTokens: totalSum } : {}
   };
 }
 function summarizePartsForDiagnostics(parts) {
@@ -789,6 +844,7 @@ async function generateWithRetryAndFallback(ai, ThinkingLevel, parts, systemInst
         const durationMs = Math.max(1, attemptEndMs - attemptStartMs);
         const rawText = (response?.text ?? "").trim();
         const validated = validateAndParseOcrJsonResponse(rawText, mode);
+        const tokenUsage = extractTokenUsageFromGeminiResponse(response);
         attemptDiagnostics.push({
           model: currentModel,
           attempt: retry + 1,
@@ -797,7 +853,8 @@ async function generateWithRetryAndFallback(ai, ThinkingLevel, parts, systemInst
           durationMs,
           statusCode: 200,
           imageCount,
-          approxPayloadBytes
+          approxPayloadBytes,
+          ...tokenUsage ? { tokenUsage } : {}
         });
         logOcrEvent("info", "extraction_succeeded", {
           model: currentModel,
@@ -809,6 +866,7 @@ async function generateWithRetryAndFallback(ai, ThinkingLevel, parts, systemInst
           statusCode: 200,
           imageCount,
           approxPayloadBytes,
+          ...tokenUsage ? { tokenUsage } : {},
           itemsExtracted: Array.isArray(validated?.items) ? validated.items.length : 1
         });
         const diagnostics = {
@@ -819,6 +877,7 @@ async function generateWithRetryAndFallback(ai, ThinkingLevel, parts, systemInst
           statusCode: 200,
           imageCount,
           approxPayloadBytes,
+          ...tokenUsage ? { tokenUsage } : {},
           attempts: attemptDiagnostics
         };
         return {
@@ -1317,7 +1376,7 @@ async function extractDocketWithGeminiVision(base64Images, startItemIndex = 1, p
       headers: {
         "User-Agent": "aistudio-build"
       },
-      timeout: 8e4
+      timeout: 1e5
     }
   });
   const resolvedPayloads = Array.isArray(pageSlices) && pageSlices.length > 0 ? pageSlices : base64Images.map((img) => ({ fullDataUrl: img }));
@@ -1759,6 +1818,9 @@ async function extractDocketWithGeminiVision(base64Images, startItemIndex = 1, p
     });
   }
   const visionEndMs = Date.now();
+  const aggregatedTokenUsage = sumTokenUsageSummaries(
+    batchResponses.map((b) => b.diagnostics?.tokenUsage)
+  );
   const aggregatedDiagnostics = {
     model: modelUsed,
     requestStartedAt: visionStartedAt,
@@ -1767,6 +1829,7 @@ async function extractDocketWithGeminiVision(base64Images, startItemIndex = 1, p
     statusCode: 200,
     imageCount: batchResponses.reduce((sum, b) => sum + (b.diagnostics?.imageCount || 0), 0),
     approxPayloadBytes: batchResponses.reduce((sum, b) => sum + (b.diagnostics?.approxPayloadBytes || 0), 0),
+    ...aggregatedTokenUsage ? { tokenUsage: aggregatedTokenUsage } : {},
     attempts: batchResponses.flatMap((b) => b.diagnostics?.attempts || [])
   };
   const primary = builtDockets[0] || {
@@ -1803,7 +1866,7 @@ async function recoverMissingDocketItems(slicePayload, pageNumber, missingNos, o
       headers: {
         "User-Agent": "aistudio-build"
       },
-      timeout: 45e3
+      timeout: GEMINI_REQUEST_TIMEOUT_MS
     }
   });
   const rawRecovered = await recoverMissingRowsBatch(ai, Type, ThinkingLevel, [
@@ -1897,8 +1960,8 @@ var init_docketOcr = __esm({
   "src/server/docketOcr.ts"() {
     DEFAULT_PRIMARY_VISION_MODEL = "gemini-4-hydrogen";
     DEFAULT_FALLBACK_VISION_MODELS = ["gemini-3.1-flash-lite"];
-    GEMINI_REQUEST_TIMEOUT_MS = 45e3;
-    GEMINI_MULTI_PAGE_REQUEST_TIMEOUT_MS = 75e3;
+    GEMINI_REQUEST_TIMEOUT_MS = 75e3;
+    GEMINI_MULTI_PAGE_REQUEST_TIMEOUT_MS = 85e3;
     MAX_AUTOMATIC_RETRIES = 1;
     INITIAL_BACKOFF_MS = 1800;
     OBSOLETE_PRIMARY_MODELS = /* @__PURE__ */ new Set([
@@ -1925,7 +1988,8 @@ var init_docketOcr = __esm({
       "statusCode",
       "lastStatusCode",
       "providerErrorMessage",
-      "model"
+      "model",
+      "tokenUsage"
     ]);
     modelQuotaCooldownUntil = /* @__PURE__ */ new Map();
     MODEL_COOLDOWN_DURATION_MS = 5 * 60 * 1e3;
@@ -5600,12 +5664,16 @@ async function handlePalletTrackApiRequest(request, db, env) {
       try {
         const ping = await db.prepare("SELECT 1 as alive").first();
         const prov = await service.getProvisionStatus();
+        const hasGeminiKey = Boolean(
+          typeof env?.GEMINI_API_KEY === "string" && env.GEMINI_API_KEY.trim().length > 0 || typeof process !== "undefined" && process.env?.GEMINI_API_KEY?.trim()
+        );
         return jsonResponse({
           status: "ok",
           app: "PartTrack",
           tagline: "Track every part. Every pallet. Every order.",
           database: "Cloudflare D1 (centralised)",
           dbConnected: Boolean(ping),
+          geminiConfigured: hasGeminiKey,
           hasSuperAdmin: prov.hasSuperAdmin,
           hasAdmin: prov.hasAdmin,
           adminCount: prov.adminCount,

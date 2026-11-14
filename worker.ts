@@ -41,6 +41,8 @@ import {
   resolveGciPageHeaderFields,
   appendPagePayloadParts,
   summarizePartsForDiagnostics,
+  extractTokenUsageFromGeminiResponse,
+  TokenUsageSummary,
   OcrAttemptDiagnostics,
   OcrDiagnosticsSummary,
 } from './src/server/docketOcr.ts';
@@ -83,6 +85,7 @@ const SAFE_WORKER_LOG_KEYS = new Set([
   'statusCode',
   'providerErrorMessage',
   'model',
+  'tokenUsage',
 ]);
 
 function logWorkerOcrEvent(level: 'info' | 'warn' | 'error', event: string, meta: Record<string, unknown> = {}) {
@@ -135,7 +138,7 @@ async function callGeminiRestSingleAttempt(
   parts: Array<Record<string, unknown>>,
   responseSchema: Record<string, unknown>,
   timeoutMs: number = GEMINI_REQUEST_TIMEOUT_MS
-): Promise<{ text: string; statusCode: number }> {
+): Promise<{ text: string; statusCode: number; tokenUsage?: TokenUsageSummary }> {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
 
   const generationConfig: Record<string, unknown> = {
@@ -199,7 +202,8 @@ async function callGeminiRestSingleAttempt(
     emptyErr.status = response.status || 502;
     throw emptyErr;
   }
-  return { text, statusCode: response.status || 200 };
+  const tokenUsage = extractTokenUsageFromGeminiResponse(result);
+  return { text, statusCode: response.status || 200, ...(tokenUsage ? { tokenUsage } : {}) };
 }
 
 async function callGeminiRestWithRetryAndFallback(
@@ -262,7 +266,7 @@ async function callGeminiRestWithRetryAndFallback(
       const attemptStartMs = Date.now();
       const requestStartedAt = new Date(attemptStartMs).toISOString();
       try {
-        const { text: rawJsonText, statusCode } = await callGeminiRestSingleAttempt(
+        const { text: rawJsonText, statusCode, tokenUsage } = await callGeminiRestSingleAttempt(
           apiKey,
           model,
           systemInstruction,
@@ -284,6 +288,7 @@ async function callGeminiRestWithRetryAndFallback(
           statusCode,
           imageCount,
           approxPayloadBytes,
+          ...(tokenUsage ? { tokenUsage } : {}),
         });
 
         logWorkerOcrEvent('info', 'extraction_succeeded', {
@@ -296,6 +301,7 @@ async function callGeminiRestWithRetryAndFallback(
           statusCode,
           imageCount,
           approxPayloadBytes,
+          ...(tokenUsage ? { tokenUsage } : {}),
           itemsExtracted: Array.isArray(parsed?.items) ? parsed.items.length : 1,
         });
 
@@ -307,6 +313,7 @@ async function callGeminiRestWithRetryAndFallback(
           statusCode,
           imageCount,
           approxPayloadBytes,
+          ...(tokenUsage ? { tokenUsage } : {}),
           attempts: attemptDiagnostics,
         };
 
@@ -527,8 +534,7 @@ async function handleExtractDocket(request: Request, env: Env): Promise<Response
 
   const responseSchema = buildRestDocketResponseSchema();
 
-  const workerTimeoutMs =
-    totalPages > 1 ? GEMINI_MULTI_PAGE_REQUEST_TIMEOUT_MS : GEMINI_REQUEST_TIMEOUT_MS;
+  const workerTimeoutMs = GEMINI_REQUEST_TIMEOUT_MS;
 
   const { parsed, modelUsed, fallbackUsed, retryAttempts, diagnostics } =
     await callGeminiRestWithRetryAndFallback(
@@ -539,7 +545,7 @@ async function handleExtractDocket(request: Request, env: Env): Promise<Response
       responseSchema,
       'batch',
       workerTimeoutMs,
-      totalPages > 1 ? 85000 : 80000
+      GEMINI_MULTI_PAGE_REQUEST_TIMEOUT_MS
     );
 
   const rawItems: any[] = Array.isArray(parsed.items) ? parsed.items : [];

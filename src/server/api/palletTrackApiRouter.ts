@@ -138,12 +138,17 @@ export async function handlePalletTrackApiRequest(
       try {
         const ping = await db.prepare('SELECT 1 as alive').first();
         const prov = await service.getProvisionStatus();
+        const hasGeminiKey = Boolean(
+          (typeof env?.GEMINI_API_KEY === 'string' && env.GEMINI_API_KEY.trim().length > 0) ||
+            (typeof process !== 'undefined' && process.env?.GEMINI_API_KEY?.trim())
+        );
         return jsonResponse({
           status: 'ok',
           app: 'PartTrack',
           tagline: 'Track every part. Every pallet. Every order.',
           database: 'Cloudflare D1 (centralised)',
           dbConnected: Boolean(ping),
+          geminiConfigured: hasGeminiKey,
           hasSuperAdmin: prov.hasSuperAdmin,
           hasAdmin: prov.hasAdmin,
           adminCount: prov.adminCount,

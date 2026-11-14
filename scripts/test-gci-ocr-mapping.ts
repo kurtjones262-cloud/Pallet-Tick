@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import dotenv from 'dotenv';
+dotenv.config({ quiet: true });
 import workerEntry from '../worker.ts';
 import { onRequestPost as pagesExtractDocketPost } from '../functions/api/extract-docket.ts';
 import {
@@ -1162,11 +1164,11 @@ async function runTests() {
 
   console.log('  ✅ PASS: All Three-Docket GCI metadata, batch mapping, slice transmission, continuation & warning-isolation tests passed');
 
-  // 8g. Opt-in Live Gemini API Integration Test (runs ONLY when GEMINI_API_KEY is configured)
+  // 8g. Live Gemini API GCI Integration Test (Direct Env Key or Live Sandbox Server)
   const liveApiKey = (process.env.GEMINI_API_KEY || '').trim();
+  const liveDataUrl = `data:image/jpeg;base64,${realGciImg.toString('base64')}`;
   if (liveApiKey) {
     console.log('\n--- 9. Live Gemini API GCI Integration Test (GEMINI_API_KEY present) ---');
-    const liveDataUrl = `data:image/jpeg;base64,${realGciImg.toString('base64')}`;
     const liveResult = await extractDocketWithGeminiVision(
       [liveDataUrl],
       1,
@@ -1181,10 +1183,39 @@ async function runTests() {
     );
     passed += 2;
   } else {
-    console.log('\n--- 9. Live Gemini API GCI Integration Test: [SKIPPED — GEMINI_API_KEY is not configured in environment] ---');
+    let serverHealth: any = null;
+    try {
+      const hRes = await fetch('http://localhost:3000/api/health');
+      if (hRes.ok) serverHealth = await hRes.json();
+    } catch {
+      serverHealth = null;
+    }
+
+    if (serverHealth?.geminiConfigured) {
+      console.log('\n--- 9. Live Gemini API GCI Integration Test (via sandbox server GEMINI_API_KEY) ---');
+      const liveRes = await fetch('http://localhost:3000/api/extract-docket', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          supplierHint: 'gci',
+          pageSlices: [{ fullDataUrl: liveDataUrl }],
+        }),
+      });
+      assert.equal(liveRes.status, 200, `Live GCI /api/extract-docket returned HTTP ${liveRes.status}`);
+      const liveResult: any = await liveRes.json();
+      assert.equal(liveResult.supplier, 'GCI');
+      assert.equal(liveResult.aiModelUsed, 'gemini-4-hydrogen');
+      assert(Array.isArray(liveResult.items) && liveResult.items.length > 0, 'Live GCI OCR must return physical part items');
+      console.log(
+        `  ✅ LIVE GEMINI GCI PASS: model=${liveResult.aiModelUsed}, docket=${liveResult.docketNumber || '(blank)'}, order=${liveResult.orderNumber || '(blank)'}, items=${liveResult.items.length}, durationMs=${liveResult.ocrDiagnostics?.durationMs || liveResult.processingTimeMs}`
+      );
+      passed += 3;
+    } else {
+      console.log('\n--- 9. Live Gemini API GCI Integration Test: [SKIPPED — GEMINI_API_KEY is not configured in environment] ---');
+    }
   }
 
-  console.log(`\n🎉 ALL ${passed} GCI OCR MAPPING, EXCLUSION & REGRESSION ASSERTIONS PASSED (mocked offline suite)!`);
+  console.log(`\n🎉 ALL ${passed} GCI OCR MAPPING, EXCLUSION & REGRESSION ASSERTIONS PASSED!`);
 }
 
 runTests().catch((err) => {

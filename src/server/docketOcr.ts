@@ -91,6 +91,13 @@ export interface ExtractedDocketResult {
   ocrDiagnostics?: OcrDiagnosticsSummary;
 }
 
+export interface TokenUsageSummary {
+  promptTokens?: number;
+  outputTokens?: number;
+  thoughtsTokens?: number;
+  totalTokens?: number;
+}
+
 export interface OcrAttemptDiagnostics {
   model: string;
   attempt: number;
@@ -101,6 +108,7 @@ export interface OcrAttemptDiagnostics {
   providerErrorMessage?: string;
   imageCount: number;
   approxPayloadBytes: number;
+  tokenUsage?: TokenUsageSummary;
 }
 
 export interface OcrDiagnosticsSummary {
@@ -112,14 +120,15 @@ export interface OcrDiagnosticsSummary {
   providerErrorMessage?: string;
   imageCount: number;
   approxPayloadBytes: number;
+  tokenUsage?: TokenUsageSummary;
   attempts?: OcrAttemptDiagnostics[];
 }
 
 export const DEFAULT_PRIMARY_VISION_MODEL = 'gemini-4-hydrogen';
 export const DEFAULT_FALLBACK_VISION_MODELS = ['gemini-3.1-flash-lite'] as const;
 
-export const GEMINI_REQUEST_TIMEOUT_MS = 45000;
-export const GEMINI_MULTI_PAGE_REQUEST_TIMEOUT_MS = 75000;
+export const GEMINI_REQUEST_TIMEOUT_MS = 75000;
+export const GEMINI_MULTI_PAGE_REQUEST_TIMEOUT_MS = 85000;
 export const MAX_AUTOMATIC_RETRIES = 1;
 export const INITIAL_BACKOFF_MS = 1800;
 
@@ -210,7 +219,72 @@ const SAFE_DIAGNOSTIC_LOG_KEYS = new Set([
   'lastStatusCode',
   'providerErrorMessage',
   'model',
+  'tokenUsage',
 ]);
+
+export function extractTokenUsageFromGeminiResponse(rawResponse: any): TokenUsageSummary | undefined {
+  const um = rawResponse?.usageMetadata;
+  if (!um || typeof um !== 'object') return undefined;
+  const promptTokens = typeof um.promptTokenCount === 'number' ? um.promptTokenCount : undefined;
+  const outputTokens = typeof um.candidatesTokenCount === 'number' ? um.candidatesTokenCount : undefined;
+  const thoughtsTokens = typeof um.thoughtsTokenCount === 'number' ? um.thoughtsTokenCount : undefined;
+  const totalTokens = typeof um.totalTokenCount === 'number' ? um.totalTokenCount : undefined;
+  if (
+    promptTokens === undefined &&
+    outputTokens === undefined &&
+    thoughtsTokens === undefined &&
+    totalTokens === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    ...(promptTokens !== undefined ? { promptTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(thoughtsTokens !== undefined ? { thoughtsTokens } : {}),
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+  };
+}
+
+export function sumTokenUsageSummaries(
+  entries: Array<TokenUsageSummary | undefined>
+): TokenUsageSummary | undefined {
+  let promptSum = 0;
+  let outputSum = 0;
+  let thoughtsSum = 0;
+  let totalSum = 0;
+  let hasPrompt = false;
+  let hasOutput = false;
+  let hasThoughts = false;
+  let hasTotal = false;
+
+  for (const e of entries) {
+    if (!e) continue;
+    if (typeof e.promptTokens === 'number') {
+      promptSum += e.promptTokens;
+      hasPrompt = true;
+    }
+    if (typeof e.outputTokens === 'number') {
+      outputSum += e.outputTokens;
+      hasOutput = true;
+    }
+    if (typeof e.thoughtsTokens === 'number') {
+      thoughtsSum += e.thoughtsTokens;
+      hasThoughts = true;
+    }
+    if (typeof e.totalTokens === 'number') {
+      totalSum += e.totalTokens;
+      hasTotal = true;
+    }
+  }
+
+  if (!hasPrompt && !hasOutput && !hasThoughts && !hasTotal) return undefined;
+  return {
+    ...(hasPrompt ? { promptTokens: promptSum } : {}),
+    ...(hasOutput ? { outputTokens: outputSum } : {}),
+    ...(hasThoughts ? { thoughtsTokens: thoughtsSum } : {}),
+    ...(hasTotal ? { totalTokens: totalSum } : {}),
+  };
+}
 
 /**
  * Safely computes image count and approximate wire payload size from Gemini request parts
@@ -1267,7 +1341,7 @@ export function buildRestDocketResponseSchema(): Record<string, unknown> {
 
 /**
  * Executes a Gemini generateContent call with:
- * 1. Per-request 45s AbortController timeout (configurable via requestTimeoutMs)
+ * 1. Per-request 75s single-page / 85s multi-page AbortController timeout (configurable via requestTimeoutMs)
  * 2. At most 1 automatic retry for transient HTTP 503/502 or rate-limit errors
  * 3. Immediate fast failover on 404 invalid model, daily quota exhaustion, or timeout
  * 4. Immediate abort on 401/403 authentication or 400 malformed request errors
@@ -1359,6 +1433,7 @@ export async function generateWithRetryAndFallback(
 
         const rawText = (response?.text ?? '').trim();
         const validated = validateAndParseOcrJsonResponse(rawText, mode);
+        const tokenUsage = extractTokenUsageFromGeminiResponse(response);
 
         attemptDiagnostics.push({
           model: currentModel,
@@ -1369,6 +1444,7 @@ export async function generateWithRetryAndFallback(
           statusCode: 200,
           imageCount,
           approxPayloadBytes,
+          ...(tokenUsage ? { tokenUsage } : {}),
         });
 
         logOcrEvent('info', 'extraction_succeeded', {
@@ -1381,6 +1457,7 @@ export async function generateWithRetryAndFallback(
           statusCode: 200,
           imageCount,
           approxPayloadBytes,
+          ...(tokenUsage ? { tokenUsage } : {}),
           itemsExtracted: Array.isArray(validated?.items) ? validated.items.length : 1,
         });
 
@@ -1392,6 +1469,7 @@ export async function generateWithRetryAndFallback(
           statusCode: 200,
           imageCount,
           approxPayloadBytes,
+          ...(tokenUsage ? { tokenUsage } : {}),
           attempts: attemptDiagnostics,
         };
 
@@ -2014,7 +2092,7 @@ export async function extractDocketWithGeminiVision(
       headers: {
         'User-Agent': 'aistudio-build',
       },
-      timeout: 80000,
+      timeout: 100000,
     },
   });
 
@@ -2573,6 +2651,9 @@ export async function extractDocketWithGeminiVision(
   }
 
   const visionEndMs = Date.now();
+  const aggregatedTokenUsage = sumTokenUsageSummaries(
+    batchResponses.map((b) => b.diagnostics?.tokenUsage)
+  );
   const aggregatedDiagnostics: OcrDiagnosticsSummary = {
     model: modelUsed,
     requestStartedAt: visionStartedAt,
@@ -2581,6 +2662,7 @@ export async function extractDocketWithGeminiVision(
     statusCode: 200,
     imageCount: batchResponses.reduce((sum, b) => sum + (b.diagnostics?.imageCount || 0), 0),
     approxPayloadBytes: batchResponses.reduce((sum, b) => sum + (b.diagnostics?.approxPayloadBytes || 0), 0),
+    ...(aggregatedTokenUsage ? { tokenUsage: aggregatedTokenUsage } : {}),
     attempts: batchResponses.flatMap((b) => b.diagnostics?.attempts || []),
   };
 
@@ -2630,7 +2712,7 @@ export async function recoverMissingDocketItems(
       headers: {
         'User-Agent': 'aistudio-build',
       },
-      timeout: 45000,
+      timeout: GEMINI_REQUEST_TIMEOUT_MS,
     },
   });
 

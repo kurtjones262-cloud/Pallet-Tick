@@ -3,7 +3,7 @@
  *
  * Secure server-side Gemini AI Vision invoice & docket extraction with:
  * - Primary model: gemini-4-hydrogen (ThinkingLevel LOW), secondary fallback: gemini-3.1-flash-lite
- * - Per-request 45s AbortController timeout, max 1 retry on transient 503/502/429 errors
+ * - Per-request 75s AbortController timeout (85s multi-page budget), max 1 retry on transient 503/502/429 errors
  * - Fast failover on 404 invalid model, daily quota exhaustion, or timeout; immediate abort on 401/403/400
  * - Multi-docket segmentation via pageHeaders & startsNewDocket
  * - Rich structured item fields (rev, unit, originalText, confidence, validationWarnings)
@@ -26,6 +26,8 @@ import {
   buildDocketExtractionPrompt,
   buildRestDocketResponseSchema,
   summarizePartsForDiagnostics,
+  extractTokenUsageFromGeminiResponse,
+  TokenUsageSummary,
   OcrAttemptDiagnostics,
   OcrDiagnosticsSummary,
 } from '../../src/server/docketOcr.ts';
@@ -68,6 +70,7 @@ const SAFE_PAGES_LOG_KEYS = new Set([
   'statusCode',
   'providerErrorMessage',
   'model',
+  'tokenUsage',
 ]);
 
 function logPagesOcrEvent(level: 'info' | 'warn' | 'error', event: string, meta: Record<string, unknown> = {}) {
@@ -334,7 +337,7 @@ async function callGeminiRestSingleAttempt(
   parts: Array<Record<string, unknown>>,
   responseSchema: Record<string, unknown>,
   timeoutMs: number = GEMINI_REQUEST_TIMEOUT_MS
-): Promise<{ text: string; statusCode: number }> {
+): Promise<{ text: string; statusCode: number; tokenUsage?: TokenUsageSummary }> {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
 
   const generationConfig: Record<string, unknown> = {
@@ -393,7 +396,8 @@ async function callGeminiRestSingleAttempt(
     emptyErr.status = response.status || 502;
     throw emptyErr;
   }
-  return { text, statusCode: response.status || 200 };
+  const tokenUsage = extractTokenUsageFromGeminiResponse(result);
+  return { text, statusCode: response.status || 200, ...(tokenUsage ? { tokenUsage } : {}) };
 }
 
 export const onRequestOptions = async (): Promise<Response> => {
@@ -492,9 +496,8 @@ export const onRequestPost = async (context: EventContext): Promise<Response> =>
     const attemptDiagnostics: OcrAttemptDiagnostics[] = [];
     let finalDiagnostics: OcrDiagnosticsSummary | undefined;
 
-    const pagesTimeoutMs =
-      totalPages > 1 ? GEMINI_MULTI_PAGE_REQUEST_TIMEOUT_MS : GEMINI_REQUEST_TIMEOUT_MS;
-    const maxTotalBudgetMs = totalPages > 1 ? 85000 : 80000;
+    const pagesTimeoutMs = GEMINI_REQUEST_TIMEOUT_MS;
+    const maxTotalBudgetMs = GEMINI_MULTI_PAGE_REQUEST_TIMEOUT_MS;
 
     let parsed: any = null;
     let lastError: any = null;
@@ -527,7 +530,7 @@ export const onRequestPost = async (context: EventContext): Promise<Response> =>
         const attemptStartMs = Date.now();
         const requestStartedAt = new Date(attemptStartMs).toISOString();
         try {
-          const { text: rawJsonText, statusCode } = await callGeminiRestSingleAttempt(
+          const { text: rawJsonText, statusCode, tokenUsage } = await callGeminiRestSingleAttempt(
             apiKey,
             model,
             systemInstruction,
@@ -551,6 +554,7 @@ export const onRequestPost = async (context: EventContext): Promise<Response> =>
             statusCode,
             imageCount,
             approxPayloadBytes,
+            ...(tokenUsage ? { tokenUsage } : {}),
           });
           finalDiagnostics = {
             model,
@@ -560,6 +564,7 @@ export const onRequestPost = async (context: EventContext): Promise<Response> =>
             statusCode,
             imageCount,
             approxPayloadBytes,
+            ...(tokenUsage ? { tokenUsage } : {}),
             attempts: attemptDiagnostics,
           };
 
@@ -573,6 +578,7 @@ export const onRequestPost = async (context: EventContext): Promise<Response> =>
             statusCode,
             imageCount,
             approxPayloadBytes,
+            ...(tokenUsage ? { tokenUsage } : {}),
             itemsExtracted: parsed.items.length,
           });
           break;

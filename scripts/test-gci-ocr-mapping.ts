@@ -39,6 +39,19 @@ function geminiJsonResponse(payload: Record<string, unknown>) {
   );
 }
 
+function perPageGeminiFetch(perPagePayloads: Record<number, Record<string, unknown>>): typeof fetch {
+  return (async (_input: any, init?: RequestInit) => {
+    const body = init?.body ? JSON.parse(String(init.body)) : {};
+    const allText = (body?.contents?.[0]?.parts || [])
+      .map((p: any) => p.text || '')
+      .join('\n');
+    const match = allText.match(/Examine Page (\d+)/i) || allText.match(/Page (\d+)\s*\(/i);
+    const pageNum = match ? parseInt(match[1], 10) : 1;
+    const payload = perPagePayloads[pageNum] ?? perPagePayloads[1] ?? { pageHeaders: [], items: [] };
+    return geminiJsonResponse(payload);
+  }) as typeof fetch;
+}
+
 async function runTests() {
   console.log('==================================================================');
   console.log('🧪 PARTTRACK — GCI-SPECIFIC OCR FIELD MAPPING & REGRESSION TESTS');
@@ -200,19 +213,26 @@ async function runTests() {
     assert.equal(singleJson.items[0].revision, 'C');
 
     // 3b. Multi-docket GCI upload (P1 + P2 continuation share Job No 194322 / PO 72018; P3 has Job No 194500 / PO 72105)
-    globalThis.fetch = (async () =>
-      geminiJsonResponse({
+    globalThis.fetch = perPageGeminiFetch({
+      1: {
         pageHeaders: [
           { page: 1, docketNumber: '72018', jobNumber: '194322', orderNumber: '72018', deliveryDate: '12/11/2026', startsNewDocket: false },
+        ],
+        items: [{ page: 1, no: '1', part: 'GCI-P1-A', desc: 'Plate A', rev: 'A', qty: 5 }],
+      },
+      2: {
+        pageHeaders: [
           { page: 2, docketNumber: '', jobNumber: '', orderNumber: '', deliveryDate: '', startsNewDocket: false },
+        ],
+        items: [{ page: 2, no: '2', part: 'GCI-P2-B', desc: 'Plate B', rev: 'B', qty: 3 }],
+      },
+      3: {
+        pageHeaders: [
           { page: 3, docketNumber: '72105', jobNumber: '194500', orderNumber: '72105', deliveryDate: '14/11/2026', startsNewDocket: true },
         ],
-        items: [
-          { page: 1, no: '1', part: 'GCI-P1-A', desc: 'Plate A', rev: 'A', qty: 5 },
-          { page: 2, no: '2', part: 'GCI-P2-B', desc: 'Plate B', rev: 'B', qty: 3 },
-          { page: 3, no: '1', part: 'GCI-P3-C', desc: 'Bracket C', rev: '01', qty: 12 },
-        ],
-      })) as typeof fetch;
+        items: [{ page: 3, no: '1', part: 'GCI-P3-C', desc: 'Bracket C', rev: '01', qty: 12 }],
+      },
+    });
 
     const multiRes = await workerEntry.fetch(
       new Request('http://localhost:3000/api/extract-docket', {
@@ -321,17 +341,20 @@ async function runTests() {
     // 4. Cloudflare Pages Function (functions/api/extract-docket.ts)
     // -------------------------------------------------------------------------
     console.log('\n--- 4. Cloudflare Pages Function /api/extract-docket GCI Verification ---');
-    globalThis.fetch = (async () =>
-      geminiJsonResponse({
+    globalThis.fetch = perPageGeminiFetch({
+      1: {
         pageHeaders: [
           { page: 1, docketNumber: '72018', jobNumber: '194322', orderNumber: '72018', deliveryDate: '12/11/2026' },
+        ],
+        items: [{ page: 1, no: '1', part: 'GCI-PG-1', desc: 'Bracket 1', qty: 2 }],
+      },
+      2: {
+        pageHeaders: [
           { page: 2, docketNumber: '', jobNumber: '', orderNumber: '72999', deliveryDate: '13/11/2026', startsNewDocket: true },
         ],
-        items: [
-          { page: 1, no: '1', part: 'GCI-PG-1', desc: 'Bracket 1', qty: 2 },
-          { page: 2, no: '1', part: 'GCI-PG-2', desc: 'Bracket 2', qty: 6 },
-        ],
-      })) as typeof fetch;
+        items: [{ page: 2, no: '1', part: 'GCI-PG-2', desc: 'Bracket 2', qty: 6 }],
+      },
+    });
 
     const pagesRes = await pagesExtractDocketPost({
       request: new Request('https://parttrack.pages.dev/api/extract-docket', {
@@ -615,22 +638,29 @@ async function runTests() {
     passed += 16;
 
     // Scenario 7.5: Multiple GCI dockets in one PDF containing CUSTOMER-LABELS and DELIVERY_EXCL
-    globalThis.fetch = (async () =>
-      geminiJsonResponse({
+    globalThis.fetch = perPageGeminiFetch({
+      1: {
         pageHeaders: [
           { page: 1, docketNumber: '72018', jobNumber: '194322', orderNumber: '72018', deliveryDate: '12/11/2026', startsNewDocket: false },
-          { page: 2, docketNumber: '72019', jobNumber: '194346', orderNumber: '72019', deliveryDate: '09/11/2026', startsNewDocket: true },
         ],
         items: [
           { page: 1, no: '1', part: '1YY8231', desc: '1YY8231 - TAPPED', rev: 'A', qty: 10 },
           { page: 1, no: '2', part: 'CUSTOMER-LABELS', desc: 'CUSTOMER LABELS', rev: 'A', qty: 1 },
           { page: 1, no: '3', part: 'DELIVERY_EXCL', desc: 'CUSTOMERS TRANSPORT', rev: '0', qty: 1 },
+        ],
+      },
+      2: {
+        pageHeaders: [
+          { page: 2, docketNumber: '72019', jobNumber: '194346', orderNumber: '72019', deliveryDate: '09/11/2026', startsNewDocket: true },
+        ],
+        items: [
           { page: 2, no: '1', part: 'J160799102', desc: 'J160799102', rev: '0', qty: 1 },
           { page: 2, no: '2', part: 'J160799103', desc: 'J160799103', rev: '0', qty: 1 },
           { page: 2, no: '3', part: 'CUSTOMER LABELS', desc: 'CUSTOMER LABELS', rev: 'A', qty: 1 },
           { page: 2, no: '4', part: 'DELIVERY EXCL', desc: 'CUSTOMERS TRANSPORT', rev: '0', qty: 1 },
         ],
-      })) as typeof fetch;
+      },
+    });
 
     const scen5MultiRes = await workerEntry.fetch(
       new Request('http://localhost:3000/api/extract-docket', {
@@ -981,21 +1011,26 @@ async function runTests() {
       },
     ];
 
-    globalThis.fetch = (async () =>
-      geminiJsonResponse({
-        // Worst case: Gemini puts 72018 top-level and omits pageHeaders on P2 & P3!
+    globalThis.fetch = perPageGeminiFetch({
+      1: {
+        // Worst case: Gemini puts 72018 top-level and omits jobNumber; rescued via selectable text!
         docketNumber: '72018',
         orderNumber: '72018',
         deliveryDate: '12/11/2026',
         pageHeaders: [
           { page: 1, docketNumber: '72018', jobNumber: '', orderNumber: '72018', deliveryDate: '12/11/2026' },
         ],
-        items: [
-          { page: 1, no: '1', part: 'PART-D1', desc: 'Part 1', qty: 2 },
-          { page: 2, no: '1', part: 'PART-D2', desc: 'Part 2', qty: 3 },
-          { page: 3, no: '1', part: 'PART-D3', desc: 'Part 3', qty: 5 },
-        ],
-      })) as typeof fetch;
+        items: [{ page: 1, no: '1', part: 'PART-D1', desc: 'Part 1', qty: 2 }],
+      },
+      2: {
+        pageHeaders: [],
+        items: [{ page: 2, no: '1', part: 'PART-D2', desc: 'Part 2', qty: 3 }],
+      },
+      3: {
+        pageHeaders: [],
+        items: [{ page: 3, no: '1', part: 'PART-D3', desc: 'Part 3', qty: 5 }],
+      },
+    });
 
     const workerThreeRes = await workerEntry.fetch(
       new Request('http://localhost:3000/api/extract-docket', {
@@ -1053,19 +1088,26 @@ async function runTests() {
 
     // 8f. Per-docket warning isolation + genuine continuation page check
     // Scenario A: Docket 1 (194322) valid, Docket 2 (order 72046) genuinely missing Job No, Docket 3 (194459) valid
-    globalThis.fetch = (async () =>
-      geminiJsonResponse({
+    globalThis.fetch = perPageGeminiFetch({
+      1: {
         pageHeaders: [
           { page: 1, docketNumber: '194322', jobNumber: '194322', orderNumber: '72018', deliveryDate: '12/11/2026', startsNewDocket: true },
+        ],
+        items: [{ page: 1, no: '1', part: 'PART-A', desc: 'Part A', qty: 1 }],
+      },
+      2: {
+        pageHeaders: [
           { page: 2, docketNumber: '72046', jobNumber: '', orderNumber: '72046', deliveryDate: '13/11/2026', startsNewDocket: true },
+        ],
+        items: [{ page: 2, no: '1', part: 'PART-B', desc: 'Part B', qty: 1 }],
+      },
+      3: {
+        pageHeaders: [
           { page: 3, docketNumber: '194459', jobNumber: '194459', orderNumber: '72047', deliveryDate: '14/11/2026', startsNewDocket: true },
         ],
-        items: [
-          { page: 1, no: '1', part: 'PART-A', desc: 'Part A', qty: 1 },
-          { page: 2, no: '1', part: 'PART-B', desc: 'Part B', qty: 1 },
-          { page: 3, no: '1', part: 'PART-C', desc: 'Part C', qty: 1 },
-        ],
-      })) as typeof fetch;
+        items: [{ page: 3, no: '1', part: 'PART-C', desc: 'Part C', qty: 1 }],
+      },
+    });
 
     const isolatedWorkerRes = await workerEntry.fetch(
       new Request('http://localhost:3000/api/extract-docket', {
@@ -1121,20 +1163,27 @@ async function runTests() {
     passed += 20;
 
     // Scenario B: Genuine 2-page GCI continuation docket (Page 2 has no header, rows 4-5 continue Page 1 rows 1-3)
-    globalThis.fetch = (async () =>
-      geminiJsonResponse({
+    globalThis.fetch = perPageGeminiFetch({
+      1: {
         pageHeaders: [
           { page: 1, docketNumber: '194322', jobNumber: '194322', orderNumber: '72018', deliveryDate: '12/11/2026', startsNewDocket: false },
-          { page: 2, docketNumber: '', jobNumber: '', orderNumber: '', deliveryDate: '', startsNewDocket: false },
         ],
         items: [
           { page: 1, no: '1', part: 'P-1', desc: 'Part 1', qty: 1 },
           { page: 1, no: '2', part: 'P-2', desc: 'Part 2', qty: 1 },
           { page: 1, no: '3', part: 'P-3', desc: 'Part 3', qty: 1 },
+        ],
+      },
+      2: {
+        pageHeaders: [
+          { page: 2, docketNumber: '', jobNumber: '', orderNumber: '', deliveryDate: '', startsNewDocket: false },
+        ],
+        items: [
           { page: 2, no: '4', part: 'P-4', desc: 'Part 4', qty: 2 },
           { page: 2, no: '5', part: 'P-5', desc: 'Part 5', qty: 3 },
         ],
-      })) as typeof fetch;
+      },
+    });
 
     const contRes = await pagesExtractDocketPost({
       request: new Request('https://parttrack.pages.dev/api/extract-docket', {

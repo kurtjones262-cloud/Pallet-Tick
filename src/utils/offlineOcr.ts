@@ -3,6 +3,7 @@ import {
   ExtractedDocketItem,
   ExtractedDocketResult,
   PageSlicePayload,
+  formatExtractionEngineLabel,
 } from '../server/docketOcr';
 import { SupplierRuleId } from '../types/delivery';
 import { getAuthToken } from '../services/palletTrackApi';
@@ -846,9 +847,20 @@ export async function executeGeminiDocketExtraction(
       }
 
       const elapsedMs = Math.max(1, Math.round(performance.now() - startMs));
-      const resolvedModelName = normalizedResult.aiModelUsed || DEFAULT_PRIMARY_VISION_MODEL;
+      const resolvedModelName =
+        normalizedResult.aiModelUsed ||
+        rawJson?.ocrDiagnostics?.model ||
+        DEFAULT_PRIMARY_VISION_MODEL;
+      const resolvedFallbackUsed = Boolean(
+        normalizedResult.fallbackUsed ?? rawJson?.ocrDiagnostics?.fallbackUsed
+      );
+      const resolvedEngineLabel =
+        normalizedResult.extractionEngineLabel ||
+        formatExtractionEngineLabel(resolvedModelName, resolvedFallbackUsed);
       const mergedDiagnostics = rawJson?.ocrDiagnostics || {
+        configuredPrimaryModel: DEFAULT_PRIMARY_VISION_MODEL,
         model: resolvedModelName,
+        fallbackUsed: resolvedFallbackUsed,
         requestStartedAt: lastClientStartedAt,
         requestCompletedAt: lastClientCompletedAt,
         durationMs: lastClientDurationMs || elapsedMs,
@@ -858,7 +870,10 @@ export async function executeGeminiDocketExtraction(
       };
 
       console.info('[PartTrack OCR] request_succeeded', {
+        configuredPrimaryModel:
+          mergedDiagnostics.configuredPrimaryModel || DEFAULT_PRIMARY_VISION_MODEL,
         model: resolvedModelName,
+        fallbackUsed: resolvedFallbackUsed,
         totalPages,
         imageCount: mergedDiagnostics.imageCount ?? clientWireImageCount,
         approxPayloadBytes: mergedDiagnostics.approxPayloadBytes ?? approxPayloadBytes,
@@ -872,10 +887,8 @@ export async function executeGeminiDocketExtraction(
         ...normalizedResult,
         aiModelUsed: resolvedModelName,
         extractionMethod: 'gemini-vision',
-        extractionEngineLabel:
-          normalizedResult.extractionEngineLabel ||
-          `Gemini Vision (${resolvedModelName})`,
-        fallbackUsed: Boolean(normalizedResult.fallbackUsed),
+        extractionEngineLabel: resolvedEngineLabel,
+        fallbackUsed: resolvedFallbackUsed,
         geminiFallbackReason: fallbackReason,
         processingTimeMs: elapsedMs,
         ocrDiagnostics: mergedDiagnostics,
@@ -888,7 +901,7 @@ export async function executeGeminiDocketExtraction(
         percent: 100,
         statusText: `Compiled ${enrichedResult.items.length} parts across ${totalPages} ${
           totalPages === 1 ? 'page' : 'pages'
-        } via Gemini Vision (${resolvedModelName}).`,
+        } via ${resolvedEngineLabel}.`,
       });
 
       return {

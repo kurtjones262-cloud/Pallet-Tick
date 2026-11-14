@@ -3461,9 +3461,24 @@ export function validateAndNormalizeGeminiDocket(
       100
     );
     const anyNeedsReview = separated.some((d) => d.needsManualReview);
+    const anyFallbackUsed =
+      Boolean(extracted.fallbackUsed) || separated.some((d) => Boolean(d.fallbackUsed));
+    const overallModelUsed = anyFallbackUsed
+      ? separated.find((d) => d.fallbackUsed && d.aiModelUsed)?.aiModelUsed ||
+        extracted.aiModelUsed ||
+        primary.aiModelUsed
+      : extracted.aiModelUsed || primary.aiModelUsed;
+    const overallEngineLabel = anyFallbackUsed
+      ? separated.find((d) => d.fallbackUsed && d.extractionEngineLabel)?.extractionEngineLabel ||
+        extracted.extractionEngineLabel ||
+        primary.extractionEngineLabel
+      : extracted.extractionEngineLabel || primary.extractionEngineLabel;
     return {
       ...extracted,
       ...primary,
+      aiModelUsed: overallModelUsed,
+      fallbackUsed: anyFallbackUsed,
+      extractionEngineLabel: overallEngineLabel,
       confidenceScore: minScore,
       missingRowNumbers: combinedMissing,
       flaggedRowCount: combinedFlagged,

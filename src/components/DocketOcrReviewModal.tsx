@@ -17,8 +17,10 @@ import {
 } from 'lucide-react';
 import { Delivery, DeliveryPart, DocketAttachment, SupplierRuleId } from '../types/delivery';
 import {
+  DEFAULT_PRIMARY_VISION_MODEL,
   ExtractedDocketResult,
   ExtractedDocketItem,
+  formatExtractionEngineLabel,
   isGciExcludedNonPartItem,
 } from '../server/docketOcr';
 import {
@@ -67,6 +69,9 @@ interface DocketReviewDraft {
   sourcePageNumbers: number[];
   missingRowNumbers: number[];
   validationFlags: string[];
+  aiModelUsed?: string;
+  fallbackUsed?: boolean;
+  extractionEngineLabel?: string;
   items: ExtractedDocketItem[];
 }
 
@@ -125,6 +130,10 @@ function buildInitialDrafts(
             .filter(Boolean)
         )
       ),
+      aiModelUsed: src.aiModelUsed || extractedData.aiModelUsed,
+      fallbackUsed:
+        typeof src.fallbackUsed === 'boolean' ? src.fallbackUsed : extractedData.fallbackUsed,
+      extractionEngineLabel: src.extractionEngineLabel || extractedData.extractionEngineLabel,
       items: (src.items || [])
         .filter((it) => !(rule === 'gci' && isGciExcludedNonPartItem(it.partNumber, it.description)))
         .map((it) => ({
@@ -663,13 +672,35 @@ export const DocketOcrReviewModal: React.FC<DocketOcrReviewModalProps> = ({
                   ? `Separated Delivery Dockets (${drafts.length} Independent Dockets Detected)`
                   : `Compiled Docket Parts List (${items.length} Part Rows · ${totalExpandedParts} Total Quantities)`}
               </h3>
-              <span className="font-mono text-[10px] font-semibold text-[#059669] bg-emerald-50 border border-emerald-200/80 px-2 py-0.5 rounded-[3px] inline-flex items-center gap-1">
-                <Sparkles className="w-2.5 h-2.5 text-[#059669]" />
-                <span>
-                  {activeExtractionMeta.extractionEngineLabel ||
-                    `Gemini Vision (${activeExtractionMeta.aiModelUsed || 'gemini-4-hydrogen'})`}
-                </span>
-              </span>
+              {(() => {
+                const displayModel =
+                  activeDraft.aiModelUsed ||
+                  activeExtractionMeta.aiModelUsed ||
+                  DEFAULT_PRIMARY_VISION_MODEL;
+                const displayFallback = Boolean(
+                  activeDraft.fallbackUsed ?? activeExtractionMeta.fallbackUsed
+                );
+                const displayLabel =
+                  activeDraft.extractionEngineLabel ||
+                  activeExtractionMeta.extractionEngineLabel ||
+                  formatExtractionEngineLabel(displayModel, displayFallback);
+                return (
+                  <span
+                    className={`font-mono text-[10px] font-semibold px-2 py-0.5 rounded-[3px] inline-flex items-center gap-1 border ${
+                      displayFallback
+                        ? 'text-amber-800 bg-amber-50 border-amber-300'
+                        : 'text-[#059669] bg-emerald-50 border-emerald-200/80'
+                    }`}
+                  >
+                    <Sparkles
+                      className={`w-2.5 h-2.5 ${
+                        displayFallback ? 'text-amber-600' : 'text-[#059669]'
+                      }`}
+                    />
+                    <span>{displayLabel}</span>
+                  </span>
+                );
+              })()}
               {manuallyEditedCount > 0 && (
                 <span className="font-mono text-[10px] font-semibold text-blue-700 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded-[3px]">
                   {manuallyEditedCount} Edited

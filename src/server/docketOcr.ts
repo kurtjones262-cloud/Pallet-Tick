@@ -105,6 +105,8 @@ export interface OcrAttemptDiagnostics {
   requestCompletedAt: string;
   durationMs: number;
   statusCode: number;
+  errorCode?: string;
+  timedOut?: boolean;
   providerErrorMessage?: string;
   imageCount: number;
   approxPayloadBytes: number;
@@ -112,7 +114,9 @@ export interface OcrAttemptDiagnostics {
 }
 
 export interface OcrDiagnosticsSummary {
+  configuredPrimaryModel?: string;
   model: string;
+  fallbackUsed?: boolean;
   requestStartedAt: string;
   requestCompletedAt: string;
   durationMs: number;
@@ -129,8 +133,34 @@ export const DEFAULT_FALLBACK_VISION_MODELS = ['gemini-3.1-flash-lite'] as const
 
 export const GEMINI_REQUEST_TIMEOUT_MS = 75000;
 export const GEMINI_MULTI_PAGE_REQUEST_TIMEOUT_MS = 85000;
+export const MIN_VIABLE_FALLBACK_TIMEOUT_MS = 25000;
+export const MAX_CONCURRENT_OCR_BATCHES = 3;
 export const MAX_AUTOMATIC_RETRIES = 1;
 export const INITIAL_BACKOFF_MS = 1800;
+
+export function formatExtractionEngineLabel(modelUsed: string, fallbackUsed: boolean): string {
+  const cleanModel = (modelUsed || DEFAULT_PRIMARY_VISION_MODEL).trim();
+  return fallbackUsed ? `Gemini Fallback (${cleanModel})` : `Gemini (${cleanModel})`;
+}
+
+export function buildExhaustedOcrErrorMessage(
+  attempts: OcrAttemptDiagnostics[],
+  skippedFallbackReason?: string
+): string {
+  const parts: string[] = [];
+  for (const a of attempts) {
+    const durSec = Math.max(1, Math.round((a.durationMs || 0) / 1000));
+    const detail = a.timedOut
+      ? `timed out after ${durSec}s (HTTP ${a.statusCode || 504})`
+      : a.providerErrorMessage || `failed with HTTP ${a.statusCode || 500}`;
+    parts.push(`${a.model} [attempt ${a.attempt}]: ${detail}`);
+  }
+  const history = parts.join(' -> ');
+  if (skippedFallbackReason) {
+    return `${history}. ${skippedFallbackReason}`;
+  }
+  return history;
+}
 
 const OBSOLETE_PRIMARY_MODELS = new Set([
   'gemini-3.8-flash',
@@ -210,6 +240,10 @@ export function resolveConfiguredVisionModels(envOverride?: Record<string, unkno
 }
 
 const SAFE_DIAGNOSTIC_LOG_KEYS = new Set([
+  'configuredPrimaryModel',
+  'fallbackUsed',
+  'errorCode',
+  'timedOut',
   'imageCount',
   'approxPayloadBytes',
   'requestStartedAt',
@@ -510,7 +544,7 @@ export function classifyGeminiError(err: any): {
     isAuthError,
     isInvalidModel,
     isModelDailyQuotaExhausted,
-    cleanMessage: rawMessage.slice(0, 260),
+    cleanMessage: rawMessage.slice(0, 500),
   };
 }
 
@@ -1332,10 +1366,42 @@ export function buildRestDocketResponseSchema(): Record<string, unknown> {
             validationWarnings: { type: 'ARRAY', items: { type: 'STRING' } },
           },
           required: ['no', 'part', 'desc', 'qty'],
+          propertyOrdering: [
+            'page',
+            'no',
+            'part',
+            'desc',
+            'rev',
+            'mat',
+            'thk',
+            'dim',
+            'wt',
+            'unit',
+            'qty',
+            'originalText',
+            'confidence',
+            'validationWarnings',
+          ],
         },
       },
     },
     required: ['items'],
+    propertyOrdering: [
+      'docketNumber',
+      'supplier',
+      'customerName',
+      'deliveryDate',
+      'orderNumber',
+      'jobNumber',
+      'carrier',
+      'palletCount',
+      'validationWarnings',
+      'pageHeaders',
+      'hasPrintedNoColumn',
+      'firstVisibleRowNo',
+      'lastVisibleRowNo',
+      'items',
+    ],
   };
 }
 
@@ -1462,7 +1528,9 @@ export async function generateWithRetryAndFallback(
         });
 
         const diagnostics: OcrDiagnosticsSummary = {
+          configuredPrimaryModel: primaryModel,
           model: currentModel,
+          fallbackUsed: isFallbackModel,
           requestStartedAt: overallStartedAt,
           requestCompletedAt,
           durationMs: Math.max(1, attemptEndMs - overallStartMs),
@@ -1512,6 +1580,8 @@ export async function generateWithRetryAndFallback(
           requestCompletedAt,
           durationMs,
           statusCode: classification.statusCode,
+          errorCode: classification.errorCode,
+          timedOut: classification.isTimeout,
           providerErrorMessage: classification.cleanMessage,
           imageCount,
           approxPayloadBytes,
@@ -1612,20 +1682,26 @@ export async function generateWithRetryAndFallback(
   const finalClassification = lastClassification || classifyGeminiError(lastError);
   const overallEndMs = Date.now();
   const overallCompletedAt = new Date(overallEndMs).toISOString();
+  const primaryTimeoutAttempt = attemptDiagnostics.find((a) => a.model === primaryModel && a.timedOut);
+  const firstPrimaryAttempt = attemptDiagnostics.find((a) => a.model === primaryModel);
   const lastAttempt = attemptDiagnostics[attemptDiagnostics.length - 1];
+  const attemptSummary = buildExhaustedOcrErrorMessage(attemptDiagnostics);
   const failureDiagnostics: OcrDiagnosticsSummary = {
+    configuredPrimaryModel: primaryModel,
     model: lastAttempt?.model || primaryModel,
+    fallbackUsed: attemptDiagnostics.some((a) => a.model !== primaryModel),
     requestStartedAt: overallStartedAt,
     requestCompletedAt: overallCompletedAt,
     durationMs: Math.max(1, overallEndMs - overallStartMs),
     statusCode: finalClassification.statusCode,
-    providerErrorMessage: finalClassification.cleanMessage,
+    providerErrorMessage: attemptSummary || finalClassification.cleanMessage,
     imageCount,
     approxPayloadBytes,
     attempts: attemptDiagnostics,
   };
 
   logOcrEvent('error', 'all_models_and_retries_exhausted', {
+    configuredPrimaryModel: primaryModel,
     primaryModel,
     fallbackModels: fallbackModels.join(','),
     totalRetryAttempts,
@@ -1634,15 +1710,15 @@ export async function generateWithRetryAndFallback(
     durationMs: failureDiagnostics.durationMs,
     lastStatusCode: finalClassification.statusCode,
     errorCode: finalClassification.errorCode,
-    providerErrorMessage: finalClassification.cleanMessage,
+    providerErrorMessage: attemptSummary || finalClassification.cleanMessage,
     imageCount,
     approxPayloadBytes,
-    error: finalClassification.cleanMessage,
+    error: attemptSummary || finalClassification.cleanMessage,
   });
 
   if (finalClassification.isInvalidModel) {
     const modelErr: any = new Error(
-      `Gemini model unavailable or invalid (HTTP 404): ${finalClassification.cleanMessage}`
+      `Gemini model unavailable or invalid (HTTP 404): ${attemptSummary || finalClassification.cleanMessage}`
     );
     modelErr.status = 404;
     modelErr.code = 'GEMINI_INVALID_MODEL';
@@ -1653,7 +1729,7 @@ export async function generateWithRetryAndFallback(
 
   if (finalClassification.isModelDailyQuotaExhausted) {
     const quotaErr: any = new Error(
-      `Gemini AI quota exceeded (HTTP 429): ${finalClassification.cleanMessage}`
+      `Gemini AI quota exceeded (HTTP 429): ${attemptSummary || finalClassification.cleanMessage}`
     );
     quotaErr.status = 429;
     quotaErr.code = 'GEMINI_QUOTA_EXHAUSTED';
@@ -1662,15 +1738,26 @@ export async function generateWithRetryAndFallback(
     throw quotaErr;
   }
 
-  if (finalClassification.isTimeout) {
+  if (finalClassification.isTimeout || primaryTimeoutAttempt) {
     const timeoutErr: any = new Error(
-      `Gemini AI extraction timed out (HTTP 504) after ${Math.round(requestTimeoutMs / 1000)}s per request. Your uploaded docket has been preserved — please click "Retry Extraction".`
+      `Gemini AI extraction timed out (HTTP 504) after ${Math.round(requestTimeoutMs / 1000)}s per request (${attemptSummary}). Your uploaded docket has been preserved — please click "Retry Extraction".`
     );
     timeoutErr.status = 504;
     timeoutErr.code = 'GEMINI_TIMEOUT';
     timeoutErr.retryable = true;
     timeoutErr.diagnostics = failureDiagnostics;
     throw timeoutErr;
+  }
+
+  if (firstPrimaryAttempt && firstPrimaryAttempt.statusCode === 503 && finalClassification.isHighDemand503) {
+    const busyErr: any = new Error(
+      `Gemini AI is currently experiencing high demand (HTTP 503) after ${totalRetryAttempts} automatic retry and fallback to ${fallbackModels[0] || 'secondary model'} (${attemptSummary}). Your uploaded docket has been preserved — please click "Retry Extraction" in a moment.`
+    );
+    busyErr.status = 503;
+    busyErr.code = 'GEMINI_HIGH_DEMAND_503';
+    busyErr.retryable = true;
+    busyErr.diagnostics = failureDiagnostics;
+    throw busyErr;
   }
 
   if (finalClassification.isHighDemand503) {
@@ -1705,15 +1792,717 @@ export async function generateWithRetryAndFallback(
   throw genericErr;
 }
 
+export function normalizeParsedBatchPayload(
+  parsed: any,
+  meta: {
+    modelUsed: string;
+    fallbackUsed: boolean;
+    retryAttempts: number;
+    diagnostics: OcrDiagnosticsSummary;
+  }
+): BatchExtractionResponse {
+  return {
+    docketNumber: String(parsed?.docketNumber ?? parsed?.referenceNumber ?? '').trim() || undefined,
+    supplier: parsed?.supplier,
+    customerName: parsed?.customerName,
+    deliveryDate: parsed?.deliveryDate,
+    carrier: parsed?.carrier,
+    orderNumber:
+      String(parsed?.orderNumber ?? parsed?.clientOrderNo ?? parsed?.client_order_no ?? '').trim() ||
+      undefined,
+    jobNumber:
+      String(parsed?.jobNumber ?? parsed?.jobNo ?? parsed?.job_no ?? '').trim() || undefined,
+    palletCount: parsed?.palletCount,
+    validationWarnings: Array.isArray(parsed?.validationWarnings) ? parsed.validationWarnings : [],
+    pageHeaders: Array.isArray(parsed?.pageHeaders) ? parsed.pageHeaders : [],
+    hasPrintedNoColumn: parsed?.hasPrintedNoColumn !== false,
+    firstVisibleRowNo: parsed?.firstVisibleRowNo,
+    lastVisibleRowNo: parsed?.lastVisibleRowNo,
+    items: Array.isArray(parsed?.items) ? parsed.items : [],
+    modelUsed: meta.modelUsed,
+    fallbackUsed: meta.fallbackUsed,
+    retryAttempts: meta.retryAttempts,
+    diagnostics: meta.diagnostics,
+  };
+}
+
+export type PlannedDocketBatch = Array<{ pageNumber: number; payload: PageSlicePayload }>;
+
+export function planDocketExtractionBatches(
+  resolvedPayloads: PageSlicePayload[]
+): PlannedDocketBatch[] {
+  const totalPages = resolvedPayloads.length;
+  const pagesPerBatch = totalPages >= 5 ? 2 : 1;
+  const batches: PlannedDocketBatch[] = [];
+  for (let i = 0; i < totalPages; i += pagesPerBatch) {
+    const chunk: PlannedDocketBatch = [];
+    for (let j = i; j < Math.min(totalPages, i + pagesPerBatch); j++) {
+      chunk.push({ pageNumber: j + 1, payload: resolvedPayloads[j] });
+    }
+    batches.push(chunk);
+  }
+  return batches;
+}
+
+export async function executeDocketBatchWaves<T>(
+  batches: PlannedDocketBatch[],
+  runBatch: (batch: PlannedDocketBatch, batchIndex: number) => Promise<T>,
+  maxConcurrency: number = MAX_CONCURRENT_OCR_BATCHES
+): Promise<T[]> {
+  const results: T[] = [];
+  const step = Math.max(1, maxConcurrency);
+  for (let i = 0; i < batches.length; i += step) {
+    const wave = batches.slice(i, i + step);
+    const waveRes = await Promise.all(
+      wave.map((batch, localIdx) => runBatch(batch, i + localIdx))
+    );
+    results.push(...waveRes);
+  }
+  return results;
+}
+
+export async function finalizeExtractedDocketBatches(params: {
+  batches: PlannedDocketBatch[];
+  batchResponses: BatchExtractionResponse[];
+  resolvedPayloads: PageSlicePayload[];
+  startItemIndex?: number;
+  supplierHint?: string;
+  visionStartedAt: string;
+  visionStartMs: number;
+  recoverMissingRows?: (
+    recoveryPayloads: Array<{ pageNumber: number; payload: PageSlicePayload; missingNos: number[] }>
+  ) => Promise<RawBatchItem[]>;
+}): Promise<ExtractedDocketResult> {
+  const {
+    batches,
+    batchResponses,
+    resolvedPayloads,
+    startItemIndex = 1,
+    supplierHint,
+    visionStartedAt,
+    visionStartMs,
+    recoverMissingRows,
+  } = params;
+  const totalPages = resolvedPayloads.length;
+  const isGci = isGciSupplierHint(supplierHint);
+
+  interface VisionPageMeta {
+    pageNumber: number;
+    explicitDocketNumber: string;
+    supplier?: string;
+    customerName?: string;
+    deliveryDate?: string;
+    orderNumber?: string;
+    jobNumber?: string;
+    carrier?: string;
+    palletCount?: number;
+    startsNewDocket?: boolean;
+    validationWarnings: string[];
+    rawItems: RawBatchItem[];
+    minRowNo?: number;
+    maxRowNo?: number;
+    modelUsed?: string;
+    fallbackUsed?: boolean;
+  }
+
+  const pageMetaMap = new Map<number, VisionPageMeta>();
+  for (let p = 1; p <= totalPages; p++) {
+    pageMetaMap.set(p, {
+      pageNumber: p,
+      explicitDocketNumber: '',
+      validationWarnings: [],
+      rawItems: [],
+    });
+  }
+
+  let anyPrintedNoColumn = false;
+  const modelsUsedSet = new Set<string>();
+  let fallbackUsed = false;
+  let totalRetries = 0;
+
+  for (let bIdx = 0; bIdx < batchResponses.length; bIdx++) {
+    const bRes = batchResponses[bIdx];
+    const batchModel = bRes.modelUsed || DEFAULT_PRIMARY_VISION_MODEL;
+    const batchFallback = Boolean(bRes.fallbackUsed);
+    modelsUsedSet.add(batchModel);
+    fallbackUsed = fallbackUsed || batchFallback;
+    totalRetries += bRes.retryAttempts || 0;
+    if (bRes.hasPrintedNoColumn !== false) {
+      anyPrintedNoColumn = true;
+    }
+
+    const batchPageNums = batches[bIdx].map((b) => b.pageNumber);
+    const defaultPage = batchPageNums[0];
+    for (const bpNum of batchPageNums) {
+      const m = pageMetaMap.get(bpNum)!;
+      m.modelUsed = batchModel;
+      m.fallbackUsed = batchFallback;
+    }
+
+    for (const ph of bRes.pageHeaders || []) {
+      const pNum = mapBatchPageNumber((ph as any).page ?? (ph as any).pageNumber, batchPageNums);
+      const meta = pageMetaMap.get(pNum)!;
+      const dn = String(ph.docketNumber ?? (ph as any).referenceNumber ?? '').trim();
+      const jn = String(ph.jobNumber ?? (ph as any).jobNo ?? (ph as any).job_no ?? '').trim();
+      const on = String(ph.orderNumber ?? (ph as any).clientOrderNo ?? (ph as any).client_order_no ?? '').trim();
+      if (dn && !meta.explicitDocketNumber) meta.explicitDocketNumber = dn;
+      if (ph.supplier && ph.supplier.trim() && !meta.supplier) meta.supplier = ph.supplier.trim();
+      if (ph.customerName && ph.customerName.trim() && !meta.customerName) {
+        meta.customerName = ph.customerName.trim();
+      }
+      if (ph.deliveryDate && !meta.deliveryDate) {
+        const trimmedDate = ph.deliveryDate.trim();
+        if (isGci) {
+          const normDate = normalizeGciDispatchDate(trimmedDate);
+          if (normDate) meta.deliveryDate = normDate;
+        } else if (/^\d{4}-\d{2}-\d{2}$/.test(trimmedDate)) {
+          meta.deliveryDate = trimmedDate;
+        }
+      }
+      if (on && !meta.orderNumber) meta.orderNumber = on;
+      if (jn && !meta.jobNumber) meta.jobNumber = jn;
+      if (ph.carrier && ph.carrier.trim() && !meta.carrier) meta.carrier = ph.carrier.trim();
+      if (ph.palletCount && ph.palletCount > 0 && !meta.palletCount) meta.palletCount = ph.palletCount;
+      if (ph.startsNewDocket) meta.startsNewDocket = true;
+    }
+
+    const firstMeta = pageMetaMap.get(defaultPage)!;
+    const otherBatchIds = new Set(
+      batchPageNums.slice(1).flatMap((p) => {
+        const m = pageMetaMap.get(p);
+        return [m?.explicitDocketNumber, m?.jobNumber, m?.orderNumber].filter(Boolean) as string[];
+      })
+    );
+    const canBackfillBatchHeader = batchPageNums.length === 1 || (bRes.pageHeaders || []).length === 0;
+    if (
+      !firstMeta.explicitDocketNumber &&
+      bRes.docketNumber?.trim() &&
+      (canBackfillBatchHeader || !otherBatchIds.has(bRes.docketNumber.trim()))
+    ) {
+      firstMeta.explicitDocketNumber = bRes.docketNumber.trim();
+    }
+    if (!firstMeta.supplier && bRes.supplier?.trim()) firstMeta.supplier = bRes.supplier.trim();
+    if (!firstMeta.customerName && bRes.customerName?.trim()) {
+      firstMeta.customerName = bRes.customerName.trim();
+    }
+    if (!firstMeta.deliveryDate && bRes.deliveryDate) {
+      const trimmedDate = bRes.deliveryDate.trim();
+      if (isGci) {
+        const normDate = normalizeGciDispatchDate(trimmedDate);
+        if (normDate) firstMeta.deliveryDate = normDate;
+      } else if (/^\d{4}-\d{2}-\d{2}$/.test(trimmedDate)) {
+        firstMeta.deliveryDate = trimmedDate;
+      }
+    }
+    if (
+      !firstMeta.orderNumber &&
+      bRes.orderNumber?.trim() &&
+      (canBackfillBatchHeader || !otherBatchIds.has(bRes.orderNumber.trim()))
+    ) {
+      firstMeta.orderNumber = bRes.orderNumber.trim();
+    }
+    if (
+      !firstMeta.jobNumber &&
+      bRes.jobNumber?.trim() &&
+      (canBackfillBatchHeader || !otherBatchIds.has(bRes.jobNumber.trim()))
+    ) {
+      firstMeta.jobNumber = bRes.jobNumber.trim();
+    }
+    if (!firstMeta.carrier && bRes.carrier?.trim()) firstMeta.carrier = bRes.carrier.trim();
+    if (Array.isArray(bRes.validationWarnings) && bRes.validationWarnings.length > 0 && batchPageNums.length === 1) {
+      firstMeta.validationWarnings.push(
+        ...bRes.validationWarnings.map((w) => String(w || '').trim()).filter(Boolean)
+      );
+    }
+
+    for (const rawIt of bRes.items || []) {
+      const targetPage = mapBatchPageNumber((rawIt as any).page ?? (rawIt as any).pageNumber, batchPageNums);
+      const meta = pageMetaMap.get(targetPage)!;
+      meta.rawItems.push({ ...rawIt, page: targetPage });
+      const nVal = parseInt(parseCleanRowNo(rawIt.no), 10);
+      if (!Number.isNaN(nVal) && nVal > 0 && nVal <= 1500) {
+        meta.minRowNo = meta.minRowNo === undefined ? nVal : Math.min(meta.minRowNo, nVal);
+        meta.maxRowNo = meta.maxRowNo === undefined ? nVal : Math.max(meta.maxRowNo, nVal);
+      }
+    }
+  }
+
+  const allModelsUsed = Array.from(modelsUsedSet);
+  const modelUsed =
+    allModelsUsed.length === 0
+      ? DEFAULT_PRIMARY_VISION_MODEL
+      : allModelsUsed.length === 1
+      ? allModelsUsed[0]
+      : allModelsUsed.find((m) => m !== DEFAULT_PRIMARY_VISION_MODEL) || allModelsUsed[0];
+
+  if (isGci) {
+    for (let p = 1; p <= totalPages; p++) {
+      const meta = pageMetaMap.get(p)!;
+      const resolved = resolveGciPageHeaderFields(
+        {
+          docketNumber: meta.explicitDocketNumber,
+          jobNumber: meta.jobNumber,
+          orderNumber: meta.orderNumber,
+          deliveryDate: meta.deliveryDate,
+          supplier: meta.supplier,
+          validationWarnings: meta.validationWarnings,
+        },
+        {
+          selectableText: resolvedPayloads[p - 1]?.pdfSelectableText,
+          isContinuationWithoutHeader: p > 1,
+        }
+      );
+      meta.explicitDocketNumber = resolved.docketNumber;
+      meta.jobNumber = resolved.jobNumber;
+      meta.orderNumber = resolved.orderNumber;
+      if (resolved.deliveryDate) meta.deliveryDate = resolved.deliveryDate;
+      meta.supplier = 'GCI';
+      meta.validationWarnings = resolved.validationWarnings;
+    }
+  }
+
+  interface VisionSegment {
+    docketKey: string;
+    explicitDocketNumber: string;
+    hasExplicitDocketNumber: boolean;
+    supplier: string;
+    customerName?: string;
+    deliveryDate: string;
+    carrier?: string;
+    orderNumber?: string;
+    jobNumber?: string;
+    palletCount: number;
+    pageNumbers: number[];
+    maxRowSeen: number;
+    rawItems: RawBatchItem[];
+    validationWarnings: string[];
+    separationUncertain: boolean;
+    separationReason?: string;
+    modelsUsed: Set<string>;
+    fallbackUsed: boolean;
+  }
+
+  const segments: VisionSegment[] = [];
+  const normDocketKey = (s: string) => s.trim().toUpperCase().replace(/\s+/g, '');
+
+  for (let p = 1; p <= totalPages; p++) {
+    const meta = pageMetaMap.get(p)!;
+    const explicitKey = normDocketKey(meta.explicitDocketNumber);
+    const hasExplicit = explicitKey.length > 0;
+    const pageModel = meta.modelUsed || modelUsed;
+    const pageFallback = Boolean(meta.fallbackUsed);
+
+    if (segments.length === 0) {
+      if (isGci && !hasExplicit) {
+        const missingKey = `GCI-MISSING-JOB-P${p}-${Math.floor(100 + Math.random() * 900)}`;
+        const missingWarnings = Array.from(
+          new Set([...meta.validationWarnings, GCI_MISSING_JOB_NO_WARNING])
+        );
+        segments.push({
+          docketKey: missingKey,
+          explicitDocketNumber: '',
+          hasExplicitDocketNumber: false,
+          supplier: 'GCI',
+          customerName: meta.customerName,
+          deliveryDate: meta.deliveryDate || new Date().toISOString().slice(0, 10),
+          carrier: meta.carrier,
+          orderNumber: meta.orderNumber,
+          jobNumber: undefined,
+          palletCount: Math.max(1, meta.palletCount || 1),
+          pageNumbers: [p],
+          maxRowSeen: meta.maxRowNo || 0,
+          rawItems: [...meta.rawItems],
+          validationWarnings: missingWarnings,
+          separationUncertain: true,
+          separationReason: GCI_MISSING_JOB_NO_WARNING,
+          modelsUsed: new Set([pageModel]),
+          fallbackUsed: pageFallback,
+        });
+      } else {
+        const fallbackDk = `DK-${Math.floor(10000 + Math.random() * 90000)}`;
+        segments.push({
+          docketKey: hasExplicit ? explicitKey : fallbackDk,
+          explicitDocketNumber: meta.explicitDocketNumber || fallbackDk,
+          hasExplicitDocketNumber: hasExplicit,
+          supplier: meta.supplier || 'Steel Fabrication Supplier',
+          customerName: meta.customerName,
+          deliveryDate: meta.deliveryDate || new Date().toISOString().slice(0, 10),
+          carrier: meta.carrier,
+          orderNumber: meta.orderNumber,
+          jobNumber: meta.jobNumber,
+          palletCount: Math.max(1, meta.palletCount || 1),
+          pageNumbers: [p],
+          maxRowSeen: meta.maxRowNo || 0,
+          rawItems: [...meta.rawItems],
+          validationWarnings: [...meta.validationWarnings],
+          separationUncertain: !hasExplicit && totalPages > 1,
+          separationReason:
+            !hasExplicit && totalPages > 1
+              ? 'Docket number not detected on page 1 — verify page boundaries.'
+              : undefined,
+          modelsUsed: new Set([pageModel]),
+          fallbackUsed: pageFallback,
+        });
+      }
+      continue;
+    }
+
+    if (hasExplicit) {
+      const existingSameDocket = segments.find(
+        (seg) => seg.hasExplicitDocketNumber && seg.docketKey === explicitKey
+      );
+      if (existingSameDocket) {
+        existingSameDocket.pageNumbers.push(p);
+        existingSameDocket.rawItems.push(...meta.rawItems);
+        existingSameDocket.validationWarnings.push(...meta.validationWarnings);
+        existingSameDocket.maxRowSeen = Math.max(existingSameDocket.maxRowSeen, meta.maxRowNo || 0);
+        if (!existingSameDocket.carrier && meta.carrier) existingSameDocket.carrier = meta.carrier;
+        if (!existingSameDocket.orderNumber && meta.orderNumber) existingSameDocket.orderNumber = meta.orderNumber;
+        if (!existingSameDocket.customerName && meta.customerName) existingSameDocket.customerName = meta.customerName;
+        if (!existingSameDocket.jobNumber && meta.jobNumber) existingSameDocket.jobNumber = meta.jobNumber;
+        existingSameDocket.palletCount = Math.max(existingSameDocket.palletCount, meta.palletCount || 1);
+        existingSameDocket.modelsUsed.add(pageModel);
+        existingSameDocket.fallbackUsed = existingSameDocket.fallbackUsed || pageFallback;
+      } else {
+        segments.push({
+          docketKey: explicitKey,
+          explicitDocketNumber: meta.explicitDocketNumber,
+          hasExplicitDocketNumber: true,
+          supplier: meta.supplier || 'Steel Fabrication Supplier',
+          customerName: meta.customerName,
+          deliveryDate: meta.deliveryDate || new Date().toISOString().slice(0, 10),
+          carrier: meta.carrier,
+          orderNumber: meta.orderNumber,
+          jobNumber: meta.jobNumber,
+          palletCount: Math.max(1, meta.palletCount || 1),
+          pageNumbers: [p],
+          maxRowSeen: meta.maxRowNo || 0,
+          rawItems: [...meta.rawItems],
+          validationWarnings: [...meta.validationWarnings],
+          separationUncertain: false,
+          modelsUsed: new Set([pageModel]),
+          fallbackUsed: pageFallback,
+        });
+      }
+      continue;
+    }
+
+    const prevSeg = segments[segments.length - 1];
+    const rowResetDetected =
+      meta.minRowNo !== undefined && meta.minRowNo <= 2 && prevSeg.maxRowSeen >= 3;
+    const orderChanged =
+      Boolean(meta.orderNumber && prevSeg.orderNumber && meta.orderNumber !== prevSeg.orderNumber);
+    const shouldSplitUncertain = Boolean(meta.startsNewDocket || rowResetDetected || orderChanged);
+
+    if (shouldSplitUncertain) {
+      if (isGci) {
+        const missingKey = `GCI-MISSING-JOB-P${p}-${Math.floor(100 + Math.random() * 900)}`;
+        const reason = `Page ${p} appears to start a new GCI docket (${
+          orderChanged ? 'Client Order No changed' : rowResetDetected ? 'row numbering restarted at 1' : 'new header detected'
+        }), but Job No is missing or unreadable. Enter the printed Job No into Docket / Ref # manually (Client Order No was not substituted).`;
+        if (!prevSeg.hasExplicitDocketNumber || (!orderChanged && !meta.startsNewDocket)) {
+          prevSeg.separationUncertain = true;
+          prevSeg.separationReason = prevSeg.separationReason || 'Verify multi-page boundary against adjoining pages.';
+        }
+        segments.push({
+          docketKey: missingKey,
+          explicitDocketNumber: '',
+          hasExplicitDocketNumber: false,
+          supplier: 'GCI',
+          customerName: meta.customerName || prevSeg.customerName,
+          deliveryDate: meta.deliveryDate || prevSeg.deliveryDate,
+          carrier: meta.carrier,
+          orderNumber: meta.orderNumber,
+          jobNumber: undefined,
+          palletCount: Math.max(1, meta.palletCount || 1),
+          pageNumbers: [p],
+          maxRowSeen: meta.maxRowNo || 0,
+          rawItems: [...meta.rawItems],
+          validationWarnings: Array.from(new Set([...meta.validationWarnings, GCI_MISSING_JOB_NO_WARNING])),
+          separationUncertain: true,
+          separationReason: reason,
+          modelsUsed: new Set([pageModel]),
+          fallbackUsed: pageFallback,
+        });
+      } else {
+        const fallbackDk = `DK-REVIEW-${p}-${Math.floor(100 + Math.random() * 900)}`;
+        const reason = `Page ${p} appears to start a new docket (${
+          rowResetDetected ? 'row numbering restarted at 1' : orderChanged ? 'order number changed' : 'new header detected'
+        }), but no distinct docket number could be read. Please verify and assign the correct docket number.`;
+        prevSeg.separationUncertain = true;
+        prevSeg.separationReason = prevSeg.separationReason || 'Verify multi-page boundary against adjoining pages.';
+        segments.push({
+          docketKey: fallbackDk,
+          explicitDocketNumber: fallbackDk,
+          hasExplicitDocketNumber: false,
+          supplier: meta.supplier || prevSeg.supplier,
+          customerName: meta.customerName || prevSeg.customerName,
+          deliveryDate: meta.deliveryDate || prevSeg.deliveryDate,
+          carrier: meta.carrier,
+          orderNumber: meta.orderNumber,
+          jobNumber: meta.jobNumber,
+          palletCount: Math.max(1, meta.palletCount || 1),
+          pageNumbers: [p],
+          maxRowSeen: meta.maxRowNo || 0,
+          rawItems: [...meta.rawItems],
+          validationWarnings: [...meta.validationWarnings],
+          separationUncertain: true,
+          separationReason: reason,
+          modelsUsed: new Set([pageModel]),
+          fallbackUsed: pageFallback,
+        });
+      }
+    } else {
+      prevSeg.pageNumbers.push(p);
+      prevSeg.rawItems.push(...meta.rawItems);
+      prevSeg.validationWarnings.push(...meta.validationWarnings);
+      prevSeg.maxRowSeen = Math.max(prevSeg.maxRowSeen, meta.maxRowNo || 0);
+      prevSeg.palletCount = Math.max(prevSeg.palletCount, meta.palletCount || 1);
+      prevSeg.modelsUsed.add(pageModel);
+      prevSeg.fallbackUsed = prevSeg.fallbackUsed || pageFallback;
+    }
+  }
+
+  const builtDockets: ExtractedDocketResult[] = [];
+
+  for (const seg of segments) {
+    const segByNo = new Map<number, ExtractedDocketItem>();
+    const segExcludedNos = new Set<number>();
+    const segUnnumbered: ExtractedDocketItem[] = [];
+    const segPageMin = new Map<number, number>();
+    const segPageMax = new Map<number, number>();
+    let segMaxCandidate = 0;
+
+    for (const rawIt of seg.rawItems) {
+      if (isGci && isGciExcludedNonPartItem(rawIt.part, rawIt.desc)) {
+        const exNo = parseInt(parseCleanRowNo(rawIt.no), 10);
+        if (!Number.isNaN(exNo) && exNo > 0) {
+          segExcludedNos.add(exNo);
+        }
+        continue;
+      }
+      const norm = normalizeRawBatchItem(rawIt, seg.pageNumbers[0]);
+      if (!norm) continue;
+      if (isGci && isGciExcludedNonPartItem(norm.item.partNumber, norm.item.description)) {
+        const exNo = parseInt(norm.cleanNo, 10);
+        if (!Number.isNaN(exNo) && exNo > 0) {
+          segExcludedNos.add(exNo);
+        }
+        continue;
+      }
+      const numNo = parseInt(norm.cleanNo, 10);
+      const itemPage = norm.item.pageNumber || seg.pageNumbers[0];
+
+      if (!Number.isNaN(numNo) && numNo > 0 && numNo <= 1500) {
+        if (numNo > segMaxCandidate) segMaxCandidate = numNo;
+        segPageMin.set(itemPage, Math.min(segPageMin.get(itemPage) ?? numNo, numNo));
+        segPageMax.set(itemPage, Math.max(segPageMax.get(itemPage) ?? numNo, numNo));
+
+        const existing = segByNo.get(numNo);
+        if (!existing) {
+          segByNo.set(numNo, { ...norm.item, itemNumber: String(numNo) });
+        } else if (existing.pageNumber === itemPage) {
+          segByNo.set(numNo, {
+            ...existing,
+            partNumber:
+              existing.partNumber && existing.partNumber !== 'PART'
+                ? existing.partNumber
+                : norm.item.partNumber,
+            description:
+              norm.item.description.length > existing.description.length
+                ? norm.item.description
+                : existing.description,
+            revision: existing.revision || norm.item.revision,
+            material: existing.material || norm.item.material,
+            thickness: existing.thickness || norm.item.thickness,
+            dimensions: existing.dimensions || norm.item.dimensions,
+            weight: existing.weight || norm.item.weight,
+            quantity: existing.quantity || norm.item.quantity,
+          });
+        } else {
+          segUnnumbered.push(norm.item);
+        }
+      } else {
+        segUnnumbered.push(norm.item);
+      }
+    }
+
+    if (
+      recoverMissingRows &&
+      anyPrintedNoColumn &&
+      segMaxCandidate > 1 &&
+      segMaxCandidate <= 600 &&
+      segUnnumbered.length === 0
+    ) {
+      const missingNos: number[] = [];
+      for (let n = 1; n <= segMaxCandidate; n++) {
+        if (!segByNo.has(n) && !segExcludedNos.has(n)) missingNos.push(n);
+      }
+      if (missingNos.length > 0 && missingNos.length <= 60) {
+        const missingPerPage = new Map<number, Set<number>>();
+        for (const mNo of missingNos) {
+          let targetP = seg.pageNumbers[0];
+          for (const p of seg.pageNumbers) {
+            const pMin = segPageMin.get(p) ?? 1;
+            const pMax = segPageMax.get(p) ?? segMaxCandidate;
+            if (mNo >= pMin && mNo <= pMax) {
+              targetP = p;
+              break;
+            }
+          }
+          if (!missingPerPage.has(targetP)) missingPerPage.set(targetP, new Set());
+          missingPerPage.get(targetP)!.add(mNo);
+        }
+        const recoveryPayloads = Array.from(missingPerPage.entries()).map(([pNum, set]) => ({
+          pageNumber: pNum,
+          payload: resolvedPayloads[pNum - 1],
+          missingNos: Array.from(set).sort((a, b) => a - b),
+        }));
+        const recoveredRaw = await recoverMissingRows(recoveryPayloads);
+        for (const r of recoveredRaw) {
+          if (isGci && isGciExcludedNonPartItem(r.part, r.desc)) {
+            const exNo = parseInt(parseCleanRowNo(r.no), 10);
+            if (!Number.isNaN(exNo) && exNo > 0) segExcludedNos.add(exNo);
+            continue;
+          }
+          const norm = normalizeRawBatchItem(r, seg.pageNumbers[0]);
+          if (!norm) continue;
+          if (isGci && isGciExcludedNonPartItem(norm.item.partNumber, norm.item.description)) {
+            const exNo = parseInt(norm.cleanNo, 10);
+            if (!Number.isNaN(exNo) && exNo > 0) segExcludedNos.add(exNo);
+            continue;
+          }
+          const numNo = parseInt(norm.cleanNo, 10);
+          if (!Number.isNaN(numNo) && numNo > 0 && !segByNo.has(numNo)) {
+            segByNo.set(numNo, { ...norm.item, itemNumber: String(numNo) });
+          }
+        }
+      }
+    }
+
+    const validItems: ExtractedDocketItem[] = [];
+    const sortedNos = Array.from(segByNo.keys()).sort((a, b) => a - b);
+    for (const n of sortedNos) {
+      validItems.push(segByNo.get(n)!);
+    }
+    let nextSeq = (sortedNos.length > 0 ? sortedNos[sortedNos.length - 1] : startItemIndex - 1) + 1;
+    for (const unnum of segUnnumbered) {
+      validItems.push({ ...unnum, itemNumber: String(nextSeq++) });
+    }
+
+    const dedupWarnings = Array.from(new Set(seg.validationWarnings.filter(Boolean)));
+    const flaggedCount = validItems.filter((it) => it.confidence === 'low').length;
+    const segRawText = seg.pageNumbers
+      .map((pNum) => resolvedPayloads[pNum - 1]?.pdfSelectableText?.trim())
+      .filter(Boolean)
+      .join('\n')
+      .trim();
+
+    const segModels = Array.from(seg.modelsUsed);
+    const segModelUsed =
+      segModels.find((m) => m !== DEFAULT_PRIMARY_VISION_MODEL) || segModels[0] || modelUsed;
+
+    builtDockets.push({
+      docketNumber: seg.explicitDocketNumber,
+      supplier: isGci ? 'GCI' : seg.supplier,
+      customerName: seg.customerName,
+      deliveryDate: seg.deliveryDate,
+      carrier: seg.carrier,
+      orderNumber: seg.orderNumber,
+      jobNumber: seg.jobNumber,
+      palletCount: seg.palletCount,
+      items: validItems,
+      rawTextSummary: segRawText || undefined,
+      confidenceScore:
+        validItems.length > 0
+          ? seg.separationUncertain || flaggedCount > 0 || (isGci && !seg.hasExplicitDocketNumber)
+            ? 80
+            : 100
+          : 0,
+      needsManualReview:
+        validItems.length === 0 ||
+        seg.separationUncertain ||
+        flaggedCount > 0 ||
+        (isGci && !seg.hasExplicitDocketNumber),
+      separationUncertain: seg.separationUncertain,
+      separationReason: seg.separationReason,
+      sourcePageNumbers: [...seg.pageNumbers],
+      extractionMethod: 'gemini-vision',
+      extractionEngineLabel: formatExtractionEngineLabel(segModelUsed, seg.fallbackUsed),
+      aiModelUsed: segModelUsed,
+      fallbackUsed: seg.fallbackUsed,
+      retryAttempts: totalRetries,
+      pagesScanned: seg.pageNumbers.length,
+      hasPrintedNoColumn: anyPrintedNoColumn,
+      firstVisibleRowNo: sortedNos.length > 0 ? sortedNos[0] : undefined,
+      lastVisibleRowNo: sortedNos.length > 0 ? sortedNos[sortedNos.length - 1] : undefined,
+      excludedRowNumbers:
+        segExcludedNos.size > 0 ? Array.from(segExcludedNos).sort((a, b) => a - b) : undefined,
+      flaggedRowCount: flaggedCount,
+      validationFlags: dedupWarnings.length > 0 ? dedupWarnings : undefined,
+      validationWarnings: dedupWarnings.length > 0 ? dedupWarnings : undefined,
+    });
+  }
+
+  const visionEndMs = Date.now();
+  const aggregatedTokenUsage = sumTokenUsageSummaries(
+    batchResponses.map((b) => b.diagnostics?.tokenUsage)
+  );
+  const aggregatedDiagnostics: OcrDiagnosticsSummary = {
+    configuredPrimaryModel:
+      batchResponses.find((b) => b.diagnostics?.configuredPrimaryModel)?.diagnostics
+        ?.configuredPrimaryModel || DEFAULT_PRIMARY_VISION_MODEL,
+    model: modelUsed,
+    fallbackUsed,
+    requestStartedAt: visionStartedAt,
+    requestCompletedAt: new Date(visionEndMs).toISOString(),
+    durationMs: Math.max(1, visionEndMs - visionStartMs),
+    statusCode: 200,
+    imageCount: batchResponses.reduce((sum, b) => sum + (b.diagnostics?.imageCount || 0), 0),
+    approxPayloadBytes: batchResponses.reduce(
+      (sum, b) => sum + (b.diagnostics?.approxPayloadBytes || 0),
+      0
+    ),
+    ...(aggregatedTokenUsage ? { tokenUsage: aggregatedTokenUsage } : {}),
+    attempts: batchResponses.flatMap((b) => b.diagnostics?.attempts || []),
+  };
+
+  const primary = builtDockets[0] || {
+    docketNumber: isGci ? '' : `DK-${Math.floor(10000 + Math.random() * 90000)}`,
+    supplier: isGci ? 'GCI' : 'Steel Fabrication Supplier',
+    deliveryDate: new Date().toISOString().slice(0, 10),
+    palletCount: 1,
+    items: [],
+    confidenceScore: 0,
+    needsManualReview: true,
+    extractionMethod: 'gemini-vision' as const,
+    extractionEngineLabel: formatExtractionEngineLabel(modelUsed, fallbackUsed),
+    aiModelUsed: modelUsed,
+    fallbackUsed,
+    retryAttempts: totalRetries,
+    pagesScanned: totalPages,
+  };
+
+  return {
+    ...primary,
+    aiModelUsed: modelUsed,
+    fallbackUsed,
+    extractionEngineLabel: formatExtractionEngineLabel(modelUsed, fallbackUsed),
+    pagesScanned: totalPages,
+    processingTimeMs: aggregatedDiagnostics.durationMs,
+    ocrDiagnostics: aggregatedDiagnostics,
+    separatedDockets: builtDockets,
+  };
+}
+
 /**
- * Extracts a batch of 1 or 2 pages in a SINGLE Gemini API call by passing each page's
- * high-resolution Upper (0%-58%) and Lower (42%-100%) slices as separate image parts in one call.
+ * Generates raw JSON extraction for a batch of pages using Express/Node @google/genai SDK.
  */
 async function extractPageBatchInOneCall(
   ai: any,
   Type: any,
   ThinkingLevel: any,
-  batchPages: Array<{ pageNumber: number; payload: PageSlicePayload }>,
+  batchPages: PlannedDocketBatch,
   totalPages: number,
   supplierHint?: string,
   requestTimeoutMs: number = GEMINI_REQUEST_TIMEOUT_MS
@@ -1857,29 +2646,12 @@ async function extractPageBatchInOneCall(
       requestTimeoutMs
     );
 
-  return {
-    docketNumber: String(parsed.docketNumber ?? parsed.referenceNumber ?? '').trim() || undefined,
-    supplier: parsed.supplier,
-    customerName: parsed.customerName,
-    deliveryDate: parsed.deliveryDate,
-    carrier: parsed.carrier,
-    orderNumber:
-      String(parsed.orderNumber ?? parsed.clientOrderNo ?? parsed.client_order_no ?? '').trim() ||
-      undefined,
-    jobNumber:
-      String(parsed.jobNumber ?? parsed.jobNo ?? parsed.job_no ?? '').trim() || undefined,
-    palletCount: parsed.palletCount,
-    validationWarnings: Array.isArray(parsed.validationWarnings) ? parsed.validationWarnings : [],
-    pageHeaders: Array.isArray(parsed.pageHeaders) ? parsed.pageHeaders : [],
-    hasPrintedNoColumn: parsed.hasPrintedNoColumn !== false,
-    firstVisibleRowNo: parsed.firstVisibleRowNo,
-    lastVisibleRowNo: parsed.lastVisibleRowNo,
-    items: Array.isArray(parsed.items) ? parsed.items : [],
+  return normalizeParsedBatchPayload(parsed, {
     modelUsed,
     fallbackUsed,
     retryAttempts,
     diagnostics,
-  };
+  });
 }
 
 /**
@@ -2102,592 +2874,34 @@ export async function extractDocketWithGeminiVision(
       : base64Images.map((img) => ({ fullDataUrl: img }));
 
   const totalPages = resolvedPayloads.length;
-  const isGci = isGciSupplierHint(supplierHint);
-
-  const pagesPerBatch = totalPages >= 5 ? 2 : 1;
-  const batches: Array<Array<{ pageNumber: number; payload: PageSlicePayload }>> = [];
-  for (let i = 0; i < totalPages; i += pagesPerBatch) {
-    const chunk: Array<{ pageNumber: number; payload: PageSlicePayload }> = [];
-    for (let j = i; j < Math.min(totalPages, i + pagesPerBatch); j++) {
-      chunk.push({ pageNumber: j + 1, payload: resolvedPayloads[j] });
-    }
-    batches.push(chunk);
-  }
-
+  const batches = planDocketExtractionBatches(resolvedPayloads);
   const batchTimeoutMs =
-    pagesPerBatch > 1 || totalPages > 1
+    batches[0]?.length > 1 || totalPages > 1
       ? GEMINI_MULTI_PAGE_REQUEST_TIMEOUT_MS
       : GEMINI_REQUEST_TIMEOUT_MS;
 
-  const batchResponses: BatchExtractionResponse[] = [];
-  for (let i = 0; i < batches.length; i += 3) {
-    const wave = batches.slice(i, i + 3);
-    const waveRes = await Promise.all(
-      wave.map((b) =>
-        extractPageBatchInOneCall(ai, Type, ThinkingLevel, b, totalPages, supplierHint, batchTimeoutMs)
-      )
-    );
-    batchResponses.push(...waveRes);
-  }
-
-  // Segment pages into independent dockets using pageHeaders and row-numbering continuity
-  interface VisionPageMeta {
-    pageNumber: number;
-    explicitDocketNumber: string;
-    supplier?: string;
-    customerName?: string;
-    deliveryDate?: string;
-    orderNumber?: string;
-    jobNumber?: string;
-    carrier?: string;
-    palletCount?: number;
-    startsNewDocket?: boolean;
-    validationWarnings: string[];
-    rawItems: RawBatchItem[];
-    minRowNo?: number;
-    maxRowNo?: number;
-  }
-
-  const pageMetaMap = new Map<number, VisionPageMeta>();
-  for (let p = 1; p <= totalPages; p++) {
-    pageMetaMap.set(p, {
-      pageNumber: p,
-      explicitDocketNumber: '',
-      validationWarnings: [],
-      rawItems: [],
-    });
-  }
-
-  let anyPrintedNoColumn = false;
-  let modelUsed = DEFAULT_PRIMARY_VISION_MODEL;
-  let fallbackUsed = false;
-  let totalRetries = 0;
-
-  for (let bIdx = 0; bIdx < batchResponses.length; bIdx++) {
-    const bRes = batchResponses[bIdx];
-    modelUsed = bRes.modelUsed || modelUsed;
-    fallbackUsed = fallbackUsed || Boolean(bRes.fallbackUsed);
-    totalRetries += bRes.retryAttempts || 0;
-    if (bRes.hasPrintedNoColumn !== false) {
-      anyPrintedNoColumn = true;
-    }
-
-    const batchPageNums = batches[bIdx].map((b) => b.pageNumber);
-    const defaultPage = batchPageNums[0];
-
-    for (const ph of bRes.pageHeaders || []) {
-      const pNum = mapBatchPageNumber((ph as any).page ?? (ph as any).pageNumber, batchPageNums);
-      const meta = pageMetaMap.get(pNum)!;
-      const dn = String(ph.docketNumber ?? (ph as any).referenceNumber ?? '').trim();
-      const jn = String(ph.jobNumber ?? (ph as any).jobNo ?? (ph as any).job_no ?? '').trim();
-      const on = String(ph.orderNumber ?? (ph as any).clientOrderNo ?? (ph as any).client_order_no ?? '').trim();
-      if (dn && !meta.explicitDocketNumber) meta.explicitDocketNumber = dn;
-      if (ph.supplier && ph.supplier.trim() && !meta.supplier) meta.supplier = ph.supplier.trim();
-      if (ph.customerName && ph.customerName.trim() && !meta.customerName) {
-        meta.customerName = ph.customerName.trim();
-      }
-      if (ph.deliveryDate && !meta.deliveryDate) {
-        const trimmedDate = ph.deliveryDate.trim();
-        if (isGci) {
-          const normDate = normalizeGciDispatchDate(trimmedDate);
-          if (normDate) meta.deliveryDate = normDate;
-        } else if (/^\d{4}-\d{2}-\d{2}$/.test(trimmedDate)) {
-          meta.deliveryDate = trimmedDate;
-        }
-      }
-      if (on && !meta.orderNumber) meta.orderNumber = on;
-      if (jn && !meta.jobNumber) meta.jobNumber = jn;
-      if (ph.carrier && ph.carrier.trim() && !meta.carrier) meta.carrier = ph.carrier.trim();
-      if (ph.palletCount && ph.palletCount > 0 && !meta.palletCount) meta.palletCount = ph.palletCount;
-      if (ph.startsNewDocket) meta.startsNewDocket = true;
-    }
-
-    // Backfill first page of this batch when top-level batch fields exist and pageHeaders omitted them
-    const firstMeta = pageMetaMap.get(defaultPage)!;
-    const otherBatchIds = new Set(
-      batchPageNums.slice(1).flatMap((p) => {
-        const m = pageMetaMap.get(p);
-        return [m?.explicitDocketNumber, m?.jobNumber, m?.orderNumber].filter(Boolean) as string[];
-      })
-    );
-    const canBackfillBatchHeader = batchPageNums.length === 1 || (bRes.pageHeaders || []).length === 0;
-    if (
-      !firstMeta.explicitDocketNumber &&
-      bRes.docketNumber?.trim() &&
-      (canBackfillBatchHeader || !otherBatchIds.has(bRes.docketNumber.trim()))
-    ) {
-      firstMeta.explicitDocketNumber = bRes.docketNumber.trim();
-    }
-    if (!firstMeta.supplier && bRes.supplier?.trim()) firstMeta.supplier = bRes.supplier.trim();
-    if (!firstMeta.customerName && bRes.customerName?.trim()) {
-      firstMeta.customerName = bRes.customerName.trim();
-    }
-    if (!firstMeta.deliveryDate && bRes.deliveryDate) {
-      const trimmedDate = bRes.deliveryDate.trim();
-      if (isGci) {
-        const normDate = normalizeGciDispatchDate(trimmedDate);
-        if (normDate) firstMeta.deliveryDate = normDate;
-      } else if (/^\d{4}-\d{2}-\d{2}$/.test(trimmedDate)) {
-        firstMeta.deliveryDate = trimmedDate;
-      }
-    }
-    if (
-      !firstMeta.orderNumber &&
-      bRes.orderNumber?.trim() &&
-      (canBackfillBatchHeader || !otherBatchIds.has(bRes.orderNumber.trim()))
-    ) {
-      firstMeta.orderNumber = bRes.orderNumber.trim();
-    }
-    if (
-      !firstMeta.jobNumber &&
-      bRes.jobNumber?.trim() &&
-      (canBackfillBatchHeader || !otherBatchIds.has(bRes.jobNumber.trim()))
-    ) {
-      firstMeta.jobNumber = bRes.jobNumber.trim();
-    }
-    if (!firstMeta.carrier && bRes.carrier?.trim()) firstMeta.carrier = bRes.carrier.trim();
-    if (Array.isArray(bRes.validationWarnings) && bRes.validationWarnings.length > 0 && batchPageNums.length === 1) {
-      firstMeta.validationWarnings.push(...bRes.validationWarnings.map((w) => String(w || '').trim()).filter(Boolean));
-    }
-
-    for (const rawIt of bRes.items || []) {
-      const targetPage = mapBatchPageNumber((rawIt as any).page ?? (rawIt as any).pageNumber, batchPageNums);
-      const meta = pageMetaMap.get(targetPage)!;
-      meta.rawItems.push({ ...rawIt, page: targetPage });
-      const nVal = parseInt(parseCleanRowNo(rawIt.no), 10);
-      if (!Number.isNaN(nVal) && nVal > 0 && nVal <= 1500) {
-        meta.minRowNo = meta.minRowNo === undefined ? nVal : Math.min(meta.minRowNo, nVal);
-        meta.maxRowNo = meta.maxRowNo === undefined ? nVal : Math.max(meta.maxRowNo, nVal);
-      }
-    }
-  }
-
-  // Apply GCI-specific header field resolution per page BEFORE docket segmentation
-  if (isGci) {
-    for (let p = 1; p <= totalPages; p++) {
-      const meta = pageMetaMap.get(p)!;
-      const resolved = resolveGciPageHeaderFields(
-        {
-          docketNumber: meta.explicitDocketNumber,
-          jobNumber: meta.jobNumber,
-          orderNumber: meta.orderNumber,
-          deliveryDate: meta.deliveryDate,
-          supplier: meta.supplier,
-          validationWarnings: meta.validationWarnings,
-        },
-        {
-          selectableText: resolvedPayloads[p - 1]?.pdfSelectableText,
-          // Evaluate missingJobNo per-segment once we know whether p > 1 is an independent docket or genuine continuation
-          isContinuationWithoutHeader: p > 1,
-        }
-      );
-      meta.explicitDocketNumber = resolved.docketNumber;
-      meta.jobNumber = resolved.jobNumber;
-      meta.orderNumber = resolved.orderNumber;
-      if (resolved.deliveryDate) meta.deliveryDate = resolved.deliveryDate;
-      meta.supplier = 'GCI';
-      meta.validationWarnings = resolved.validationWarnings;
-    }
-  }
-
-  // Group pages into independent docket segments
-  interface VisionSegment {
-    docketKey: string;
-    explicitDocketNumber: string;
-    hasExplicitDocketNumber: boolean;
-    supplier: string;
-    customerName?: string;
-    deliveryDate: string;
-    carrier?: string;
-    orderNumber?: string;
-    jobNumber?: string;
-    palletCount: number;
-    pageNumbers: number[];
-    maxRowSeen: number;
-    rawItems: RawBatchItem[];
-    validationWarnings: string[];
-    separationUncertain: boolean;
-    separationReason?: string;
-  }
-
-  const segments: VisionSegment[] = [];
-  const normDocketKey = (s: string) => s.trim().toUpperCase().replace(/\s+/g, '');
-
-  for (let p = 1; p <= totalPages; p++) {
-    const meta = pageMetaMap.get(p)!;
-    const explicitKey = normDocketKey(meta.explicitDocketNumber);
-    const hasExplicit = explicitKey.length > 0;
-
-    if (segments.length === 0) {
-      if (isGci && !hasExplicit) {
-        const missingKey = `GCI-MISSING-JOB-P${p}-${Math.floor(100 + Math.random() * 900)}`;
-        const missingWarnings = Array.from(
-          new Set([...meta.validationWarnings, GCI_MISSING_JOB_NO_WARNING])
-        );
-        segments.push({
-          docketKey: missingKey,
-          explicitDocketNumber: '',
-          hasExplicitDocketNumber: false,
-          supplier: 'GCI',
-          customerName: meta.customerName,
-          deliveryDate: meta.deliveryDate || new Date().toISOString().slice(0, 10),
-          carrier: meta.carrier,
-          orderNumber: meta.orderNumber,
-          jobNumber: undefined,
-          palletCount: Math.max(1, meta.palletCount || 1),
-          pageNumbers: [p],
-          maxRowSeen: meta.maxRowNo || 0,
-          rawItems: [...meta.rawItems],
-          validationWarnings: missingWarnings,
-          separationUncertain: true,
-          separationReason: GCI_MISSING_JOB_NO_WARNING,
-        });
-      } else {
-        const fallbackDk = `DK-${Math.floor(10000 + Math.random() * 90000)}`;
-        segments.push({
-          docketKey: hasExplicit ? explicitKey : fallbackDk,
-          explicitDocketNumber: meta.explicitDocketNumber || fallbackDk,
-          hasExplicitDocketNumber: hasExplicit,
-          supplier: meta.supplier || 'Steel Fabrication Supplier',
-          customerName: meta.customerName,
-          deliveryDate: meta.deliveryDate || new Date().toISOString().slice(0, 10),
-          carrier: meta.carrier,
-          orderNumber: meta.orderNumber,
-          jobNumber: meta.jobNumber,
-          palletCount: Math.max(1, meta.palletCount || 1),
-          pageNumbers: [p],
-          maxRowSeen: meta.maxRowNo || 0,
-          rawItems: [...meta.rawItems],
-          validationWarnings: [...meta.validationWarnings],
-          separationUncertain: !hasExplicit && totalPages > 1,
-          separationReason:
-            !hasExplicit && totalPages > 1
-              ? 'Docket number not detected on page 1 — verify page boundaries.'
-              : undefined,
-        });
-      }
-      continue;
-    }
-
-    // Never merge pages whose explicit docket numbers differ!
-    if (hasExplicit) {
-      const existingSameDocket = segments.find(
-        (seg) => seg.hasExplicitDocketNumber && seg.docketKey === explicitKey
-      );
-      if (existingSameDocket) {
-        existingSameDocket.pageNumbers.push(p);
-        existingSameDocket.rawItems.push(...meta.rawItems);
-        existingSameDocket.validationWarnings.push(...meta.validationWarnings);
-        existingSameDocket.maxRowSeen = Math.max(existingSameDocket.maxRowSeen, meta.maxRowNo || 0);
-        if (!existingSameDocket.carrier && meta.carrier) existingSameDocket.carrier = meta.carrier;
-        if (!existingSameDocket.orderNumber && meta.orderNumber) existingSameDocket.orderNumber = meta.orderNumber;
-        if (!existingSameDocket.customerName && meta.customerName) existingSameDocket.customerName = meta.customerName;
-        if (!existingSameDocket.jobNumber && meta.jobNumber) existingSameDocket.jobNumber = meta.jobNumber;
-        existingSameDocket.palletCount = Math.max(existingSameDocket.palletCount, meta.palletCount || 1);
-      } else {
-        segments.push({
-          docketKey: explicitKey,
-          explicitDocketNumber: meta.explicitDocketNumber,
-          hasExplicitDocketNumber: true,
-          supplier: meta.supplier || 'Steel Fabrication Supplier',
-          customerName: meta.customerName,
-          deliveryDate: meta.deliveryDate || new Date().toISOString().slice(0, 10),
-          carrier: meta.carrier,
-          orderNumber: meta.orderNumber,
-          jobNumber: meta.jobNumber,
-          palletCount: Math.max(1, meta.palletCount || 1),
-          pageNumbers: [p],
-          maxRowSeen: meta.maxRowNo || 0,
-          rawItems: [...meta.rawItems],
-          validationWarnings: [...meta.validationWarnings],
-          separationUncertain: false,
-        });
-      }
-      continue;
-    }
-
-    // No explicit docket number on this page: decide continuation vs uncertain boundary split
-    const prevSeg = segments[segments.length - 1];
-    const rowResetDetected =
-      meta.minRowNo !== undefined && meta.minRowNo <= 2 && prevSeg.maxRowSeen >= 3;
-    const orderChanged =
-      Boolean(meta.orderNumber && prevSeg.orderNumber && meta.orderNumber !== prevSeg.orderNumber);
-    const shouldSplitUncertain = Boolean(meta.startsNewDocket || rowResetDetected || orderChanged);
-
-    if (shouldSplitUncertain) {
-      if (isGci) {
-        const missingKey = `GCI-MISSING-JOB-P${p}-${Math.floor(100 + Math.random() * 900)}`;
-        const reason = `Page ${p} appears to start a new GCI docket (${
-          orderChanged ? 'Client Order No changed' : rowResetDetected ? 'row numbering restarted at 1' : 'new header detected'
-        }), but Job No is missing or unreadable. Enter the printed Job No into Docket / Ref # manually (Client Order No was not substituted).`;
-        // Only mark previous segment uncertain if it lacked an explicit Job No or the split wasn't clearly signaled by a new Client Order No / new docket flag
-        if (!prevSeg.hasExplicitDocketNumber || (!orderChanged && !meta.startsNewDocket)) {
-          prevSeg.separationUncertain = true;
-          prevSeg.separationReason = prevSeg.separationReason || 'Verify multi-page boundary against adjoining pages.';
-        }
-        segments.push({
-          docketKey: missingKey,
-          explicitDocketNumber: '',
-          hasExplicitDocketNumber: false,
-          supplier: 'GCI',
-          customerName: meta.customerName || prevSeg.customerName,
-          deliveryDate: meta.deliveryDate || prevSeg.deliveryDate,
-          carrier: meta.carrier,
-          orderNumber: meta.orderNumber,
-          jobNumber: undefined,
-          palletCount: Math.max(1, meta.palletCount || 1),
-          pageNumbers: [p],
-          maxRowSeen: meta.maxRowNo || 0,
-          rawItems: [...meta.rawItems],
-          validationWarnings: Array.from(new Set([...meta.validationWarnings, GCI_MISSING_JOB_NO_WARNING])),
-          separationUncertain: true,
-          separationReason: reason,
-        });
-      } else {
-        const fallbackDk = `DK-REVIEW-${p}-${Math.floor(100 + Math.random() * 900)}`;
-        const reason = `Page ${p} appears to start a new docket (${
-          rowResetDetected ? 'row numbering restarted at 1' : orderChanged ? 'order number changed' : 'new header detected'
-        }), but no distinct docket number could be read. Please verify and assign the correct docket number.`;
-        prevSeg.separationUncertain = true;
-        prevSeg.separationReason = prevSeg.separationReason || 'Verify multi-page boundary against adjoining pages.';
-        segments.push({
-          docketKey: fallbackDk,
-          explicitDocketNumber: fallbackDk,
-          hasExplicitDocketNumber: false,
-          supplier: meta.supplier || prevSeg.supplier,
-          customerName: meta.customerName || prevSeg.customerName,
-          deliveryDate: meta.deliveryDate || prevSeg.deliveryDate,
-          carrier: meta.carrier,
-          orderNumber: meta.orderNumber,
-          jobNumber: meta.jobNumber,
-          palletCount: Math.max(1, meta.palletCount || 1),
-          pageNumbers: [p],
-          maxRowSeen: meta.maxRowNo || 0,
-          rawItems: [...meta.rawItems],
-          validationWarnings: [...meta.validationWarnings],
-          separationUncertain: true,
-          separationReason: reason,
-        });
-      }
-    } else {
-      // Continuation page of previous docket
-      prevSeg.pageNumbers.push(p);
-      prevSeg.rawItems.push(...meta.rawItems);
-      prevSeg.validationWarnings.push(...meta.validationWarnings);
-      prevSeg.maxRowSeen = Math.max(prevSeg.maxRowSeen, meta.maxRowNo || 0);
-      prevSeg.palletCount = Math.max(prevSeg.palletCount, meta.palletCount || 1);
-    }
-  }
-
-  // Finalize each segment independently so row numbers in different dockets NEVER collide
-  const builtDockets: ExtractedDocketResult[] = [];
-
-  for (const seg of segments) {
-    const segByNo = new Map<number, ExtractedDocketItem>();
-    const segExcludedNos = new Set<number>();
-    const segUnnumbered: ExtractedDocketItem[] = [];
-    const segPageMin = new Map<number, number>();
-    const segPageMax = new Map<number, number>();
-    let segMaxCandidate = 0;
-
-    for (const rawIt of seg.rawItems) {
-      if (isGci && isGciExcludedNonPartItem(rawIt.part, rawIt.desc)) {
-        const exNo = parseInt(parseCleanRowNo(rawIt.no), 10);
-        if (!Number.isNaN(exNo) && exNo > 0) {
-          segExcludedNos.add(exNo);
-        }
-        continue;
-      }
-      const norm = normalizeRawBatchItem(rawIt, seg.pageNumbers[0]);
-      if (!norm) continue;
-      if (isGci && isGciExcludedNonPartItem(norm.item.partNumber, norm.item.description)) {
-        const exNo = parseInt(norm.cleanNo, 10);
-        if (!Number.isNaN(exNo) && exNo > 0) {
-          segExcludedNos.add(exNo);
-        }
-        continue;
-      }
-      const numNo = parseInt(norm.cleanNo, 10);
-      const itemPage = norm.item.pageNumber || seg.pageNumbers[0];
-
-      if (!Number.isNaN(numNo) && numNo > 0 && numNo <= 1500) {
-        if (numNo > segMaxCandidate) segMaxCandidate = numNo;
-        segPageMin.set(itemPage, Math.min(segPageMin.get(itemPage) ?? numNo, numNo));
-        segPageMax.set(itemPage, Math.max(segPageMax.get(itemPage) ?? numNo, numNo));
-
-        const existing = segByNo.get(numNo);
-        if (!existing) {
-          segByNo.set(numNo, { ...norm.item, itemNumber: String(numNo) });
-        } else if (existing.pageNumber === itemPage) {
-          segByNo.set(numNo, {
-            ...existing,
-            partNumber:
-              existing.partNumber && existing.partNumber !== 'PART'
-                ? existing.partNumber
-                : norm.item.partNumber,
-            description:
-              norm.item.description.length > existing.description.length
-                ? norm.item.description
-                : existing.description,
-            revision: existing.revision || norm.item.revision,
-            material: existing.material || norm.item.material,
-            thickness: existing.thickness || norm.item.thickness,
-            dimensions: existing.dimensions || norm.item.dimensions,
-            weight: existing.weight || norm.item.weight,
-            quantity: existing.quantity || norm.item.quantity,
-          });
-        } else {
-          segUnnumbered.push(norm.item);
-        }
-      } else {
-        segUnnumbered.push(norm.item);
-      }
-    }
-
-    // Pass 2: Missing row recovery scoped strictly to this segment's pages
-    if (
-      anyPrintedNoColumn &&
-      segMaxCandidate > 1 &&
-      segMaxCandidate <= 600 &&
-      segUnnumbered.length === 0
-    ) {
-      const missingNos: number[] = [];
-      for (let n = 1; n <= segMaxCandidate; n++) {
-        if (!segByNo.has(n) && !segExcludedNos.has(n)) missingNos.push(n);
-      }
-      if (missingNos.length > 0 && missingNos.length <= 60) {
-        const missingPerPage = new Map<number, Set<number>>();
-        for (const mNo of missingNos) {
-          let targetP = seg.pageNumbers[0];
-          for (const p of seg.pageNumbers) {
-            const pMin = segPageMin.get(p) ?? 1;
-            const pMax = segPageMax.get(p) ?? segMaxCandidate;
-            if (mNo >= pMin && mNo <= pMax) {
-              targetP = p;
-              break;
-            }
-          }
-          if (!missingPerPage.has(targetP)) missingPerPage.set(targetP, new Set());
-          missingPerPage.get(targetP)!.add(mNo);
-        }
-        const recoveryPayloads = Array.from(missingPerPage.entries()).map(([pNum, set]) => ({
-          pageNumber: pNum,
-          payload: resolvedPayloads[pNum - 1],
-          missingNos: Array.from(set).sort((a, b) => a - b),
-        }));
-        for (let i = 0; i < recoveryPayloads.length; i += 3) {
-          const chunk = recoveryPayloads.slice(i, i + 3);
-          const recoveredRaw = await recoverMissingRowsBatch(ai, Type, ThinkingLevel, chunk);
-          for (const r of recoveredRaw) {
-            if (isGci && isGciExcludedNonPartItem(r.part, r.desc)) {
-              const exNo = parseInt(parseCleanRowNo(r.no), 10);
-              if (!Number.isNaN(exNo) && exNo > 0) segExcludedNos.add(exNo);
-              continue;
-            }
-            const norm = normalizeRawBatchItem(r, chunk[0].pageNumber);
-            if (!norm) continue;
-            if (isGci && isGciExcludedNonPartItem(norm.item.partNumber, norm.item.description)) {
-              const exNo = parseInt(norm.cleanNo, 10);
-              if (!Number.isNaN(exNo) && exNo > 0) segExcludedNos.add(exNo);
-              continue;
-            }
-            const numNo = parseInt(norm.cleanNo, 10);
-            if (!Number.isNaN(numNo) && numNo > 0 && !segByNo.has(numNo)) {
-              segByNo.set(numNo, { ...norm.item, itemNumber: String(numNo) });
-            }
-          }
-        }
-      }
-    }
-
-    const validItems: ExtractedDocketItem[] = [];
-    const sortedNos = Array.from(segByNo.keys()).sort((a, b) => a - b);
-    for (const n of sortedNos) {
-      validItems.push(segByNo.get(n)!);
-    }
-    let nextSeq = (sortedNos.length > 0 ? sortedNos[sortedNos.length - 1] : startItemIndex - 1) + 1;
-    for (const unnum of segUnnumbered) {
-      validItems.push({ ...unnum, itemNumber: String(nextSeq++) });
-    }
-
-    const dedupWarnings = Array.from(new Set(seg.validationWarnings.filter(Boolean)));
-    const flaggedCount = validItems.filter((it) => it.confidence === 'low').length;
-    const segRawText = seg.pageNumbers
-      .map((pNum) => resolvedPayloads[pNum - 1]?.pdfSelectableText?.trim())
-      .filter(Boolean)
-      .join('\n')
-      .trim();
-
-    builtDockets.push({
-      docketNumber: seg.explicitDocketNumber,
-      supplier: isGci ? 'GCI' : seg.supplier,
-      customerName: seg.customerName,
-      deliveryDate: seg.deliveryDate,
-      carrier: seg.carrier,
-      orderNumber: seg.orderNumber,
-      jobNumber: seg.jobNumber,
-      palletCount: seg.palletCount,
-      items: validItems,
-      rawTextSummary: segRawText || undefined,
-      confidenceScore: validItems.length > 0 ? (seg.separationUncertain || flaggedCount > 0 || (isGci && !seg.hasExplicitDocketNumber) ? 80 : 100) : 0,
-      needsManualReview: validItems.length === 0 || seg.separationUncertain || flaggedCount > 0 || (isGci && !seg.hasExplicitDocketNumber),
-      separationUncertain: seg.separationUncertain,
-      separationReason: seg.separationReason,
-      sourcePageNumbers: [...seg.pageNumbers],
-      extractionMethod: 'gemini-vision',
-      extractionEngineLabel: `Gemini (${modelUsed})`,
-      aiModelUsed: modelUsed,
-      fallbackUsed,
-      retryAttempts: totalRetries,
-      pagesScanned: seg.pageNumbers.length,
-      hasPrintedNoColumn: anyPrintedNoColumn,
-      firstVisibleRowNo: sortedNos.length > 0 ? sortedNos[0] : undefined,
-      lastVisibleRowNo: sortedNos.length > 0 ? sortedNos[sortedNos.length - 1] : undefined,
-      excludedRowNumbers: segExcludedNos.size > 0 ? Array.from(segExcludedNos).sort((a, b) => a - b) : undefined,
-      flaggedRowCount: flaggedCount,
-      validationFlags: dedupWarnings.length > 0 ? dedupWarnings : undefined,
-      validationWarnings: dedupWarnings.length > 0 ? dedupWarnings : undefined,
-    });
-  }
-
-  const visionEndMs = Date.now();
-  const aggregatedTokenUsage = sumTokenUsageSummaries(
-    batchResponses.map((b) => b.diagnostics?.tokenUsage)
+  const batchResponses = await executeDocketBatchWaves(batches, (b) =>
+    extractPageBatchInOneCall(ai, Type, ThinkingLevel, b, totalPages, supplierHint, batchTimeoutMs)
   );
-  const aggregatedDiagnostics: OcrDiagnosticsSummary = {
-    model: modelUsed,
-    requestStartedAt: visionStartedAt,
-    requestCompletedAt: new Date(visionEndMs).toISOString(),
-    durationMs: Math.max(1, visionEndMs - visionStartMs),
-    statusCode: 200,
-    imageCount: batchResponses.reduce((sum, b) => sum + (b.diagnostics?.imageCount || 0), 0),
-    approxPayloadBytes: batchResponses.reduce((sum, b) => sum + (b.diagnostics?.approxPayloadBytes || 0), 0),
-    ...(aggregatedTokenUsage ? { tokenUsage: aggregatedTokenUsage } : {}),
-    attempts: batchResponses.flatMap((b) => b.diagnostics?.attempts || []),
-  };
 
-  const primary = builtDockets[0] || {
-    docketNumber: `DK-${Math.floor(10000 + Math.random() * 90000)}`,
-    supplier: 'Steel Fabrication Supplier',
-    deliveryDate: new Date().toISOString().slice(0, 10),
-    palletCount: 1,
-    items: [],
-    confidenceScore: 0,
-    needsManualReview: true,
-    extractionMethod: 'ai-vision' as const,
-    aiModelUsed: modelUsed,
-    fallbackUsed,
-    retryAttempts: totalRetries,
-    pagesScanned: totalPages,
-  };
-
-  return {
-    ...primary,
-    pagesScanned: totalPages,
-    processingTimeMs: aggregatedDiagnostics.durationMs,
-    ocrDiagnostics: aggregatedDiagnostics,
-    separatedDockets: builtDockets,
-  };
+  return finalizeExtractedDocketBatches({
+    batches,
+    batchResponses,
+    resolvedPayloads,
+    startItemIndex,
+    supplierHint,
+    visionStartedAt,
+    visionStartMs,
+    recoverMissingRows: async (recoveryPayloads) => {
+      const recoveredAll: RawBatchItem[] = [];
+      for (let i = 0; i < recoveryPayloads.length; i += MAX_CONCURRENT_OCR_BATCHES) {
+        const chunk = recoveryPayloads.slice(i, i + MAX_CONCURRENT_OCR_BATCHES);
+        const recovered = await recoverMissingRowsBatch(ai, Type, ThinkingLevel, chunk);
+        recoveredAll.push(...recovered);
+      }
+      return recoveredAll;
+    },
+  });
 }
 
 /**
@@ -2831,4 +3045,521 @@ Rules:
     rawText: String(parsed.rawText || '').trim(),
     confidence: String(parsed.confidence || 'high').toLowerCase(),
   };
+}
+
+export interface CloudflareRestLogCallback {
+  (level: 'info' | 'warn' | 'error', event: string, meta?: Record<string, unknown>): void;
+}
+
+async function callGeminiRestSingleAttemptShared(
+  apiKey: string,
+  model: string,
+  systemInstruction: string,
+  parts: Array<Record<string, unknown>>,
+  responseSchema: Record<string, unknown>,
+  timeoutMs: number = GEMINI_REQUEST_TIMEOUT_MS
+): Promise<{ text: string; statusCode: number; tokenUsage?: TokenUsageSummary }> {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+
+  const generationConfig: Record<string, unknown> = {
+    responseMimeType: 'application/json',
+    responseSchema,
+  };
+  if (model.includes('gemini-4-hydrogen')) {
+    generationConfig.thinkingConfig = { thinkingLevel: 'LOW' };
+  }
+
+  const requestBody = {
+    systemInstruction: {
+      parts: [{ text: systemInstruction }],
+    },
+    contents: [{ parts }],
+    generationConfig,
+  };
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(requestBody),
+      signal: controller.signal,
+    });
+  } catch (fetchErr: any) {
+    clearTimeout(timer);
+    if (controller.signal.aborted || fetchErr?.name === 'AbortError') {
+      const timeoutErr: any = new Error(
+        `Gemini API request to ${model} timed out after ${Math.round(timeoutMs / 1000)}s (HTTP 504).`
+      );
+      timeoutErr.status = 504;
+      timeoutErr.code = 'GEMINI_TIMEOUT';
+      timeoutErr.isTimeout = true;
+      throw timeoutErr;
+    }
+    throw fetchErr;
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (!response.ok) {
+    const errText = await response.text();
+    const err: any = new Error(`Gemini API error (${response.status}): ${errText.slice(0, 260)}`);
+    err.status = response.status;
+    throw err;
+  }
+
+  const result: any = await response.json();
+  const text = result?.candidates?.[0]?.content?.parts?.[0]?.text;
+  if (!text) {
+    const emptyErr: any = new Error(
+      'Malformed OCR response: Empty response received from Gemini AI model.'
+    );
+    emptyErr.status = response.status || 502;
+    throw emptyErr;
+  }
+  const tokenUsage = extractTokenUsageFromGeminiResponse(result);
+  return { text, statusCode: response.status || 200, ...(tokenUsage ? { tokenUsage } : {}) };
+}
+
+export async function executeGeminiRestWithRetryAndFallback(params: {
+  apiKey: string;
+  primaryModel: string;
+  fallbackModels: string[];
+  cooldownMap: Map<string, number>;
+  modelCooldownMs?: number;
+  transientCooldownMs?: number;
+  systemInstruction: string;
+  parts: Array<Record<string, unknown>>;
+  responseSchema: Record<string, unknown>;
+  mode?: 'batch' | 'recovery' | 'label';
+  timeoutMs?: number;
+  maxTotalBudgetMs?: number;
+  requestDeadlineMs?: number;
+  minViableFallbackTimeoutMs?: number;
+  baseBackoffMs?: number;
+  onLog?: CloudflareRestLogCallback;
+}): Promise<{
+  parsed: any;
+  modelUsed: string;
+  fallbackUsed: boolean;
+  retryAttempts: number;
+  diagnostics: OcrDiagnosticsSummary;
+}> {
+  const {
+    apiKey,
+    primaryModel,
+    fallbackModels,
+    cooldownMap,
+    modelCooldownMs = 5 * 60 * 1000,
+    transientCooldownMs = 60 * 1000,
+    systemInstruction,
+    parts,
+    responseSchema,
+    mode = 'batch',
+    timeoutMs = GEMINI_REQUEST_TIMEOUT_MS,
+    maxTotalBudgetMs = GEMINI_MULTI_PAGE_REQUEST_TIMEOUT_MS,
+    requestDeadlineMs,
+    minViableFallbackTimeoutMs = MIN_VIABLE_FALLBACK_TIMEOUT_MS,
+    baseBackoffMs = INITIAL_BACKOFF_MS,
+    onLog,
+  } = params;
+
+  const allConfiguredModels = [primaryModel, ...fallbackModels];
+  const nowMs = Date.now();
+  const { imageCount, approxPayloadBytes } = summarizePartsForDiagnostics(parts);
+  const overallStartMs = Date.now();
+  const overallStartedAt = new Date(overallStartMs).toISOString();
+  const effectiveDeadlineMs = requestDeadlineMs ?? overallStartMs + maxTotalBudgetMs;
+  const attemptDiagnostics: OcrAttemptDiagnostics[] = [];
+
+  const candidateModels = [
+    ...allConfiguredModels.filter((m) => (cooldownMap.get(m) || 0) <= nowMs),
+    ...allConfiguredModels.filter((m) => (cooldownMap.get(m) || 0) > nowMs),
+  ];
+
+  let totalRetryAttempts = 0;
+  let lastError: any = null;
+  let lastClassification: ReturnType<typeof classifyGeminiError> | null = null;
+  let skippedFallbackReason: string | undefined;
+
+  for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
+    const model = candidateModels[mIdx];
+    const isFallback = model !== primaryModel;
+    const maxRetries = MAX_AUTOMATIC_RETRIES;
+
+    const remainingBeforeModelMs = effectiveDeadlineMs - Date.now();
+    const minRequiredForModelMs = isFallback
+      ? Math.min(timeoutMs, minViableFallbackTimeoutMs)
+      : Math.min(timeoutMs, 4000);
+
+    if (remainingBeforeModelMs < minRequiredForModelMs) {
+      if (isFallback) {
+        skippedFallbackReason = `Fallback to ${model} was not started because only ${Math.max(
+          0,
+          Math.round(remainingBeforeModelMs / 1000)
+        )}s remained (minimum ${Math.round(minRequiredForModelMs / 1000)}s required).`;
+        onLog?.('warn', 'fallback_skipped_insufficient_budget', {
+          configuredPrimaryModel: primaryModel,
+          model,
+          remainingMs: remainingBeforeModelMs,
+          minRequiredMs: minRequiredForModelMs,
+          imageCount,
+          approxPayloadBytes,
+        });
+      }
+      break;
+    }
+
+    onLog?.('info', isFallback ? 'model_fallback_selected' : 'model_selected', {
+      configuredPrimaryModel: primaryModel,
+      model,
+      isFallback,
+      mode,
+      imageCount,
+      approxPayloadBytes,
+    });
+
+    for (let retry = 0; retry <= maxRetries; retry++) {
+      const remainingBudgetMs = effectiveDeadlineMs - Date.now();
+      const minRequiredForAttemptMs =
+        isFallback || retry > 0
+          ? Math.min(timeoutMs, minViableFallbackTimeoutMs)
+          : Math.min(timeoutMs, 4000);
+      if (remainingBudgetMs < minRequiredForAttemptMs) {
+        if (isFallback && !skippedFallbackReason) {
+          skippedFallbackReason = `Fallback to ${model} stopped because only ${Math.max(
+            0,
+            Math.round(remainingBudgetMs / 1000)
+          )}s remained (minimum ${Math.round(minRequiredForAttemptMs / 1000)}s required).`;
+        }
+        break;
+      }
+
+      const attemptTimeoutMs = Math.min(timeoutMs, remainingBudgetMs);
+      const attemptStartMs = Date.now();
+      const requestStartedAt = new Date(attemptStartMs).toISOString();
+
+      try {
+        const { text: rawJsonText, statusCode, tokenUsage } =
+          await callGeminiRestSingleAttemptShared(
+            apiKey,
+            model,
+            systemInstruction,
+            parts,
+            responseSchema,
+            attemptTimeoutMs
+          );
+        const parsed = validateAndParseOcrJsonResponse(rawJsonText, mode);
+        const attemptEndMs = Date.now();
+        const requestCompletedAt = new Date(attemptEndMs).toISOString();
+        const durationMs = Math.max(1, attemptEndMs - attemptStartMs);
+
+        attemptDiagnostics.push({
+          model,
+          attempt: retry + 1,
+          requestStartedAt,
+          requestCompletedAt,
+          durationMs,
+          statusCode,
+          imageCount,
+          approxPayloadBytes,
+          ...(tokenUsage ? { tokenUsage } : {}),
+        });
+
+        onLog?.('info', 'extraction_succeeded', {
+          configuredPrimaryModel: primaryModel,
+          model,
+          isFallback,
+          fallbackUsed: isFallback,
+          retryAttempts: totalRetryAttempts,
+          requestStartedAt,
+          requestCompletedAt,
+          durationMs,
+          statusCode,
+          imageCount,
+          approxPayloadBytes,
+          ...(tokenUsage ? { tokenUsage } : {}),
+          itemsExtracted: Array.isArray(parsed?.items) ? parsed.items.length : 1,
+        });
+
+        const diagnostics: OcrDiagnosticsSummary = {
+          configuredPrimaryModel: primaryModel,
+          model,
+          fallbackUsed: isFallback,
+          requestStartedAt: overallStartedAt,
+          requestCompletedAt,
+          durationMs: Math.max(1, attemptEndMs - overallStartMs),
+          statusCode,
+          imageCount,
+          approxPayloadBytes,
+          ...(tokenUsage ? { tokenUsage } : {}),
+          attempts: attemptDiagnostics,
+        };
+
+        return {
+          parsed,
+          modelUsed: model,
+          fallbackUsed: isFallback,
+          retryAttempts: totalRetryAttempts,
+          diagnostics,
+        };
+      } catch (err: any) {
+        const attemptEndMs = Date.now();
+        const requestCompletedAt = new Date(attemptEndMs).toISOString();
+        const durationMs = Math.max(1, attemptEndMs - attemptStartMs);
+        lastError = err;
+        const classification = classifyGeminiError(err);
+        lastClassification = classification;
+        const msg = String(err?.message || '');
+        const isValidationFailure = /Malformed|Incomplete OCR|Invalid OCR item/i.test(msg);
+
+        attemptDiagnostics.push({
+          model,
+          attempt: retry + 1,
+          requestStartedAt,
+          requestCompletedAt,
+          durationMs,
+          statusCode: classification.statusCode,
+          errorCode: classification.errorCode,
+          timedOut: classification.isTimeout,
+          providerErrorMessage: classification.cleanMessage,
+          imageCount,
+          approxPayloadBytes,
+        });
+
+        onLog?.('warn', 'extraction_attempt_failed', {
+          configuredPrimaryModel: primaryModel,
+          model,
+          isFallback,
+          attempt: retry + 1,
+          maxAttempts: maxRetries + 1,
+          requestStartedAt,
+          requestCompletedAt,
+          durationMs,
+          statusCode: classification.statusCode,
+          errorCode: classification.errorCode,
+          timedOut: classification.isTimeout,
+          providerErrorMessage: classification.cleanMessage,
+          imageCount,
+          approxPayloadBytes,
+          isRetryable: classification.isRetryableAvailabilityError || isValidationFailure,
+          reason: classification.cleanMessage,
+        });
+
+        if (!isValidationFailure && (classification.isAuthError || classification.statusCode === 400)) {
+          const permErr: any = new Error(classification.cleanMessage);
+          permErr.status = classification.statusCode;
+          permErr.code = classification.errorCode;
+          permErr.retryable = false;
+          permErr.diagnostics = {
+            configuredPrimaryModel: primaryModel,
+            model,
+            fallbackUsed: attemptDiagnostics.some((a) => a.model !== primaryModel),
+            requestStartedAt: overallStartedAt,
+            requestCompletedAt,
+            durationMs: Math.max(1, attemptEndMs - overallStartMs),
+            statusCode: classification.statusCode,
+            providerErrorMessage: buildExhaustedOcrErrorMessage(attemptDiagnostics),
+            imageCount,
+            approxPayloadBytes,
+            attempts: attemptDiagnostics,
+          } satisfies OcrDiagnosticsSummary;
+          throw permErr;
+        }
+
+        if (
+          !isValidationFailure &&
+          (classification.isInvalidModel ||
+            classification.isModelDailyQuotaExhausted ||
+            classification.isTimeout)
+        ) {
+          cooldownMap.set(
+            model,
+            Date.now() + (classification.isTimeout ? transientCooldownMs : modelCooldownMs)
+          );
+          onLog?.('info', 'model_fast_failover', {
+            failedModel: model,
+            nextModel: candidateModels[mIdx + 1] || 'none',
+            statusCode: classification.statusCode,
+            errorCode: classification.errorCode,
+          });
+          break;
+        }
+
+        if ((classification.isRetryableAvailabilityError || isValidationFailure) && retry < maxRetries) {
+          const waitMs = computeExponentialBackoffWithJitter(retry + 1, baseBackoffMs);
+          const remainingAfterWaitMs = effectiveDeadlineMs - Date.now() - waitMs;
+          if (remainingAfterWaitMs < Math.min(timeoutMs, minViableFallbackTimeoutMs)) {
+            if (classification.isHighDemand503 || classification.isRateLimit) {
+              cooldownMap.set(model, Date.now() + transientCooldownMs);
+            }
+            break;
+          }
+          totalRetryAttempts++;
+          onLog?.('info', 'retrying_after_backoff', {
+            model,
+            retryAttempt: retry + 1,
+            maxRetries,
+            waitMs,
+            statusCode: classification.statusCode,
+          });
+          await sleep(waitMs);
+          continue;
+        }
+
+        if (classification.isHighDemand503 || classification.isRateLimit) {
+          cooldownMap.set(model, Date.now() + transientCooldownMs);
+        }
+      }
+    }
+  }
+
+  const finalClassification = lastClassification || classifyGeminiError(lastError);
+  const overallEndMs = Date.now();
+  const overallCompletedAt = new Date(overallEndMs).toISOString();
+  const firstPrimaryAttempt = attemptDiagnostics.find((a) => a.model === primaryModel);
+  const lastAttempt = attemptDiagnostics[attemptDiagnostics.length - 1];
+  const anyTimeout = attemptDiagnostics.some((a) => a.timedOut) || finalClassification.isTimeout;
+  const effectiveStatus = anyTimeout ? 504 : finalClassification.statusCode;
+  const effectiveCode = anyTimeout ? 'GEMINI_TIMEOUT' : finalClassification.errorCode;
+  const attemptHistoryMessage =
+    buildExhaustedOcrErrorMessage(attemptDiagnostics, skippedFallbackReason) ||
+    finalClassification.cleanMessage ||
+    'Gemini AI could not process the docket after automatic retries and model fallback.';
+
+  const failureDiagnostics: OcrDiagnosticsSummary = {
+    configuredPrimaryModel: primaryModel,
+    model: firstPrimaryAttempt?.model || lastAttempt?.model || primaryModel,
+    fallbackUsed: attemptDiagnostics.some((a) => a.model !== primaryModel),
+    requestStartedAt: overallStartedAt,
+    requestCompletedAt: overallCompletedAt,
+    durationMs: Math.max(1, overallEndMs - overallStartMs),
+    statusCode: effectiveStatus,
+    providerErrorMessage: attemptHistoryMessage,
+    imageCount,
+    approxPayloadBytes,
+    attempts: attemptDiagnostics,
+  };
+
+  onLog?.('error', 'all_models_and_retries_exhausted', {
+    configuredPrimaryModel: primaryModel,
+    primaryModel,
+    fallbackModels: fallbackModels.join(','),
+    totalRetryAttempts,
+    requestStartedAt: overallStartedAt,
+    requestCompletedAt: overallCompletedAt,
+    durationMs: failureDiagnostics.durationMs,
+    statusCode: effectiveStatus,
+    errorCode: effectiveCode,
+    providerErrorMessage: attemptHistoryMessage,
+    imageCount,
+    approxPayloadBytes,
+    error: attemptHistoryMessage,
+  });
+
+  const finalErr: any = new Error(attemptHistoryMessage);
+  finalErr.status = effectiveStatus;
+  finalErr.code = effectiveCode;
+  finalErr.retryable =
+    finalClassification.isRetryableAvailabilityError || anyTimeout;
+  finalErr.diagnostics = failureDiagnostics;
+  throw finalErr;
+}
+
+export async function executeCloudflareRestExtractDocket(params: {
+  apiKey: string;
+  resolvedPayloads: PageSlicePayload[];
+  supplierHint?: string;
+  startItemIndex?: number;
+  primaryModel: string;
+  fallbackModels: string[];
+  cooldownMap: Map<string, number>;
+  modelCooldownMs?: number;
+  transientCooldownMs?: number;
+  timeoutMs?: number;
+  maxTotalBudgetMs?: number;
+  minViableFallbackTimeoutMs?: number;
+  baseBackoffMs?: number;
+  onLog?: CloudflareRestLogCallback;
+}): Promise<ExtractedDocketResult> {
+  const {
+    apiKey,
+    resolvedPayloads,
+    supplierHint,
+    startItemIndex = 1,
+    primaryModel,
+    fallbackModels,
+    cooldownMap,
+    modelCooldownMs,
+    transientCooldownMs,
+    timeoutMs = GEMINI_REQUEST_TIMEOUT_MS,
+    maxTotalBudgetMs = GEMINI_MULTI_PAGE_REQUEST_TIMEOUT_MS,
+    minViableFallbackTimeoutMs = MIN_VIABLE_FALLBACK_TIMEOUT_MS,
+    baseBackoffMs = INITIAL_BACKOFF_MS,
+    onLog,
+  } = params;
+
+  const visionStartMs = Date.now();
+  const visionStartedAt = new Date(visionStartMs).toISOString();
+  const requestDeadlineMs = visionStartMs + maxTotalBudgetMs;
+  const totalPages = resolvedPayloads.length;
+  const batches = planDocketExtractionBatches(resolvedPayloads);
+  const systemInstruction = DOCKET_EXTRACTION_SYSTEM_INSTRUCTION;
+  const responseSchema = buildRestDocketResponseSchema();
+
+  const batchResponses = await executeDocketBatchWaves(batches, async (batch) => {
+    const parts: Array<Record<string, unknown>> = [];
+    const pageDescriptions: string[] = [];
+    for (const bp of batch) {
+      const desc = appendPagePayloadParts(parts, bp.pageNumber, bp.payload);
+      pageDescriptions.push(desc);
+    }
+    const promptText = buildDocketExtractionPrompt(
+      pageDescriptions,
+      batch.map((b) => b.pageNumber),
+      totalPages,
+      supplierHint
+    );
+    parts.push({ text: promptText });
+
+    const { parsed, modelUsed, fallbackUsed, retryAttempts, diagnostics } =
+      await executeGeminiRestWithRetryAndFallback({
+        apiKey,
+        primaryModel,
+        fallbackModels,
+        cooldownMap,
+        modelCooldownMs,
+        transientCooldownMs,
+        systemInstruction,
+        parts,
+        responseSchema,
+        mode: 'batch',
+        timeoutMs,
+        maxTotalBudgetMs,
+        requestDeadlineMs,
+        minViableFallbackTimeoutMs,
+        baseBackoffMs,
+        onLog,
+      });
+
+    return normalizeParsedBatchPayload(parsed, {
+      modelUsed,
+      fallbackUsed,
+      retryAttempts,
+      diagnostics,
+    });
+  });
+
+  return finalizeExtractedDocketBatches({
+    batches,
+    batchResponses,
+    resolvedPayloads,
+    startItemIndex,
+    supplierHint,
+    visionStartedAt,
+    visionStartMs,
+  });
 }

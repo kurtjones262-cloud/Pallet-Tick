@@ -3,13 +3,23 @@ import fs from 'node:fs';
 import path from 'node:path';
 import dotenv from 'dotenv';
 dotenv.config({ quiet: true });
-import workerEntry from '../worker.ts';
-import { onRequestPost as pagesExtractPost } from '../functions/api/extract-docket.ts';
+import workerEntry, { clearWorkerModelCooldownsForTesting } from '../worker.ts';
+import {
+  onRequestPost as pagesExtractPost,
+  clearPagesModelCooldownsForTesting,
+} from '../functions/api/extract-docket.ts';
 import {
   DEFAULT_PRIMARY_VISION_MODEL,
   DEFAULT_FALLBACK_VISION_MODELS,
   GEMINI_REQUEST_TIMEOUT_MS,
   GEMINI_MULTI_PAGE_REQUEST_TIMEOUT_MS,
+  MIN_VIABLE_FALLBACK_TIMEOUT_MS,
+  MAX_CONCURRENT_OCR_BATCHES,
+  formatExtractionEngineLabel,
+  planDocketExtractionBatches,
+  executeDocketBatchWaves,
+  executeGeminiRestWithRetryAndFallback,
+  executeCloudflareRestExtractDocket,
   resolveConfiguredVisionModels,
   generateWithRetryAndFallback,
   appendPagePayloadParts,
@@ -116,7 +126,7 @@ async function runTests() {
   const geminiRequests: Array<{ url: string; body: any }> = [];
 
   try {
-    // Test 2a: Primary succeeds -> verifies thinkingLevel LOW & NO temperature/topP/topK/thinkingBudget
+    // Test 2a: Primary succeeds -> verifies parallel per-page batching, thinkingLevel LOW & NO temperature/topP/topK/thinkingBudget
     globalThis.fetch = (async (input: any, init?: RequestInit) => {
       const url = String(input);
       const parsedBody = init?.body ? JSON.parse(String(init.body)) : {};
@@ -127,29 +137,74 @@ async function runTests() {
       }
 
       if (url.includes('gemini-4-hydrogen:generateContent')) {
+        const partsText = (parsedBody?.contents?.[0]?.parts || [])
+          .map((p: any) => String(p?.text || ''))
+          .join('\n');
+        const isPage2 = /PAGE 2/i.test(partsText);
+        const payload = isPage2
+          ? {
+              docketNumber: '199105',
+              supplier: 'GCI',
+              customerName: 'Workshop Client Pty Ltd',
+              orderNumber: 'PO-773',
+              pageHeaders: [
+                {
+                  page: 2,
+                  docketNumber: '199105',
+                  supplier: 'GCI',
+                  orderNumber: 'PO-773',
+                  jobNumber: '199105',
+                  startsNewDocket: true,
+                },
+              ],
+              items: [
+                {
+                  page: 2,
+                  no: '1',
+                  part: 'GCI-901',
+                  desc: 'Bracket Assembly',
+                  rev: '02',
+                  qty: 6,
+                  unit: 'PCS',
+                  mat: '350Gr',
+                  thk: '6mm',
+                },
+              ],
+            }
+          : {
+              docketNumber: '199104',
+              supplier: 'Laser Central',
+              customerName: 'Workshop Client Pty Ltd',
+              orderNumber: 'PO-772',
+              pageHeaders: [
+                {
+                  page: 1,
+                  docketNumber: '199104',
+                  supplier: 'Laser Central',
+                  orderNumber: 'PO-772',
+                  startsNewDocket: false,
+                },
+              ],
+              items: [
+                {
+                  page: 1,
+                  no: '1',
+                  part: 'LC-001',
+                  desc: 'Frame Plate 4 EA',
+                  rev: 'A',
+                  qty: 4,
+                  unit: 'EA',
+                  mat: '250Gr',
+                  thk: '10mm',
+                },
+              ],
+            };
         return new Response(
           JSON.stringify({
             candidates: [
               {
                 content: {
-                  parts: [
-                    {
-                      text: JSON.stringify({
-                        docketNumber: '199104',
-                        supplier: 'Laser Central',
-                        customerName: 'Workshop Client Pty Ltd',
-                        orderNumber: 'PO-772',
-                        pageHeaders: [
-                          { pageNumber: 1, docketNumber: '199104', supplier: 'Laser Central', orderNumber: 'PO-772', startsNewDocket: false },
-                          { pageNumber: 2, docketNumber: '199105', supplier: 'GCI', orderNumber: 'PO-773', startsNewDocket: true },
-                        ],
-                        items: [
-                          { no: '1', part: 'LC-001', desc: 'Frame Plate 4 EA', rev: 'A', qty: 4, unit: 'EA', mat: '250Gr', thk: '10mm', pallet: 'Pallet 1', pageNumber: 1 },
-                          { no: '1', part: 'GCI-901', desc: 'Bracket Assembly', rev: '02', qty: 6, unit: 'PCS', mat: '350Gr', thk: '6mm', pallet: 'Pallet 1', pageNumber: 2 },
-                        ],
-                      }),
-                    },
-                  ],
+                  parts: [{ text: JSON.stringify(payload) }],
                 },
               },
             ],
@@ -181,20 +236,22 @@ async function runTests() {
     assert.equal(extractRes.status, 200);
     const extractJson: any = await extractRes.json();
 
-    assert.equal(geminiRequests.length, 1);
-    const sentCfg = geminiRequests[0].body?.generationConfig || {};
-    assert.equal(sentCfg.thinkingConfig?.thinkingLevel, 'LOW');
-    assert.equal(sentCfg.temperature, undefined, 'Must not send temperature to gemini-4-hydrogen');
-    assert.equal(sentCfg.topP, undefined, 'Must not send topP');
-    assert.equal(sentCfg.topK, undefined, 'Must not send topK');
-    assert.equal(sentCfg.thinkingConfig?.thinkingBudget, undefined, 'Must not send thinkingBudget');
+    assert.equal(geminiRequests.length, 2, 'Worker must send 2 parallel per-page requests for a 2-page document');
+    for (const req of geminiRequests) {
+      const sentCfg = req.body?.generationConfig || {};
+      assert.equal(sentCfg.thinkingConfig?.thinkingLevel, 'LOW');
+      assert.equal(sentCfg.temperature, undefined, 'Must not send temperature to gemini-4-hydrogen');
+      assert.equal(sentCfg.topP, undefined, 'Must not send topP');
+      assert.equal(sentCfg.topK, undefined, 'Must not send topK');
+      assert.equal(sentCfg.thinkingConfig?.thinkingBudget, undefined, 'Must not send thinkingBudget');
+    }
 
     assert.equal(extractJson.extractionMethod, 'gemini-vision');
     assert.equal(extractJson.aiModelUsed, 'gemini-4-hydrogen');
     assert.equal(
       extractJson.separatedDockets?.length,
       2,
-      'Distinct docket numbers across pageHeaders must automatically separate into independent dockets'
+      'Distinct docket numbers across per-page batches must automatically separate into independent dockets'
     );
     assert.equal(extractJson.separatedDockets[0].docketNumber, '199104');
     assert.equal(extractJson.separatedDockets[1].docketNumber, '199105');
@@ -799,6 +856,434 @@ async function runTests() {
 
   console.log('  ✅ PASS: Dynamic timeouts, slow primary non-downgrade, safe diagnostic logs, payload deduplication, & Pages telemetry verified');
   passed += 18;
+
+  // ---------------------------------------------------------------------------
+  // 7g-7l. Cloudflare Worker/Pages Express Parity, Fallback Budget & UI Reporting
+  // ---------------------------------------------------------------------------
+  console.log('\n--- 7g-7l. Cloudflare Worker/Pages Per-Page Batching, 25s Fallback Guard & UI Model Attribution ---');
+  assert.equal(MIN_VIABLE_FALLBACK_TIMEOUT_MS, 25000);
+  assert.equal(MAX_CONCURRENT_OCR_BATCHES, 3);
+
+  // Batch planner & max concurrency 3 wave check
+  const fourPagePayloads = [1, 2, 3, 4].map((n) => ({ fullDataUrl: `data:image/jpeg;base64,P${n}` }));
+  const fourBatches = planDocketExtractionBatches(fourPagePayloads);
+  assert.equal(fourBatches.length, 4, '4-page document must plan 4 single-page batches');
+  const fiveBatches = planDocketExtractionBatches([
+    ...fourPagePayloads,
+    { fullDataUrl: 'data:image/jpeg;base64,P5' },
+  ]);
+  assert.equal(fiveBatches.length, 3, '5-page document must plan 3 batches (2+2+1)');
+  assert.deepEqual(
+    fiveBatches.map((b) => b.map((p) => p.pageNumber)),
+    [[1, 2], [3, 4], [5]]
+  );
+
+  let waveActive = 0;
+  let waveMaxActive = 0;
+  const waveResults = await executeDocketBatchWaves(fourBatches, async (batch) => {
+    waveActive++;
+    waveMaxActive = Math.max(waveMaxActive, waveActive);
+    await new Promise((r) => setTimeout(r, 15));
+    waveActive--;
+    return batch[0].pageNumber;
+  });
+  assert.equal(waveMaxActive, 3, 'executeDocketBatchWaves must cap concurrency at 3');
+  assert.deepEqual(waveResults, [1, 2, 3, 4]);
+
+  // 3-page GCI Worker & Pages extraction test (out-of-order response timing, 81 parts + non-part exclusion)
+  const makePageItems = (page: number, count: number, includeNonParts: boolean) => {
+    const rows: any[] = [];
+    for (let i = 1; i <= count; i++) {
+      rows.push({
+        page: 1, // Deliberately test that mapBatchPageNumber binds single-page batch back to its true page!
+        no: String(i),
+        part: `P${page}-PART-${String(i).padStart(2, '0')}`,
+        desc:
+          page === 1 && i === 1
+            ? `P${page}-PART-01 **TAPPED**`
+            : i === 7
+            ? `P${page}-PART-07 **NO CSK**`
+            : `Plate ${page}-${i}`,
+        rev: 'A',
+        qty: 2,
+      });
+    }
+    if (includeNonParts) {
+      rows.push({
+        page: 1,
+        no: String(count + 1),
+        part: 'CUSTOMER-LABELS',
+        desc: 'CUSTOMER LABELS',
+        qty: 1,
+      });
+      rows.push({
+        page: 1,
+        no: String(count + 2),
+        part: 'DELIVERY_EXCL',
+        desc: 'CUSTOMERS TRANSPORT',
+        qty: 1,
+      });
+    }
+    return rows;
+  };
+
+  const mockThreePageSlices = [
+    {
+      fullDataUrl: 'data:image/jpeg;base64,FULLP1',
+      upperDataUrl: 'data:image/jpeg;base64,UPPERP1',
+      lowerDataUrl: 'data:image/jpeg;base64,LOWERP1',
+      pdfSelectableText: 'Client Order No   Job No   Despatch Date\n72018   194322   12/11/2026',
+    },
+    {
+      fullDataUrl: 'data:image/jpeg;base64,FULLP2',
+      upperDataUrl: 'data:image/jpeg;base64,UPPERP2',
+      lowerDataUrl: 'data:image/jpeg;base64,LOWERP2',
+      pdfSelectableText: 'Client Order No   Job No   Despatch Date\n72046   194434   12/11/2026',
+    },
+    {
+      fullDataUrl: 'data:image/jpeg;base64,FULLP3',
+      upperDataUrl: 'data:image/jpeg;base64,UPPERP3',
+      lowerDataUrl: 'data:image/jpeg;base64,LOWERP3',
+      pdfSelectableText: 'Client Order No   Job No   Despatch Date\n72047   194459   12/11/2026',
+    },
+  ];
+
+  const runThreePageParityCheck = async (targetName: 'worker' | 'pages') => {
+    clearWorkerModelCooldownsForTesting();
+    clearPagesModelCooldownsForTesting();
+    const seenRequests: any[] = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+
+    globalThis.fetch = (async (_input: any, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      seenRequests.push(body);
+      const partsText = (body?.contents?.[0]?.parts || []).map((p: any) => p?.text || '').join('\n');
+      const pNum = /FULLP1/.test(JSON.stringify(body)) || /PAGE 1 - FULL PAGE VIEW/.test(partsText)
+        ? 1
+        : /FULLP2/.test(JSON.stringify(body)) || /PAGE 2 - FULL PAGE VIEW/.test(partsText)
+        ? 2
+        : 3;
+
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      // Stagger resolution order (page 2 fastest, page 3 middle, page 1 slowest)
+      const delayMs = pNum === 1 ? 35 : pNum === 2 ? 8 : 18;
+      await new Promise((r) => setTimeout(r, delayMs));
+      inFlight--;
+
+      const metaByPage: Record<number, { job: string; order: string; parts: number; excl: boolean }> = {
+        1: { job: '194322', order: '72018', parts: 42, excl: false },
+        2: { job: '194434', order: '72046', parts: 25, excl: true },
+        3: { job: '194459', order: '72047', parts: 14, excl: true },
+      };
+      const meta = metaByPage[pNum];
+      return new Response(
+        JSON.stringify({
+          usageMetadata: {
+            promptTokenCount: 1000 * pNum,
+            candidatesTokenCount: 100 * pNum,
+            thoughtsTokenCount: 20,
+            totalTokenCount: 1100 * pNum + 20,
+          },
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      docketNumber: meta.job,
+                      supplier: 'GCI',
+                      deliveryDate: '2026-11-12',
+                      orderNumber: meta.order,
+                      jobNumber: meta.job,
+                      pageHeaders: [
+                        {
+                          page: 1,
+                          docketNumber: meta.job,
+                          supplier: 'GCI',
+                          deliveryDate: '2026-11-12',
+                          orderNumber: meta.order,
+                          jobNumber: meta.job,
+                          startsNewDocket: true,
+                        },
+                      ],
+                      items: makePageItems(pNum, meta.parts, meta.excl),
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const req = new Request('http://localhost:3000/api/extract-docket', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ supplierHint: 'gci', pageSlices: mockThreePageSlices }),
+    });
+    const res =
+      targetName === 'worker'
+        ? await workerEntry.fetch(req, env)
+        : await pagesExtractPost({ request: req, env: { GEMINI_API_KEY: 'test-pages-key' } });
+
+    assert.equal(res.status, 200, `${targetName} 3-page extraction must return 200`);
+    const json: any = await res.json();
+    assert.equal(seenRequests.length, 3, `${targetName} must issue 3 per-page requests (not 1 monolithic request)`);
+    assert.equal(maxInFlight, 3, `${targetName} must run all 3 single-page requests in parallel (max concurrency 3)`);
+    assert.equal(json.separatedDockets?.length, 3, `${targetName} must produce 3 independent dockets`);
+    assert.deepEqual(
+      json.separatedDockets.map((d: any) => d.docketNumber),
+      ['194322', '194434', '194459']
+    );
+    assert.deepEqual(
+      json.separatedDockets.map((d: any) => d.orderNumber),
+      ['72018', '72046', '72047']
+    );
+    assert.deepEqual(
+      json.separatedDockets.map((d: any) => d.items.length),
+      [42, 25, 14],
+      `${targetName} must extract 81 physical parts (42 + 25 + 14) with non-parts excluded`
+    );
+    assert.deepEqual(
+      json.separatedDockets.map((d: any) => d.sourcePageNumbers),
+      [[1], [2], [3]],
+      `${targetName} must preserve original page ordering despite out-of-order Gemini completion`
+    );
+    assert.deepEqual(json.ocrDiagnostics?.tokenUsage, {
+      promptTokens: 6000,
+      outputTokens: 600,
+      thoughtsTokens: 60,
+      totalTokens: 6660,
+    });
+    for (const d of json.separatedDockets) {
+      assert.equal(d.validationWarnings, undefined, `${targetName}: no false Missing Job No warnings`);
+      assert.equal(d.separationUncertain, false);
+    }
+  };
+
+  try {
+    await runThreePageParityCheck('worker');
+    await runThreePageParityCheck('pages');
+
+    // Insufficient fallback budget (< minViableFallbackTimeoutMs): stops immediately & preserves primary Hydrogen error
+    const abortableHangFetch = (calledModels: string[]) =>
+      (async (input: any, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('gemini-4-hydrogen')) calledModels.push('gemini-4-hydrogen');
+        if (url.includes('gemini-3.1-flash-lite')) calledModels.push('gemini-3.1-flash-lite');
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            const abortErr: any = new Error('The operation was aborted.');
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+          });
+        });
+      }) as typeof fetch;
+
+    const noFallbackModels: string[] = [];
+    globalThis.fetch = abortableHangFetch(noFallbackModels);
+    await assert.rejects(
+      () =>
+        executeGeminiRestWithRetryAndFallback({
+          apiKey: 'test-key',
+          primaryModel: 'gemini-4-hydrogen',
+          fallbackModels: ['gemini-3.1-flash-lite'],
+          cooldownMap: new Map(),
+          systemInstruction: 'test',
+          parts: [{ text: 'page 1' }],
+          responseSchema: {},
+          timeoutMs: 65,
+          maxTotalBudgetMs: 85,
+          minViableFallbackTimeoutMs: 40,
+        }),
+      (err: any) => {
+        assert.equal(err.status, 504);
+        assert.equal(err.code, 'GEMINI_TIMEOUT');
+        assert(err.message.includes('gemini-4-hydrogen'), 'Error must report primary Hydrogen attempt');
+        assert(/not started|minimum/i.test(err.message), 'Error must state fallback was skipped due to insufficient time');
+        assert.equal(err.diagnostics?.configuredPrimaryModel, 'gemini-4-hydrogen');
+        assert.equal(err.diagnostics?.fallbackUsed, false);
+        assert.equal(err.diagnostics?.attempts?.length, 1);
+        return true;
+      }
+    );
+    assert.deepEqual(
+      noFallbackModels,
+      ['gemini-4-hydrogen'],
+      'gemini-3.1-flash-lite must NOT be launched when remaining budget is below minimum viable fallback timeout'
+    );
+
+    // Sufficient fallback budget (>= minViableFallbackTimeoutMs): fallback executes cleanly & UI/engine label reports Flash Lite accurately
+    const fallbackCalledModels: string[] = [];
+    globalThis.fetch = (async (input: any, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('gemini-4-hydrogen')) {
+        fallbackCalledModels.push('gemini-4-hydrogen');
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            const abortErr: any = new Error('The operation was aborted.');
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+          });
+        });
+      }
+      if (url.includes('gemini-3.1-flash-lite')) {
+        fallbackCalledModels.push('gemini-3.1-flash-lite');
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        docketNumber: '194322',
+                        supplier: 'GCI',
+                        deliveryDate: '2026-11-12',
+                        orderNumber: '72018',
+                        jobNumber: '194322',
+                        pageHeaders: [
+                          {
+                            page: 1,
+                            docketNumber: '194322',
+                            supplier: 'GCI',
+                            deliveryDate: '2026-11-12',
+                            orderNumber: '72018',
+                            jobNumber: '194322',
+                            startsNewDocket: true,
+                          },
+                        ],
+                        items: [{ page: 1, no: '1', part: 'PART-1', desc: 'Bracket', qty: 2 }],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    }) as typeof fetch;
+
+    clearWorkerModelCooldownsForTesting();
+    const fallbackRes = await executeCloudflareRestExtractDocket({
+      apiKey: 'test-key',
+      resolvedPayloads: [{ fullDataUrl: 'data:image/jpeg;base64,P1' }],
+      supplierHint: 'gci',
+      primaryModel: 'gemini-4-hydrogen',
+      fallbackModels: ['gemini-3.1-flash-lite'],
+      cooldownMap: new Map(),
+      timeoutMs: 40,
+      maxTotalBudgetMs: 140,
+      minViableFallbackTimeoutMs: 30,
+    });
+    assert.deepEqual(fallbackCalledModels, ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
+    assert.equal(fallbackRes.aiModelUsed, 'gemini-3.1-flash-lite');
+    assert.equal(fallbackRes.fallbackUsed, true);
+    assert.equal(fallbackRes.extractionEngineLabel, 'Gemini Fallback (gemini-3.1-flash-lite)');
+    assert.equal(fallbackRes.ocrDiagnostics?.configuredPrimaryModel, 'gemini-4-hydrogen');
+    assert.equal(fallbackRes.ocrDiagnostics?.model, 'gemini-3.1-flash-lite');
+    assert.equal(fallbackRes.ocrDiagnostics?.fallbackUsed, true);
+    assert.equal(fallbackRes.ocrDiagnostics?.attempts?.length, 2);
+
+    // All models failing preserves both primary and fallback failure details without overwriting primary error
+    globalThis.fetch = (async (input: any) => {
+      const url = String(input);
+      if (url.includes('gemini-4-hydrogen')) {
+        return new Response(JSON.stringify({ error: { message: 'Primary 503 overload' } }), { status: 503 });
+      }
+      return new Response(JSON.stringify({ error: { message: 'Fallback 502 bad gateway' } }), { status: 502 });
+    }) as typeof fetch;
+
+    await assert.rejects(
+      () =>
+        executeGeminiRestWithRetryAndFallback({
+          apiKey: 'test-key',
+          primaryModel: 'gemini-4-hydrogen',
+          fallbackModels: ['gemini-3.1-flash-lite'],
+          cooldownMap: new Map(),
+          systemInstruction: 'test',
+          parts: [{ text: 'page 1' }],
+          responseSchema: {},
+          timeoutMs: 60,
+          maxTotalBudgetMs: 200,
+          minViableFallbackTimeoutMs: 25,
+          baseBackoffMs: 5,
+        }),
+      (err: any) => {
+        assert(err.message.includes('gemini-4-hydrogen'), 'Combined error must include primary Hydrogen error');
+        assert(err.message.includes('gemini-3.1-flash-lite'), 'Combined error must include fallback Flash Lite error');
+        assert(err.diagnostics?.attempts?.length >= 2);
+        return true;
+      }
+    );
+
+    // UI model reporting & mixed separated-docket attribution check
+    assert.equal(formatExtractionEngineLabel('gemini-4-hydrogen', false), 'Gemini (gemini-4-hydrogen)');
+    assert.equal(
+      formatExtractionEngineLabel('gemini-3.1-flash-lite', true),
+      'Gemini Fallback (gemini-3.1-flash-lite)'
+    );
+    const mixedNormalized = validateAndNormalizeGeminiDocket(
+      {
+        docketNumber: '194322',
+        supplier: 'GCI',
+        deliveryDate: '2026-11-12',
+        items: [{ itemNumber: '1', partNumber: 'P1', description: 'Plate 1', quantity: 1, confidence: 'high' }],
+        confidenceScore: 100,
+        needsManualReview: false,
+        aiModelUsed: 'gemini-3.1-flash-lite',
+        fallbackUsed: true,
+        extractionEngineLabel: 'Gemini Fallback (gemini-3.1-flash-lite)',
+        separatedDockets: [
+          {
+            docketNumber: '194322',
+            supplier: 'GCI',
+            deliveryDate: '2026-11-12',
+            items: [{ itemNumber: '1', partNumber: 'P1', description: 'Plate 1', quantity: 1, confidence: 'high' }],
+            confidenceScore: 100,
+            needsManualReview: false,
+            aiModelUsed: 'gemini-4-hydrogen',
+            fallbackUsed: false,
+            extractionEngineLabel: 'Gemini (gemini-4-hydrogen)',
+          },
+          {
+            docketNumber: '194434',
+            supplier: 'GCI',
+            deliveryDate: '2026-11-12',
+            items: [{ itemNumber: '1', partNumber: 'P2', description: 'Plate 2', quantity: 2, confidence: 'high' }],
+            confidenceScore: 100,
+            needsManualReview: false,
+            aiModelUsed: 'gemini-3.1-flash-lite',
+            fallbackUsed: true,
+            extractionEngineLabel: 'Gemini Fallback (gemini-3.1-flash-lite)',
+          },
+        ],
+      },
+      'gci'
+    );
+    assert.equal(mixedNormalized.fallbackUsed, true);
+    assert.equal(mixedNormalized.aiModelUsed, 'gemini-3.1-flash-lite');
+    assert.equal(
+      mixedNormalized.extractionEngineLabel,
+      'Gemini Fallback (gemini-3.1-flash-lite)'
+    );
+    assert.equal(mixedNormalized.separatedDockets?.[0].aiModelUsed, 'gemini-4-hydrogen');
+    assert.equal(mixedNormalized.separatedDockets?.[1].aiModelUsed, 'gemini-3.1-flash-lite');
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearWorkerModelCooldownsForTesting();
+    clearPagesModelCooldownsForTesting();
+  }
+
+  console.log('  ✅ PASS: Cloudflare Worker/Pages per-page parallel batching (concurrency 3), 25s fallback guard, non-masking errors & UI model reporting verified');
+  passed += 20;
 
   // ---------------------------------------------------------------------------
   // 8. Live Gemini API Verification (Direct Env Key or Live Sandbox Server)

@@ -24,13 +24,16 @@ export function isCapacitorNativeRuntime(): boolean {
   return false;
 }
 
+export const DEFAULT_CLOUDFLARE_WORKER_URL = 'https://pallet-tick.kurtjones262.workers.dev';
+
 export function resolveApiUrl(path: string): string {
   const normalizedPath = path.startsWith('/') ? path : `/${path}`;
   const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env || {};
   const workerBase =
     env.VITE_CLOUDFLARE_WORKER_URL ||
     env.VITE_WORKER_URL ||
-    env.VITE_API_BASE_URL;
+    env.VITE_API_BASE_URL ||
+    (isCapacitorNativeRuntime() ? DEFAULT_CLOUDFLARE_WORKER_URL : undefined);
 
   if (workerBase && workerBase.trim().length > 0) {
     return `${workerBase.trim().replace(/\/+$/, '')}${normalizedPath}`;

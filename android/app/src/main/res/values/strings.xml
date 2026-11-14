@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">PartTrack</string>
+    <string name="title_activity_main">PartTrack</string>
+    <string name="package_name">com.pallettick.app</string>
+    <string name="custom_url_scheme">com.pallettick.app</string>
+</resources>

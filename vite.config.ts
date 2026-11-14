@@ -4,8 +4,17 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
-export default defineConfig(() => {
+export default defineConfig(({ mode }) => {
+  const workerUrl =
+    process.env.VITE_CLOUDFLARE_WORKER_URL ||
+    (mode === 'production' ? 'https://pallet-tick.kurtjones262.workers.dev' : '');
+
   return {
+    define: workerUrl
+      ? {
+          'import.meta.env.VITE_CLOUDFLARE_WORKER_URL': JSON.stringify(workerUrl),
+        }
+      : undefined,
     plugins: [
       react(),
       tailwindcss(),

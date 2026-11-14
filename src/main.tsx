@@ -4,6 +4,7 @@ import App from './App.tsx';
 import './index.css';
 import { getStoredThemePreferences, applyThemeToDocument } from './config/theme';
 import { getStoredUser } from './services/palletTrackApi';
+import { isCapacitorNativeRuntime } from './utils/apiConfig';
 
 // Apply saved theme & Dark/Light mode immediately before first paint
 if (typeof window !== 'undefined') {
@@ -28,8 +29,9 @@ if (typeof window !== 'undefined' && 'caches' in window) {
     .catch(() => {});
 }
 
-// Register offline Service Worker in production and auto-reload when a new deployment activates
-if (import.meta.env.PROD) {
+// Register offline Service Worker in production web browsers (PWA),
+// while skipping Service Worker inside Capacitor native WebView where assets are bundled locally in the APK.
+if (import.meta.env.PROD && !isCapacitorNativeRuntime()) {
   let refreshing = false;
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.addEventListener('controllerchange', () => {

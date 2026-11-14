@@ -167,7 +167,6 @@ export async function checkBackendConnection(maxAttempts = 2): Promise<BackendHe
         cache: 'no-store',
         headers: {
           Accept: 'application/json',
-          'Cache-Control': 'no-cache',
         },
         signal: controller.signal,
       });

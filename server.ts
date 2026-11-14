@@ -162,6 +162,35 @@ app.get('/api/export-project-zip', async (_req: ExpressRequest, res: ExpressResp
 });
 
 /**
+ * GET /android/app/build/outputs/apk/debug/app-debug.apk (and /api/download-apk)
+ * Streams the compiled Capacitor Android debug APK for direct device download.
+ */
+app.get(
+  ['/android/app/build/outputs/apk/debug/app-debug.apk', '/api/download-apk'],
+  async (_req: ExpressRequest, res: ExpressResponse) => {
+    try {
+      const fs = await import('fs');
+      const apkPath = path.resolve(__dirname, 'android/app/build/outputs/apk/debug/app-debug.apk');
+      if (!fs.existsSync(apkPath)) {
+        return res.status(404).json({
+          error: 'Debug APK has not been built yet.',
+          path: 'android/app/build/outputs/apk/debug/app-debug.apk',
+        });
+      }
+      const stat = fs.statSync(apkPath);
+      res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+      res.setHeader('Content-Disposition', 'attachment; filename="app-debug.apk"');
+      res.setHeader('Content-Length', String(stat.size));
+      res.setHeader('Cache-Control', 'no-store');
+      fs.createReadStream(apkPath).pipe(res);
+    } catch (err: any) {
+      console.error('Error streaming debug APK:', err);
+      res.status(500).json({ error: 'Failed to serve debug APK', details: err?.message });
+    }
+  }
+);
+
+/**
  * POST /api/extract-docket
  * Uses Gemini Flash multimodal structured extraction when online to identify
  * ONLY each individual part on the delivery docket and all of its details.

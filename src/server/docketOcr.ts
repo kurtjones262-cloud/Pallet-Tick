@@ -505,7 +505,11 @@ export function classifyGeminiError(err: any): {
   }
 
   let errorCode: GeminiErrorCode = 'AI_EXTRACTION_FAILED';
-  if (err?.code === 'MISSING_GEMINI_API_KEY' || /GEMINI_API_KEY/i.test(rawMessage)) {
+  if (
+    !isAuthError &&
+    (err?.code === 'MISSING_GEMINI_API_KEY' ||
+      /api key is not configured|GEMINI_API_KEY is not configured/i.test(rawMessage))
+  ) {
     errorCode = 'MISSING_GEMINI_API_KEY';
     statusCode = 503;
   } else if (isAuthError) {
@@ -2839,6 +2843,16 @@ export function normalizeRawBatchItem(
  * Extracts all individual parts across 1 or more pages using Gemini AI Vision
  * with exponential backoff, jitter, and configurable model failover.
  */
+export function resolveServerGeminiApiKey(overrideApiKey?: string): string {
+  const raw =
+    overrideApiKey ||
+    process.env.GEMINI_API_KEY ||
+    process.env.GOOGLE_API_KEY ||
+    process.env.API_KEY ||
+    '';
+  return String(raw).trim().replace(/^["']|["']$/g, '');
+}
+
 export async function extractDocketWithGeminiVision(
   base64Images: string[],
   startItemIndex: number = 1,
@@ -2846,7 +2860,7 @@ export async function extractDocketWithGeminiVision(
   overrideApiKey?: string,
   supplierHint?: string
 ): Promise<ExtractedDocketResult> {
-  const apiKey = overrideApiKey || process.env.GEMINI_API_KEY;
+  const apiKey = resolveServerGeminiApiKey(overrideApiKey);
   if (!apiKey) {
     throw new Error(
       'Gemini AI API key is not configured on the server. Please set GEMINI_API_KEY in your server environment settings.'
@@ -2914,7 +2928,7 @@ export async function recoverMissingDocketItems(
   missingNos: number[],
   overrideApiKey?: string
 ): Promise<ExtractedDocketItem[]> {
-  const apiKey = overrideApiKey || process.env.GEMINI_API_KEY;
+  const apiKey = resolveServerGeminiApiKey(overrideApiKey);
   if (!apiKey || !Array.isArray(missingNos) || missingNos.length === 0) {
     return [];
   }
@@ -2966,7 +2980,7 @@ export async function extractPartCodeWithGeminiVision(
   rawText: string;
   confidence: string;
 }> {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = resolveServerGeminiApiKey();
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }

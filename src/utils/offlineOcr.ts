@@ -691,8 +691,8 @@ export async function executeGeminiDocketExtraction(
 
         if (
           code === 'MISSING_GEMINI_API_KEY' ||
-          rawMsg.includes('GEMINI_API_KEY') ||
-          rawMsg.toLowerCase().includes('api key is not configured')
+          rawMsg.toLowerCase().includes('api key is not configured') ||
+          rawMsg.toLowerCase().includes('gemini_api_key is not configured')
         ) {
           throw new Error(
             'Gemini AI API key is not configured on the server. Please configure the GEMINI_API_KEY secret in your server environment or Cloudflare Worker settings.'

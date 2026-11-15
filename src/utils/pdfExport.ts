@@ -604,19 +604,65 @@ export function createGroupPdfDoc(group: DocketGroup, memberDeliveries: Delivery
   return doc;
 }
 
+interface PalletTickNativeBridge {
+  exportOrPrintPdf?: (base64Data: string, filename: string) => void;
+  exportFile?: (base64Data: string, filename: string, mimeType: string) => void;
+  printCurrentWebView?: (jobName: string) => void;
+}
+
+function getPalletTickNativeBridge(): PalletTickNativeBridge | null {
+  if (typeof window === 'undefined') return null;
+  const bridge = (window as any).PalletTickNative as PalletTickNativeBridge | undefined;
+  return bridge && typeof bridge === 'object' ? bridge : null;
+}
+
+function isNativeMobileRuntime(): boolean {
+  if (typeof window === 'undefined') return false;
+  const cap = (window as any).Capacitor;
+  if (cap && typeof cap.isNativePlatform === 'function' && cap.isNativePlatform()) {
+    return true;
+  }
+  return Boolean(getPalletTickNativeBridge());
+}
+
+function saveOrPrintPdfDocument(doc: jsPDF, filename: string): void {
+  const nativeBridge = getPalletTickNativeBridge();
+  if (nativeBridge && typeof nativeBridge.exportOrPrintPdf === 'function') {
+    const dataUri = doc.output('datauristring');
+    nativeBridge.exportOrPrintPdf(dataUri, filename);
+    return;
+  }
+
+  if (isNativeMobileRuntime() && typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+    try {
+      const pdfBlob = doc.output('blob');
+      const file = new File([pdfBlob], filename, { type: 'application/pdf' });
+      if (!navigator.canShare || navigator.canShare({ files: [file] })) {
+        navigator.share({ files: [file], title: filename }).catch(() => {
+          doc.save(filename);
+        });
+        return;
+      }
+    } catch {
+      // Fall back to standard doc.save
+    }
+  }
+
+  doc.save(filename);
+}
+
 export function exportDeliveryPdf(delivery: Delivery): void {
   const doc = createDeliveryPdfDoc(delivery);
-  doc.save(
-    `${BRANDING.exportFilePrefix}_Report_${delivery.docketNumber}_${new Date().toISOString().slice(0, 10)}.pdf`
-  );
+  const safeDocket = String(delivery.docketNumber || 'Docket').replace(/[^a-zA-Z0-9_-]+/g, '_');
+  const filename = `${BRANDING.exportFilePrefix}_Report_${safeDocket}_${new Date().toISOString().slice(0, 10)}.pdf`;
+  saveOrPrintPdfDocument(doc, filename);
 }
 
 export function exportGroupPdf(group: DocketGroup, memberDeliveries: Delivery[]): void {
   const doc = createGroupPdfDoc(group, memberDeliveries);
   const safeName = group.name.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 40) || 'Group';
-  doc.save(
-    `${BRANDING.exportFilePrefix}_GroupReport_${safeName}_${new Date().toISOString().slice(0, 10)}.pdf`
-  );
+  const filename = `${BRANDING.exportFilePrefix}_GroupReport_${safeName}_${new Date().toISOString().slice(0, 10)}.pdf`;
+  saveOrPrintPdfDocument(doc, filename);
 }
 
 export function generateDeliveryCsvContent(delivery: Delivery): string {
@@ -712,14 +758,27 @@ export function generateUnexpectedPartsCsvContent(delivery: Delivery): string {
 
 export function exportDeliveryCsv(delivery: Delivery): void {
   const csvContent = generateDeliveryCsvContent(delivery);
+  const safeDocket = String(delivery.docketNumber || 'Docket').replace(/[^a-zA-Z0-9_-]+/g, '_');
+  const filename = `${BRANDING.exportFilePrefix}_Docket_${safeDocket}_${new Date().toISOString().slice(0, 10)}.csv`;
+
+  const nativeBridge = getPalletTickNativeBridge();
+  if (nativeBridge && typeof nativeBridge.exportFile === 'function') {
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      if (typeof reader.result === 'string') {
+        nativeBridge.exportFile(reader.result, filename, 'text/csv');
+      }
+    };
+    reader.readAsDataURL(blob);
+    return;
+  }
+
   const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.setAttribute('href', url);
-  link.setAttribute(
-    'download',
-    `${BRANDING.exportFilePrefix}_Docket_${delivery.docketNumber}_${new Date().toISOString().slice(0, 10)}.csv`
-  );
+  link.setAttribute('download', filename);
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);

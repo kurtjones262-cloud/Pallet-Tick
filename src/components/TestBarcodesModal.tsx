@@ -43,6 +43,15 @@ export const TestBarcodesModal: React.FC<TestBarcodesModalProps> = ({
   }, [parts, selectedPallet]);
 
   const handlePrint = () => {
+    const nativeBridge = typeof window !== 'undefined' ? (window as any).PalletTickNative : null;
+    if (nativeBridge && typeof nativeBridge.printCurrentWebView === 'function') {
+      nativeBridge.printCurrentWebView(
+        delivery?.docketNumber
+          ? `PalletTick_TestSheet_${delivery.docketNumber}`
+          : 'PalletTick_TestSheet'
+      );
+      return;
+    }
     window.print();
   };
 

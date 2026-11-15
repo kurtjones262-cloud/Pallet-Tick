@@ -210,7 +210,8 @@ app.post('/api/extract-docket', async (req: ExpressRequest, res: ExpressResponse
       return res.status(400).json({ error: 'No docket images provided.' });
     }
 
-    const apiKey = process.env.GEMINI_API_KEY;
+    const { resolveServerGeminiApiKey } = await import('./src/server/docketOcr.ts');
+    const apiKey = resolveServerGeminiApiKey();
     if (!apiKey) {
       return res.status(503).json({
         error:

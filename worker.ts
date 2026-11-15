@@ -105,8 +105,18 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Headers': 'Content-Type, Authorization',
 };
 
+function resolveWorkerApiKey(env: Env): string {
+  const raw =
+    env?.GEMINI_API_KEY ||
+    (env as any)?.GOOGLE_API_KEY ||
+    (env as any)?.API_KEY ||
+    (typeof process !== 'undefined' ? process.env?.GEMINI_API_KEY || process.env?.GOOGLE_API_KEY || process.env?.API_KEY : '') ||
+    '';
+  return String(raw).trim().replace(/^["']|["']$/g, '');
+}
+
 async function handleExtractDocket(request: Request, env: Env): Promise<Response> {
-  const apiKey = (env.GEMINI_API_KEY || '').trim();
+  const apiKey = resolveWorkerApiKey(env);
 
   if (!apiKey) {
     return new Response(
@@ -172,7 +182,7 @@ async function handleExtractDocket(request: Request, env: Env): Promise<Response
 }
 
 async function handleRecoverDocketItems(request: Request, env: Env): Promise<Response> {
-  const apiKey = (env.GEMINI_API_KEY || '').trim();
+  const apiKey = resolveWorkerApiKey(env);
   const body: any = await request.json().catch(() => ({}));
   const { slicePayload, pageNumber, missingNos } = body || {};
 
@@ -293,7 +303,7 @@ export default {
           app: 'PartTrack',
           tagline: 'Track every part. Every pallet. Every order.',
           runtime: 'cloudflare-worker',
-          geminiConfigured: Boolean(env.GEMINI_API_KEY),
+          geminiConfigured: Boolean(resolveWorkerApiKey(env)),
           d1Configured: Boolean(env.DB),
           timestamp: new Date().toISOString(),
         }),
@@ -436,7 +446,7 @@ export default {
           classification.errorCode === 'MISSING_GEMINI_API_KEY'
             ? 'Gemini AI API key is not configured in the Cloudflare Worker. Please set the GEMINI_API_KEY secret.'
             : classification.errorCode === 'GEMINI_AUTH_ERROR'
-            ? `Gemini API authentication or permission error (HTTP ${classification.statusCode}): Please verify your GEMINI_API_KEY secret.`
+            ? `Gemini API authentication or permission error (HTTP ${classification.statusCode}): ${classification.cleanMessage}`
             : classification.errorCode === 'GEMINI_INVALID_MODEL'
             ? `Designated Gemini model is unavailable or unsupported (HTTP 404): ${classification.cleanMessage}`
             : classification.errorCode === 'GEMINI_QUOTA_EXHAUSTED'
@@ -469,7 +479,7 @@ export default {
     }
 
     if (url.pathname === '/api/read-part-label' && request.method === 'POST') {
-      const apiKey = (env.GEMINI_API_KEY || '').trim();
+      const apiKey = resolveWorkerApiKey(env);
       if (!apiKey) {
         return new Response(
           JSON.stringify({

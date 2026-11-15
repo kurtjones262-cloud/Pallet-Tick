@@ -25,9 +25,23 @@ function dataUrlToUint8Array(dataUrl: string): Uint8Array {
 }
 
 /**
- * Initiates an instant in-browser file download for a generated Blob.
+ * Initiates an instant file download on web or native Downloads/Share on Android APK.
  */
 function triggerDownload(blob: Blob, filename: string) {
+  if (typeof window !== 'undefined') {
+    const nativeBridge = (window as any).PalletTickNative;
+    if (nativeBridge && typeof nativeBridge.exportFile === 'function') {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        if (typeof reader.result === 'string') {
+          nativeBridge.exportFile(reader.result, filename, blob.type || 'application/zip');
+        }
+      };
+      reader.readAsDataURL(blob);
+      return;
+    }
+  }
+
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;

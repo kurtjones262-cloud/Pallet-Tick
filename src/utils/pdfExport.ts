@@ -763,11 +763,12 @@ export function exportDeliveryCsv(delivery: Delivery): void {
 
   const nativeBridge = getPalletTickNativeBridge();
   if (nativeBridge && typeof nativeBridge.exportFile === 'function') {
+    const exportFileFn = nativeBridge.exportFile.bind(nativeBridge);
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const reader = new FileReader();
     reader.onloadend = () => {
       if (typeof reader.result === 'string') {
-        nativeBridge.exportFile(reader.result, filename, 'text/csv');
+        exportFileFn(reader.result, filename, 'text/csv');
       }
     };
     reader.readAsDataURL(blob);

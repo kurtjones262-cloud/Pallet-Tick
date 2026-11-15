@@ -447,7 +447,7 @@ export function App() {
   // If not logged in, display the PIN login screen
   if (!isCheckingAuth && !currentUser) {
     return (
-      <div className="min-h-dvh bg-[var(--pt-bg)]">
+      <div className="pt-app-shell pt-safe min-h-dvh bg-[var(--pt-bg)]">
         <LoginView
           onLoginSuccess={handleLoginSuccess}
           onOpenSetupAdmin={() => setIsFirstTimeSetupOpen(true)}
@@ -464,7 +464,7 @@ export function App() {
 
   return (
     <div
-      className={`${
+      className={`pt-app-shell ${
         activeTab === 'scanner' ? 'h-dvh overflow-hidden' : 'min-h-dvh'
       } bg-[var(--pt-bg)] text-white flex flex-col font-sans`}
     >

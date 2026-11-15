@@ -2,19 +2,27 @@
 	"appId": "com.pallettick.app",
 	"appName": "PartTrack",
 	"webDir": "dist",
-	"backgroundColor": "#F6F5F2",
+	"backgroundColor": "#080B12",
 	"server": {
 		"androidScheme": "https",
 		"iosScheme": "capacitor"
 	},
+	"plugins": {
+		"SystemBars": {
+			"insetsHandling": "css",
+			"style": "DARK",
+			"hidden": false,
+			"initialViewportFitValueHint": "cover"
+		}
+	},
 	"android": {
-		"backgroundColor": "#F6F5F2",
+		"backgroundColor": "#080B12",
 		"allowMixedContent": false,
 		"captureInput": true,
 		"webContentsDebuggingEnabled": false
 	},
 	"ios": {
-		"backgroundColor": "#F6F5F2",
+		"backgroundColor": "#080B12",
 		"contentInset": "automatic",
 		"allowsLinkPreview": false,
 		"scrollEnabled": true,

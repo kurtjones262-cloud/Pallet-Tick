@@ -2342,7 +2342,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       : undefined;
 
   return (
-    <div className="fixed inset-x-0 top-13 bottom-15 z-20 bg-[var(--pt-bg,#080B12)] overflow-hidden select-none flex flex-col">
+    <div className="pt-scanner-viewport fixed inset-x-0 top-13 bottom-15 z-20 bg-[var(--pt-bg,#080B12)] overflow-hidden select-none flex flex-col">
       {/* Hidden file pickers for shutter & gallery uploads */}
       <input
         ref={snapFileInputRef}

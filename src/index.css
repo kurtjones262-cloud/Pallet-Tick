@@ -378,13 +378,82 @@
   background-color: transparent !important;
 }
 
-/* Safe area padding for mobile notch / home indicator */
+/* ============================================================================
+ * GLOBAL SAFE-AREA & ANDROID SYSTEM NAVIGATION BAR INSET ENGINE
+ * Supports standard CSS env(safe-area-inset-*) AND Capacitor Android 15/16
+ * SystemBars injected --safe-area-inset-* variables (both 3-button & gesture
+ * navigation) while keeping web desktop/mobile browsers at 0px extra padding.
+ * ============================================================================ */
+:root {
+  --safe-area-inset-top: env(safe-area-inset-top, 0px);
+  --safe-area-inset-right: env(safe-area-inset-right, 0px);
+  --safe-area-inset-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-area-inset-left: env(safe-area-inset-left, 0px);
+
+  --pt-safe-top: max(env(safe-area-inset-top, 0px), var(--safe-area-inset-top, 0px));
+  --pt-safe-right: max(env(safe-area-inset-right, 0px), var(--safe-area-inset-right, 0px));
+  --pt-safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--safe-area-inset-bottom, 0px));
+  --pt-safe-left: max(env(safe-area-inset-left, 0px), var(--safe-area-inset-left, 0px));
+}
+
+/* Main App Wrapper: pushes bottom content and fixed navigation above system bar */
+.pt-app-shell {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-bottom: var(--pt-safe-bottom, env(safe-area-inset-bottom, 0px));
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-left: var(--pt-safe-left, env(safe-area-inset-left, 0px));
+  padding-right: env(safe-area-inset-right, 0px);
+  padding-right: var(--pt-safe-right, env(safe-area-inset-right, 0px));
+}
+
+/* Safe area padding for top status bar & bottom navigation bar */
 .pb-safe {
-  padding-bottom: env(safe-area-inset-bottom, 16px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-bottom: var(--pt-safe-bottom, env(safe-area-inset-bottom, 0px));
 }
 
 .pt-safe {
   padding-top: env(safe-area-inset-top, 0px);
+  padding-top: var(--pt-safe-top, env(safe-area-inset-top, 0px));
+}
+
+/* Fixed Full-Screen Scanner Viewport: sits strictly between top header & bottom nav */
+.pt-scanner-viewport {
+  top: calc(3.25rem + env(safe-area-inset-top, 0px));
+  top: calc(3.25rem + var(--pt-safe-top, env(safe-area-inset-top, 0px)));
+  bottom: calc(3.75rem + env(safe-area-inset-bottom, 0px));
+  bottom: calc(3.75rem + var(--pt-safe-bottom, env(safe-area-inset-bottom, 0px)));
+  left: env(safe-area-inset-left, 0px);
+  left: var(--pt-safe-left, env(safe-area-inset-left, 0px));
+  right: env(safe-area-inset-right, 0px);
+  right: var(--pt-safe-right, env(safe-area-inset-right, 0px));
+}
+
+/* Global Modal, Drawer & Fixed Overlay Safe-Area Protection */
+.fixed.inset-0:not([aria-label="PartTrack loading screen"]) {
+  padding-top: max(0.75rem, var(--pt-safe-top, env(safe-area-inset-top, 0px)));
+  padding-bottom: max(0.75rem, var(--pt-safe-bottom, env(safe-area-inset-bottom, 0px)));
+  padding-left: max(0.75rem, var(--pt-safe-left, env(safe-area-inset-left, 0px)));
+  padding-right: max(0.75rem, var(--pt-safe-right, env(safe-area-inset-right, 0px)));
+}
+
+@media (max-width: 639px) {
+  /* Bottom-sheet drawers and edge-to-edge mobile modals sit flush above system nav bar */
+  .fixed.inset-0.p-0:not([aria-label="PartTrack loading screen"]),
+  .fixed.inset-0.items-end:not([aria-label="PartTrack loading screen"]) {
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-top: var(--pt-safe-top, env(safe-area-inset-top, 0px));
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding-bottom: var(--pt-safe-bottom, env(safe-area-inset-bottom, 0px));
+    padding-left: env(safe-area-inset-left, 0px);
+    padding-left: var(--pt-safe-left, env(safe-area-inset-left, 0px));
+    padding-right: env(safe-area-inset-right, 0px);
+    padding-right: var(--pt-safe-right, env(safe-area-inset-right, 0px));
+  }
+
+  .fixed.inset-0:not([aria-label="PartTrack loading screen"]) > div {
+    max-height: calc(100dvh - var(--pt-safe-top, 0px) - var(--pt-safe-bottom, 0px));
+  }
 }
 
 @keyframes scan-line {

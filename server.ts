@@ -134,9 +134,9 @@ app.get('/api/export-project-zip', async (_req: ExpressRequest, res: ExpressResp
           const sub = zipFolder.folder(item.name);
           if (sub) addDirectory(itemFullPath, sub);
         } else if (item.isFile()) {
-          // Avoid bundling oversized binary assets into the source zip
+          // Include app-debug.apk and regular project files (< 10MB)
           const stat = fs.statSync(itemFullPath);
-          if (stat.size < 10 * 1024 * 1024) {
+          if (stat.size < 10 * 1024 * 1024 || item.name === 'app-debug.apk') {
             const fileContent = fs.readFileSync(itemFullPath);
             zipFolder.file(item.name, fileContent);
           }
@@ -145,6 +145,13 @@ app.get('/api/export-project-zip', async (_req: ExpressRequest, res: ExpressResp
     }
 
     addDirectory(rootDir, zip);
+
+    const builtApkPath = path.join(rootDir, 'android/app/build/outputs/apk/debug/app-debug.apk');
+    if (fs.existsSync(builtApkPath)) {
+      const apkBuffer = fs.readFileSync(builtApkPath);
+      zip.file('app-debug.apk', apkBuffer);
+      zip.file('android/app/build/outputs/apk/debug/app-debug.apk', apkBuffer);
+    }
 
     const zipBuffer = await zip.generateAsync({
       type: 'nodebuffer',
@@ -162,12 +169,12 @@ app.get('/api/export-project-zip', async (_req: ExpressRequest, res: ExpressResp
 });
 
 /**
- * GET /android/app/build/outputs/apk/debug/app-debug.apk (and /api/download-apk)
+ * GET /app-debug.apk, /android/app/build/outputs/apk/debug/app-debug.apk, and /api/download-apk
  * Streams the compiled Capacitor Android debug APK for direct device download.
  */
 app.get(
-  ['/android/app/build/outputs/apk/debug/app-debug.apk', '/api/download-apk'],
-  async (_req: ExpressRequest, res: ExpressResponse) => {
+  ['/app-debug.apk', '/android/app/build/outputs/apk/debug/app-debug.apk', '/api/download-apk'],
+  async (req: ExpressRequest, res: ExpressResponse) => {
     try {
       const fs = await import('fs');
       const apkPath = path.resolve(__dirname, 'android/app/build/outputs/apk/debug/app-debug.apk');
@@ -177,12 +184,10 @@ app.get(
           path: 'android/app/build/outputs/apk/debug/app-debug.apk',
         });
       }
-      const stat = fs.statSync(apkPath);
       res.setHeader('Content-Type', 'application/vnd.android.package-archive');
       res.setHeader('Content-Disposition', 'attachment; filename="app-debug.apk"');
-      res.setHeader('Content-Length', String(stat.size));
       res.setHeader('Cache-Control', 'no-store');
-      fs.createReadStream(apkPath).pipe(res);
+      return res.sendFile(apkPath);
     } catch (err: any) {
       console.error('Error streaming debug APK:', err);
       res.status(500).json({ error: 'Failed to serve debug APK', details: err?.message });

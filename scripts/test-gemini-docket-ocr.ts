@@ -84,11 +84,17 @@ async function runTests() {
   // 1. Model Defaults & Complete Removal of Tesseract Runtime Artifacts
   // ---------------------------------------------------------------------------
   console.log('--- 1. Model Defaults & Tesseract Removal Assertions ---');
-  assert.equal(DEFAULT_PRIMARY_VISION_MODEL, 'gemini-4-hydrogen');
-  assert.deepEqual([...DEFAULT_FALLBACK_VISION_MODELS], ['gemini-3.1-flash-lite']);
+  assert.equal(DEFAULT_PRIMARY_VISION_MODEL, 'gemini-3.1-flash-lite');
+  assert.deepEqual([...DEFAULT_FALLBACK_VISION_MODELS], ['gemini-4-hydrogen']);
   const models = resolveConfiguredVisionModels();
-  assert.equal(models.primaryModel, 'gemini-4-hydrogen');
-  assert.deepEqual(models.fallbackModels, ['gemini-3.1-flash-lite']);
+  assert.equal(models.primaryModel, 'gemini-3.1-flash-lite');
+  assert.deepEqual(models.fallbackModels, ['gemini-4-hydrogen']);
+  const hydrogenOverrideModels = resolveConfiguredVisionModels({
+    GEMINI_PRIMARY_MODEL: 'gemini-4-hydrogen',
+    GEMINI_FALLBACK_MODEL: 'gemini-3.1-flash-lite',
+  });
+  assert.equal(hydrogenOverrideModels.primaryModel, 'gemini-4-hydrogen');
+  assert.deepEqual(hydrogenOverrideModels.fallbackModels, ['gemini-3.1-flash-lite']);
   assert.equal(
     fs.existsSync(path.resolve(process.cwd(), 'public/tesseract')),
     false,
@@ -106,7 +112,7 @@ async function runTests() {
   );
   const pkgJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf-8'));
   assert(!pkgJson.dependencies?.['tesseract.js'], 'tesseract.js must be removed from package.json');
-  console.log('  ✅ PASS: gemini-4-hydrogen primary, gemini-3.1-flash-lite fallback, zero Tesseract artifacts');
+  console.log('  ✅ PASS: gemini-3.1-flash-lite primary, gemini-4-hydrogen fallback (and reversible override), zero Tesseract artifacts');
   passed += 5;
 
   // ---------------------------------------------------------------------------
@@ -136,7 +142,7 @@ async function runTests() {
         return originalFetch(input, init);
       }
 
-      if (url.includes('gemini-4-hydrogen:generateContent')) {
+      if (url.includes(`${DEFAULT_PRIMARY_VISION_MODEL}:generateContent`)) {
         const partsText = (parsedBody?.contents?.[0]?.parts || [])
           .map((p: any) => String(p?.text || ''))
           .join('\n');
@@ -239,25 +245,13 @@ async function runTests() {
     assert.equal(geminiRequests.length, 2, 'Worker must send 2 parallel per-page requests for a 2-page document');
     for (const req of geminiRequests) {
       const sentCfg = req.body?.generationConfig || {};
-      assert.equal(sentCfg.thinkingConfig?.thinkingLevel, 'LOW');
-      assert.equal(
-        sentCfg.responseMimeType,
-        undefined,
-        'Must omit responseMimeType on gemini-4-hydrogen to prevent constrained-decoding 110s-167s hangs/503s'
-      );
-      assert.equal(
-        sentCfg.responseSchema,
-        undefined,
-        'Must omit responseSchema on gemini-4-hydrogen to prevent constrained-decoding 110s-167s hangs/503s'
-      );
-      assert.equal(sentCfg.temperature, undefined, 'Must not send temperature to gemini-4-hydrogen');
-      assert.equal(sentCfg.topP, undefined, 'Must not send topP');
-      assert.equal(sentCfg.topK, undefined, 'Must not send topK');
-      assert.equal(sentCfg.thinkingConfig?.thinkingBudget, undefined, 'Must not send thinkingBudget');
+      assert.equal(sentCfg.responseMimeType, undefined, 'Must omit constrained-decoding responseMimeType to avoid grammar compilation hangs');
+      assert.equal(sentCfg.responseSchema, undefined, 'Must omit constrained-decoding responseSchema to avoid grammar compilation hangs');
+      assert.equal(sentCfg.thinkingConfig, undefined, 'Must not send thinkingConfig to gemini-3.1-flash-lite');
     }
 
     assert.equal(extractJson.extractionMethod, 'gemini-vision');
-    assert.equal(extractJson.aiModelUsed, 'gemini-4-hydrogen');
+    assert.equal(extractJson.aiModelUsed, DEFAULT_PRIMARY_VISION_MODEL);
     assert.equal(
       extractJson.separatedDockets?.length,
       2,
@@ -266,21 +260,22 @@ async function runTests() {
     assert.equal(extractJson.separatedDockets[0].docketNumber, '199104');
     assert.equal(extractJson.separatedDockets[1].docketNumber, '199105');
 
-    // Test 2b: Primary returns 404 (invalid/unavailable) -> immediate failover to gemini-3.1-flash-lite with NO thinkingConfig
+    // Test 2b: Primary returns 404 (invalid/unavailable) -> immediate failover to fallback model
     geminiRequests.length = 0;
+    const expectedFallbackModel = DEFAULT_FALLBACK_VISION_MODELS[0];
     globalThis.fetch = (async (input: any, init?: RequestInit) => {
       const url = String(input);
       const parsedBody = init?.body ? JSON.parse(String(init.body)) : {};
       geminiRequests.push({ url, body: parsedBody });
 
-      if (url.includes('gemini-4-hydrogen:generateContent')) {
+      if (url.includes(`${DEFAULT_PRIMARY_VISION_MODEL}:generateContent`)) {
         return new Response(
-          JSON.stringify({ error: { message: 'models/gemini-4-hydrogen is not found for API version v1beta' } }),
+          JSON.stringify({ error: { message: `models/${DEFAULT_PRIMARY_VISION_MODEL} is not found for API version v1beta` } }),
           { status: 404, headers: { 'Content-Type': 'application/json' } }
         );
       }
 
-      if (url.includes('gemini-3.1-flash-lite:generateContent')) {
+      if (url.includes(`${expectedFallbackModel}:generateContent`)) {
         return new Response(
           JSON.stringify({
             candidates: [
@@ -320,13 +315,14 @@ async function runTests() {
     const labelJson: any = await labelRes.json();
     assert.equal(labelJson.partNumber, 'PLT-0042');
     assert.equal(labelJson.quantity, 12);
-    assert.equal(labelJson.aiModelUsed, 'gemini-3.1-flash-lite');
-    const fallbackReqCfg = geminiRequests.find((r) => r.url.includes('gemini-3.1-flash-lite'))?.body?.generationConfig;
-    assert.equal(
-      fallbackReqCfg?.thinkingConfig,
-      undefined,
-      'Must NEVER pass thinkingConfig to fallback model gemini-3.1-flash-lite'
-    );
+    assert.equal(labelJson.aiModelUsed, expectedFallbackModel);
+    const fallbackReqCfg = geminiRequests.find((r) => r.url.includes(expectedFallbackModel))?.body?.generationConfig;
+    if (expectedFallbackModel.includes('gemini-4-hydrogen')) {
+      assert.equal(fallbackReqCfg?.thinkingConfig?.thinkingLevel, 'LOW');
+      assert.equal(fallbackReqCfg?.responseMimeType, undefined);
+    } else {
+      assert.equal(fallbackReqCfg?.thinkingConfig, undefined);
+    }
 
     // Test 2c: Recover docket items endpoint
     const recoverReq = new Request('http://localhost:3000/api/recover-docket-items', {
@@ -406,8 +402,13 @@ async function runTests() {
       'label'
     );
     assert.equal(directRes.parsed.partNumber, 'Direct-01');
-    assert.equal(capturedDirectReq.model, 'gemini-4-hydrogen');
-    assert.equal(capturedDirectReq.config?.thinkingConfig?.thinkingLevel, 'LOW');
+    assert.equal(capturedDirectReq.model, DEFAULT_PRIMARY_VISION_MODEL);
+    if (DEFAULT_PRIMARY_VISION_MODEL.includes('gemini-4-hydrogen')) {
+      assert.equal(capturedDirectReq.config?.thinkingConfig?.thinkingLevel, 'LOW');
+    } else {
+      assert.equal(capturedDirectReq.config?.thinkingConfig, undefined);
+      assert.equal(capturedDirectReq.config?.responseMimeType, undefined);
+    }
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -723,9 +724,9 @@ async function runTests() {
     10,
     400
   );
-  assert.equal(slowPrimaryRes.modelUsed, 'gemini-4-hydrogen');
+  assert.equal(slowPrimaryRes.modelUsed, DEFAULT_PRIMARY_VISION_MODEL);
   assert.equal(slowPrimaryRes.fallbackUsed, false);
-  assert.equal(slowPrimaryRes.diagnostics.model, 'gemini-4-hydrogen');
+  assert.equal(slowPrimaryRes.diagnostics.model, DEFAULT_PRIMARY_VISION_MODEL);
   assert.equal(slowPrimaryRes.diagnostics.statusCode, 200);
   assert.equal(slowPrimaryRes.diagnostics.imageCount, 1);
   assert(slowPrimaryRes.diagnostics.approxPayloadBytes >= 64);
@@ -793,7 +794,7 @@ async function runTests() {
   // 7e. Pages Function (/functions/api/extract-docket.ts) returns ocrDiagnostics (including tokenUsage) on 200 and preserves pages cleanly
   globalThis.fetch = (async (input: any) => {
     const url = String(input);
-    if (url.includes('gemini-4-hydrogen:generateContent')) {
+    if (url.includes(`${DEFAULT_PRIMARY_VISION_MODEL}:generateContent`)) {
       return new Response(
         JSON.stringify({
           usageMetadata: {
@@ -854,7 +855,7 @@ async function runTests() {
     });
     assert.equal(pagesRes.status, 200);
     const pagesJson: any = await pagesRes.json();
-    assert.equal(pagesJson.ocrDiagnostics?.model, 'gemini-4-hydrogen');
+    assert.equal(pagesJson.ocrDiagnostics?.model, DEFAULT_PRIMARY_VISION_MODEL);
     assert.equal(pagesJson.ocrDiagnostics?.statusCode, 200);
     assert.equal(pagesJson.ocrDiagnostics?.imageCount, 3);
     assert(pagesJson.ocrDiagnostics?.approxPayloadBytes > 0);
@@ -1381,11 +1382,8 @@ async function runTests() {
       const liveJson: any = await liveRes.json();
       if (liveRes.status === 200) {
         assert.equal(liveJson.ocrDiagnostics?.configuredPrimaryModel, DEFAULT_PRIMARY_VISION_MODEL);
-        if (liveJson.fallbackUsed) {
-          assert.equal(liveJson.aiModelUsed, DEFAULT_FALLBACK_VISION_MODELS[0]);
-        } else {
-          assert.equal(liveJson.aiModelUsed, DEFAULT_PRIMARY_VISION_MODEL);
-        }
+        assert.equal(liveJson.aiModelUsed, DEFAULT_PRIMARY_VISION_MODEL, 'Live docket extraction must succeed on the primary model without falling back');
+        assert.equal(liveJson.fallbackUsed, false, 'Live docket extraction must not trigger fallback on healthy primary model');
         assert(Array.isArray(liveJson.items) && liveJson.items.length > 0);
         console.log(
           `  ✅ LIVE GEMINI PASS: configuredPrimary=${liveJson.ocrDiagnostics?.configuredPrimaryModel}, modelUsed=${liveJson.aiModelUsed}, fallbackUsed=${liveJson.fallbackUsed}, durationMs=${pingMs}, items=${liveJson.items.length}`

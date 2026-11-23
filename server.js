@@ -40,6 +40,7 @@ __export(docketOcr_exports, {
   finalizeExtractedDocketBatches: () => finalizeExtractedDocketBatches,
   formatExtractionEngineLabel: () => formatExtractionEngineLabel,
   generateWithRetryAndFallback: () => generateWithRetryAndFallback,
+  getPrimaryVisionModelDisplayName: () => getPrimaryVisionModelDisplayName,
   isGciExcludedNonPartItem: () => isGciExcludedNonPartItem,
   isGciSupplierHint: () => isGciSupplierHint,
   isSyntheticDocketPlaceholder: () => isSyntheticDocketPlaceholder,
@@ -58,6 +59,9 @@ __export(docketOcr_exports, {
   summarizePartsForDiagnostics: () => summarizePartsForDiagnostics,
   validateAndParseOcrJsonResponse: () => validateAndParseOcrJsonResponse
 });
+function getPrimaryVisionModelDisplayName(model = DEFAULT_PRIMARY_VISION_MODEL) {
+  return model.includes("gemini-3.1-flash-lite") ? "Gemini 3.1 Flash Lite" : model.includes("gemini-4-hydrogen") ? "Gemini 4 Hydrogen" : `Gemini (${model})`;
+}
 function formatExtractionEngineLabel(modelUsed, fallbackUsed) {
   const cleanModel = (modelUsed || DEFAULT_PRIMARY_VISION_MODEL).trim();
   return fallbackUsed ? `Gemini Fallback (${cleanModel})` : `Gemini (${cleanModel})`;
@@ -1385,8 +1389,9 @@ async function finalizeExtractedDocketBatches(params) {
       }
     }
   }
+  const configuredPrimary = batchResponses.find((b) => b.diagnostics?.configuredPrimaryModel)?.diagnostics?.configuredPrimaryModel || DEFAULT_PRIMARY_VISION_MODEL;
   const allModelsUsed = Array.from(modelsUsedSet);
-  const modelUsed = allModelsUsed.length === 0 ? DEFAULT_PRIMARY_VISION_MODEL : allModelsUsed.length === 1 ? allModelsUsed[0] : allModelsUsed.find((m) => m !== DEFAULT_PRIMARY_VISION_MODEL) || allModelsUsed[0];
+  const modelUsed = allModelsUsed.length === 0 ? configuredPrimary : allModelsUsed.length === 1 ? allModelsUsed[0] : allModelsUsed.find((m) => m !== configuredPrimary) || allModelsUsed[0];
   if (isGci) {
     for (let p = 1; p <= totalPages; p++) {
       const meta = pageMetaMap.get(p);
@@ -1690,7 +1695,7 @@ async function finalizeExtractedDocketBatches(params) {
     const flaggedCount = validItems.filter((it) => it.confidence === "low").length;
     const segRawText = seg.pageNumbers.map((pNum) => resolvedPayloads[pNum - 1]?.pdfSelectableText?.trim()).filter(Boolean).join("\n").trim();
     const segModels = Array.from(seg.modelsUsed);
-    const segModelUsed = segModels.find((m) => m !== DEFAULT_PRIMARY_VISION_MODEL) || segModels[0] || modelUsed;
+    const segModelUsed = segModels.find((m) => m !== configuredPrimary) || segModels[0] || modelUsed;
     builtDockets.push({
       docketNumber: seg.explicitDocketNumber,
       supplier: isGci ? "GCI" : seg.supplier,
@@ -2616,8 +2621,8 @@ async function executeCloudflareRestExtractDocket(params) {
 var DEFAULT_PRIMARY_VISION_MODEL, DEFAULT_FALLBACK_VISION_MODELS, GEMINI_REQUEST_TIMEOUT_MS, GEMINI_MULTI_PAGE_REQUEST_TIMEOUT_MS, MIN_VIABLE_FALLBACK_TIMEOUT_MS, MAX_CONCURRENT_OCR_BATCHES, MAX_AUTOMATIC_RETRIES, INITIAL_BACKOFF_MS, OBSOLETE_PRIMARY_MODELS, OBSOLETE_FALLBACK_MODELS, SAFE_DIAGNOSTIC_LOG_KEYS, modelQuotaCooldownUntil, MODEL_COOLDOWN_DURATION_MS, MODEL_TRANSIENT_COOLDOWN_MS, DOCKET_EXTRACTION_SYSTEM_INSTRUCTION, GCI_MISSING_JOB_NO_WARNING;
 var init_docketOcr = __esm({
   "src/server/docketOcr.ts"() {
-    DEFAULT_PRIMARY_VISION_MODEL = "gemini-4-hydrogen";
-    DEFAULT_FALLBACK_VISION_MODELS = ["gemini-3.1-flash-lite"];
+    DEFAULT_PRIMARY_VISION_MODEL = "gemini-3.1-flash-lite";
+    DEFAULT_FALLBACK_VISION_MODELS = ["gemini-4-hydrogen"];
     GEMINI_REQUEST_TIMEOUT_MS = 75e3;
     GEMINI_MULTI_PAGE_REQUEST_TIMEOUT_MS = 85e3;
     MIN_VIABLE_FALLBACK_TIMEOUT_MS = 25e3;
@@ -2627,7 +2632,6 @@ var init_docketOcr = __esm({
     OBSOLETE_PRIMARY_MODELS = /* @__PURE__ */ new Set([
       "gemini-3.8-flash",
       "gemini-3-flash-preview",
-      "gemini-3.1-flash-lite",
       "gemini-3.1-flash-lite-preview",
       "gemini-flash-latest",
       "gemini-2.5-flash",

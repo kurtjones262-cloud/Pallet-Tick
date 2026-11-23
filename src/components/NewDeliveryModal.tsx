@@ -18,7 +18,10 @@ import {
   getPreferredSupplierRuleId,
   setPreferredSupplierRuleId,
 } from '../utils/storage';
-import { ExtractedDocketResult } from '../server/docketOcr';
+import {
+  ExtractedDocketResult,
+  getPrimaryVisionModelDisplayName,
+} from '../server/docketOcr';
 import {
   performSmartDocketExtraction,
   prepareColorImageForGemini,
@@ -521,7 +524,7 @@ export const NewDeliveryModal: React.FC<NewDeliveryModalProps> = ({
                 </h3>
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--pt-bg,#080B12)] text-[var(--pt-primary-light,#C084FC)] font-mono text-[10px] font-semibold border border-[var(--pt-border,#29243D)]">
                   <Sparkles className="w-2.5 h-2.5" />
-                  <span>Gemini 4 Hydrogen Vision</span>
+                  <span>{getPrimaryVisionModelDisplayName()} Vision</span>
                 </span>
               </div>
               <button
@@ -587,7 +590,7 @@ export const NewDeliveryModal: React.FC<NewDeliveryModalProps> = ({
                   </div>
 
                   <span className="text-[11px] font-mono uppercase tracking-widest text-[var(--pt-primary-light,#C084FC)] font-semibold mb-1">
-                    Gemini 4 Hydrogen · Vision Extraction
+                    {getPrimaryVisionModelDisplayName()} · Vision Extraction
                   </span>
 
                   <h4
@@ -601,7 +604,7 @@ export const NewDeliveryModal: React.FC<NewDeliveryModalProps> = ({
                   </h4>
 
                   <p className="text-xs text-[var(--pt-text-secondary,#A3A8BD)] max-w-xs leading-relaxed mb-5">
-                    Reading high-resolution docket tables, part codes, revisions, and quantities with Gemini 4 Hydrogen Vision and automatic row verification.
+                    Reading high-resolution docket tables, part codes, revisions, and quantities with {getPrimaryVisionModelDisplayName()} Vision and automatic row verification.
                   </p>
 
                   {/* Progress Bar */}
@@ -664,7 +667,7 @@ export const NewDeliveryModal: React.FC<NewDeliveryModalProps> = ({
                             item.status === 'awaiting_manual_review'
                               ? 'Ready for Review'
                               : item.status === 'processing'
-                              ? 'Processing (Gemini 4 Hydrogen)'
+                              ? `Processing (${getPrimaryVisionModelDisplayName()})`
                               : item.status === 'recovering_rows'
                               ? 'Recovering Rows'
                               : item.status === 'failed'

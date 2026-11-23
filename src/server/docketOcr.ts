@@ -128,8 +128,18 @@ export interface OcrDiagnosticsSummary {
   attempts?: OcrAttemptDiagnostics[];
 }
 
-export const DEFAULT_PRIMARY_VISION_MODEL = 'gemini-4-hydrogen';
-export const DEFAULT_FALLBACK_VISION_MODELS = ['gemini-3.1-flash-lite'] as const;
+export const DEFAULT_PRIMARY_VISION_MODEL = 'gemini-3.1-flash-lite';
+export const DEFAULT_FALLBACK_VISION_MODELS = ['gemini-4-hydrogen'] as const;
+
+export function getPrimaryVisionModelDisplayName(
+  model: string = DEFAULT_PRIMARY_VISION_MODEL
+): string {
+  return model.includes('gemini-3.1-flash-lite')
+    ? 'Gemini 3.1 Flash Lite'
+    : model.includes('gemini-4-hydrogen')
+    ? 'Gemini 4 Hydrogen'
+    : `Gemini (${model})`;
+}
 
 export const GEMINI_REQUEST_TIMEOUT_MS = 75000;
 export const GEMINI_MULTI_PAGE_REQUEST_TIMEOUT_MS = 85000;
@@ -165,7 +175,6 @@ export function buildExhaustedOcrErrorMessage(
 const OBSOLETE_PRIMARY_MODELS = new Set([
   'gemini-3.8-flash',
   'gemini-3-flash-preview',
-  'gemini-3.1-flash-lite',
   'gemini-3.1-flash-lite-preview',
   'gemini-flash-latest',
   'gemini-2.5-flash',
@@ -205,7 +214,7 @@ export function sanitizeVisionModelIdentifier(
 
 /**
  * Resolves the configured primary and fallback Gemini vision models from environment variables
- * or falls back to verified supported defaults (gemini-4-hydrogen primary, gemini-3.1-flash-lite fallback).
+ * or falls back to verified supported defaults (gemini-3.1-flash-lite primary, gemini-4-hydrogen fallback).
  */
 export function resolveConfiguredVisionModels(envOverride?: Record<string, unknown>): {
   primaryModel: string;
@@ -1559,19 +1568,18 @@ export async function generateWithRetryAndFallback(
         };
 
         // Gemini 4 Hydrogen supports ThinkingLevel.LOW / MEDIUM (never pass temperature/topP/topK/MINIMAL).
-        // Omit constrained-decoding responseMimeType/responseSchema on gemini-4-hydrogen because
-        // constrained schema grammar compilation on Hydrogen causes 110s-167s stalls or 503 errors,
-        // whereas unconstrained JSON generation with thinkingLevel LOW completes in ~11s.
+        // Omit constrained-decoding responseMimeType/responseSchema on both gemini-3.1-flash-lite and
+        // gemini-4-hydrogen because constrained schema grammar compilation on deep invoice schemas
+        // causes 75s+ stalls or 503 timeouts, whereas unconstrained JSON generation validated by
+        // validateAndParseOcrJsonResponse completes in seconds.
         if (isHydrogenModel) {
           if (ThinkingLevel) {
             config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW || ThinkingLevel.MEDIUM };
           } else {
             config.thinkingConfig = { thinkingLevel: 'LOW' };
           }
-        } else {
-          config.responseMimeType = 'application/json';
-          config.responseSchema = responseSchema;
         }
+        void responseSchema;
 
         const response = await ai.models.generateContent({
           model: currentModel,
@@ -2124,13 +2132,16 @@ export async function finalizeExtractedDocketBatches(params: {
     }
   }
 
+  const configuredPrimary =
+    batchResponses.find((b) => b.diagnostics?.configuredPrimaryModel)?.diagnostics
+      ?.configuredPrimaryModel || DEFAULT_PRIMARY_VISION_MODEL;
   const allModelsUsed = Array.from(modelsUsedSet);
   const modelUsed =
     allModelsUsed.length === 0
-      ? DEFAULT_PRIMARY_VISION_MODEL
+      ? configuredPrimary
       : allModelsUsed.length === 1
       ? allModelsUsed[0]
-      : allModelsUsed.find((m) => m !== DEFAULT_PRIMARY_VISION_MODEL) || allModelsUsed[0];
+      : allModelsUsed.find((m) => m !== configuredPrimary) || allModelsUsed[0];
 
   if (isGci) {
     for (let p = 1; p <= totalPages; p++) {
@@ -2497,7 +2508,7 @@ export async function finalizeExtractedDocketBatches(params: {
 
     const segModels = Array.from(seg.modelsUsed);
     const segModelUsed =
-      segModels.find((m) => m !== DEFAULT_PRIMARY_VISION_MODEL) || segModels[0] || modelUsed;
+      segModels.find((m) => m !== configuredPrimary) || segModels[0] || modelUsed;
 
     builtDockets.push({
       docketNumber: seg.explicitDocketNumber,
@@ -3174,10 +3185,8 @@ async function callGeminiRestSingleAttemptShared(
   const generationConfig: Record<string, unknown> = {};
   if (model.includes('gemini-4-hydrogen')) {
     generationConfig.thinkingConfig = { thinkingLevel: 'LOW' };
-  } else {
-    generationConfig.responseMimeType = 'application/json';
-    generationConfig.responseSchema = responseSchema;
   }
+  void responseSchema;
 
   const requestBody = {
     systemInstruction: {

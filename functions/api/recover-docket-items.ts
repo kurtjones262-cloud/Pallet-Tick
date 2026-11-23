@@ -16,8 +16,8 @@ interface EventContext {
   env: CloudflareEnv;
 }
 
-const DEFAULT_PRIMARY_MODEL = 'gemini-4-hydrogen';
-const DEFAULT_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+const DEFAULT_PRIMARY_MODEL = 'gemini-3.1-flash-lite';
+const DEFAULT_FALLBACK_MODEL = 'gemini-4-hydrogen';
 const GEMINI_REQUEST_TIMEOUT_MS = 35000;
 
 function parseDataUrl(dataUrl: string): { mimeType: string; base64Data: string } {
@@ -114,10 +114,8 @@ export const onRequestPost = async (context: EventContext): Promise<Response> =>
       const generationConfig: Record<string, unknown> = {};
       if (model.includes('gemini-4-hydrogen')) {
         generationConfig.thinkingConfig = { thinkingLevel: 'LOW' };
-      } else {
-        generationConfig.responseMimeType = 'application/json';
-        generationConfig.responseSchema = responseSchema;
       }
+      void responseSchema;
 
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), GEMINI_REQUEST_TIMEOUT_MS);

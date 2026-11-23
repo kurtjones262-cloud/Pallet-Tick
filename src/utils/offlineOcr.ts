@@ -4,6 +4,7 @@ import {
   ExtractedDocketResult,
   PageSlicePayload,
   formatExtractionEngineLabel,
+  getPrimaryVisionModelDisplayName,
 } from '../server/docketOcr';
 import { SupplierRuleId } from '../types/delivery';
 import { getAuthToken } from '../services/palletTrackApi';
@@ -596,6 +597,8 @@ export async function executeGeminiDocketExtraction(
     resolveClientExtractionTimeouts(totalPages, options);
   const startMs = performance.now();
 
+  const primaryDisplayName = getPrimaryVisionModelDisplayName();
+
   onProgress?.({
     currentPage: 1,
     totalPages,
@@ -603,8 +606,8 @@ export async function executeGeminiDocketExtraction(
     percent: 15,
     statusText:
       totalPages > 1
-        ? `Preparing ${totalPages} high-resolution docket pages for Gemini 4 Hydrogen...`
-        : 'Preparing high-resolution docket image for Gemini 4 Hydrogen...',
+        ? `Preparing ${totalPages} high-resolution docket pages for ${primaryDisplayName}...`
+        : `Preparing high-resolution docket image for ${primaryDisplayName}...`,
   });
 
   // Process pages sequentially so iOS Safari never allocates multiple multi-megapixel canvases concurrently
@@ -689,8 +692,8 @@ export async function executeGeminiDocketExtraction(
           retryAttempt > 0
             ? `Gemini busy – retrying extraction (Attempt ${retryAttempt} of ${CLIENT_MAX_AUTOMATIC_RETRIES})...`
             : totalPages > 1
-            ? `Extracting parts across ${totalPages} pages with Gemini 4 Hydrogen...`
-            : 'Extracting parts with Gemini 4 Hydrogen...',
+            ? `Extracting parts across ${totalPages} pages with ${primaryDisplayName}...`
+            : `Extracting parts with ${primaryDisplayName}...`,
       });
 
       progressTimer = setInterval(() => {
@@ -710,8 +713,8 @@ export async function executeGeminiDocketExtraction(
             : simulatedPercent >= 82
             ? 'Validating part codes, quantities, and docket boundaries...'
             : totalPages > 1
-            ? `Scanning Page ${estPage} of ${totalPages} with Gemini 4 Hydrogen...`
-            : 'Reading docket table rows with Gemini 4 Hydrogen...',
+            ? `Scanning Page ${estPage} of ${totalPages} with ${primaryDisplayName}...`
+            : `Reading docket table rows with ${primaryDisplayName}...`,
         });
       }, 900);
 

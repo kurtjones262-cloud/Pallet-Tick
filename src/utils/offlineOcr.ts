@@ -156,14 +156,111 @@ export function validateClientExtractedDocketResult(data: any): ExtractedDocketR
   return data as ExtractedDocketResult;
 }
 
+function isValidImageDataUrl(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    /^data:image\/[a-z0-9.+-]+;base64,/i.test(value.trim()) &&
+    value.trim().length > 128
+  );
+}
+
+/**
+ * Loads an image from a File, Blob, data: URL, blob: URL, or http(s): URL in a way that
+ * is safe on iOS Safari / WebKit (never setting crossOrigin='anonymous' on data: or blob: URLs,
+ * and falling back to createImageBitmap when available).
+ */
+async function loadDrawableImageForCanvas(
+  source: string | File
+): Promise<{
+  drawable: CanvasImageSource;
+  width: number;
+  height: number;
+  cleanup: () => void;
+}> {
+  // 1. Try HTMLImageElement first (without crossOrigin on data:/blob: URLs for WebKit compatibility)
+  try {
+    return await new Promise((resolve, reject) => {
+      const img = new Image();
+      let objectUrl: string | null = null;
+
+      if (typeof source === 'string' && /^https?:\/\//i.test(source)) {
+        img.crossOrigin = 'anonymous';
+      }
+
+      img.onload = () => {
+        const origW = img.naturalWidth || img.width || 1200;
+        const origH = img.naturalHeight || img.height || 1600;
+        resolve({
+          drawable: img,
+          width: origW,
+          height: origH,
+          cleanup: () => {
+            if (objectUrl) {
+              try {
+                URL.revokeObjectURL(objectUrl);
+              } catch {
+                // Ignore revoke errors
+              }
+            }
+          },
+        });
+      };
+
+      img.onerror = (err) => {
+        if (objectUrl) {
+          try {
+            URL.revokeObjectURL(objectUrl);
+          } catch {
+            // Ignore revoke errors
+          }
+        }
+        reject(err || new Error('Image element failed to load source'));
+      };
+
+      if (typeof source === 'string') {
+        img.src = source;
+      } else {
+        objectUrl = URL.createObjectURL(source);
+        img.src = objectUrl;
+      }
+    });
+  } catch (imgErr) {
+    // 2. Fallback to createImageBitmap (supported on iOS Safari 15+ for File/Blob/Blob-fetched DataURL)
+    if (typeof createImageBitmap === 'function') {
+      let blobSource: Blob;
+      if (typeof source !== 'string') {
+        blobSource = source;
+      } else {
+        const resp = await fetch(source);
+        blobSource = await resp.blob();
+      }
+      const bitmap = await createImageBitmap(blobSource);
+      return {
+        drawable: bitmap,
+        width: bitmap.width || 1200,
+        height: bitmap.height || 1600,
+        cleanup: () => {
+          try {
+            bitmap.close?.();
+          } catch {
+            // Ignore close errors
+          }
+        },
+      };
+    }
+    throw imgErr;
+  }
+}
+
 /**
  * Resizes/compresses a docket photo in full color while preserving high source resolution
- * (default up to 2400px) so Gemini 4 Hydrogen Vision receives sharp small characters & table grids.
+ * (default up to 2000px on mobile/iOS) so Gemini 4 Hydrogen Vision receives sharp small characters & table grids
+ * without exceeding iOS Safari's WebKit canvas memory budget.
  */
 export async function prepareColorImageForGemini(
   source: string | File,
-  maxDimension: number = 2400,
-  jpegQuality: number = 0.92
+  maxDimension: number = 2000,
+  jpegQuality: number = 0.9
 ): Promise<{ dataUrl: string; width: number; height: number }> {
   if (typeof window === 'undefined' || typeof Image === 'undefined') {
     return {
@@ -173,57 +270,53 @@ export async function prepareColorImageForGemini(
     };
   }
 
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    let objectUrl: string | null = null;
+  const loaded = await loadDrawableImageForCanvas(source);
+  try {
+    const origW = loaded.width || 1200;
+    const origH = loaded.height || 1600;
+    const scale =
+      Math.max(origW, origH) > maxDimension ? maxDimension / Math.max(origW, origH) : 1;
+    const width = Math.max(1, Math.round(origW * scale));
+    const height = Math.max(1, Math.round(origH * scale));
 
-    img.onload = () => {
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-      const origW = img.naturalWidth || img.width || 1200;
-      const origH = img.naturalHeight || img.height || 1600;
-      const scale =
-        Math.max(origW, origH) > maxDimension ? maxDimension / Math.max(origW, origH) : 1;
-      const width = Math.max(1, Math.round(origW * scale));
-      const height = Math.max(1, Math.round(origH * scale));
-
-      const canvas = document.createElement('canvas');
-      canvas.width = width;
-      canvas.height = height;
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    try {
       const ctx = canvas.getContext('2d');
       if (!ctx) {
-        resolve({
-          dataUrl: typeof source === 'string' ? source : '',
-          width: origW,
-          height: origH,
-        });
-        return;
+        if (typeof source === 'string' && isValidImageDataUrl(source)) {
+          return { dataUrl: source, width: origW, height: origH };
+        }
+        throw new Error('Canvas 2D context unavailable');
       }
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, width, height);
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(img, 0, 0, width, height);
+      ctx.drawImage(loaded.drawable, 0, 0, width, height);
       const dataUrl = canvas.toDataURL('image/jpeg', jpegQuality);
-      resolve({ dataUrl, width, height });
-    };
-
-    img.onerror = (err) => {
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-      reject(err);
-    };
-
-    if (typeof source === 'string') {
-      img.src = source;
-    } else {
-      objectUrl = URL.createObjectURL(source);
-      img.src = objectUrl;
+      if (!isValidImageDataUrl(dataUrl)) {
+        if (typeof source === 'string' && isValidImageDataUrl(source)) {
+          return { dataUrl: source, width: origW, height: origH };
+        }
+        throw new Error('Canvas JPEG encoding returned an empty or invalid image on this device.');
+      }
+      return { dataUrl, width, height };
+    } finally {
+      // Immediately release iOS Safari canvas backing memory
+      canvas.width = 0;
+      canvas.height = 0;
     }
-  });
+  } finally {
+    loaded.cleanup();
+  }
 }
 
 /**
  * Creates a full-page image PLUS two overlapping high-resolution horizontal slices
  * (upper 0%-58%, lower 42%-100%) so Gemini Vision captures dense multi-column industrial tables accurately.
- * Tuned to 1800px / JPEG 0.82 by default to keep multi-page 3-slice payloads fast and compact without losing legibility.
+ * Allocates and zeroes one slice canvas at a time so iOS Safari never hits WebKit's active canvas memory limit.
  */
 export async function preparePageSlicesForGemini(
   source: string | File,
@@ -247,84 +340,117 @@ export async function preparePageSlicesForGemini(
     };
   }
 
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    let objectUrl: string | null = null;
+  let loaded: Awaited<ReturnType<typeof loadDrawableImageForCanvas>>;
+  try {
+    loaded = await loadDrawableImageForCanvas(source);
+  } catch (err) {
+    if (typeof source === 'string' && isValidImageDataUrl(source)) {
+      return {
+        fullDataUrl: source,
+        upperDataUrl: source,
+        lowerDataUrl: source,
+        width: 1600,
+        height: 2200,
+      };
+    }
+    throw err;
+  }
 
-    img.onload = () => {
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-      const origW = img.naturalWidth || img.width || 1200;
-      const origH = img.naturalHeight || img.height || 1600;
-      const scale =
-        Math.max(origW, origH) > maxDimension ? maxDimension / Math.max(origW, origH) : 1;
-      const width = Math.max(1, Math.round(origW * scale));
-      const height = Math.max(1, Math.round(origH * scale));
+  try {
+    const origW = loaded.width || 1200;
+    const origH = loaded.height || 1600;
+    const scale =
+      Math.max(origW, origH) > maxDimension ? maxDimension / Math.max(origW, origH) : 1;
+    const width = Math.max(1, Math.round(origW * scale));
+    const height = Math.max(1, Math.round(origH * scale));
 
-      const fullCanvas = document.createElement('canvas');
-      fullCanvas.width = width;
-      fullCanvas.height = height;
+    const fullCanvas = document.createElement('canvas');
+    fullCanvas.width = width;
+    fullCanvas.height = height;
+
+    let fullDataUrl = typeof source === 'string' && isValidImageDataUrl(source) ? source : '';
+    let upperDataUrl = fullDataUrl;
+    let lowerDataUrl = fullDataUrl;
+
+    try {
       const fullCtx = fullCanvas.getContext('2d');
       if (!fullCtx) {
-        const fallback = typeof source === 'string' ? source : '';
-        resolve({
-          fullDataUrl: fallback,
-          upperDataUrl: fallback,
-          lowerDataUrl: fallback,
-          width: origW,
-          height: origH,
-        });
-        return;
+        if (fullDataUrl) {
+          return {
+            fullDataUrl,
+            upperDataUrl: fullDataUrl,
+            lowerDataUrl: fullDataUrl,
+            width: origW,
+            height: origH,
+          };
+        }
+        throw new Error('Canvas 2D context unavailable when preparing page slices.');
       }
+
+      fullCtx.fillStyle = '#FFFFFF';
+      fullCtx.fillRect(0, 0, width, height);
       fullCtx.imageSmoothingEnabled = true;
       fullCtx.imageSmoothingQuality = 'high';
-      fullCtx.drawImage(img, 0, 0, width, height);
-      const fullDataUrl = fullCanvas.toDataURL('image/jpeg', jpegQuality);
-
-      const upperH = Math.max(1, Math.round(height * 0.58));
-      const upperCanvas = document.createElement('canvas');
-      upperCanvas.width = width;
-      upperCanvas.height = upperH;
-      const upperCtx = upperCanvas.getContext('2d');
-      let upperDataUrl = fullDataUrl;
-      if (upperCtx) {
-        upperCtx.drawImage(fullCanvas, 0, 0, width, upperH, 0, 0, width, upperH);
-        upperDataUrl = upperCanvas.toDataURL('image/jpeg', jpegQuality);
+      fullCtx.drawImage(loaded.drawable, 0, 0, width, height);
+      const encodedFull = fullCanvas.toDataURL('image/jpeg', jpegQuality);
+      if (isValidImageDataUrl(encodedFull)) {
+        fullDataUrl = encodedFull;
+      } else if (!fullDataUrl) {
+        throw new Error('Unable to encode docket image for Gemini extraction.');
       }
 
-      const lowerStartY = Math.floor(height * 0.42);
-      const lowerH = Math.max(1, height - lowerStartY);
-      const lowerCanvas = document.createElement('canvas');
-      lowerCanvas.width = width;
-      lowerCanvas.height = lowerH;
-      const lowerCtx = lowerCanvas.getContext('2d');
-      let lowerDataUrl = fullDataUrl;
-      if (lowerCtx) {
-        lowerCtx.drawImage(fullCanvas, 0, lowerStartY, width, lowerH, 0, 0, width, lowerH);
-        lowerDataUrl = lowerCanvas.toDataURL('image/jpeg', jpegQuality);
+      // Reuse a single secondary slice canvas sequentially and zero it immediately after encoding
+      const sliceCanvas = document.createElement('canvas');
+      try {
+        const upperH = Math.max(1, Math.round(height * 0.58));
+        sliceCanvas.width = width;
+        sliceCanvas.height = upperH;
+        const upperCtx = sliceCanvas.getContext('2d');
+        upperDataUrl = fullDataUrl;
+        if (upperCtx) {
+          upperCtx.fillStyle = '#FFFFFF';
+          upperCtx.fillRect(0, 0, width, upperH);
+          upperCtx.drawImage(fullCanvas, 0, 0, width, upperH, 0, 0, width, upperH);
+          const encodedUpper = sliceCanvas.toDataURL('image/jpeg', jpegQuality);
+          if (isValidImageDataUrl(encodedUpper)) {
+            upperDataUrl = encodedUpper;
+          }
+        }
+
+        const lowerStartY = Math.floor(height * 0.42);
+        const lowerH = Math.max(1, height - lowerStartY);
+        sliceCanvas.width = width;
+        sliceCanvas.height = lowerH;
+        const lowerCtx = sliceCanvas.getContext('2d');
+        lowerDataUrl = fullDataUrl;
+        if (lowerCtx) {
+          lowerCtx.fillStyle = '#FFFFFF';
+          lowerCtx.fillRect(0, 0, width, lowerH);
+          lowerCtx.drawImage(fullCanvas, 0, lowerStartY, width, lowerH, 0, 0, width, lowerH);
+          const encodedLower = sliceCanvas.toDataURL('image/jpeg', jpegQuality);
+          if (isValidImageDataUrl(encodedLower)) {
+            lowerDataUrl = encodedLower;
+          }
+        }
+      } finally {
+        sliceCanvas.width = 0;
+        sliceCanvas.height = 0;
       }
-
-      resolve({
-        fullDataUrl,
-        upperDataUrl,
-        lowerDataUrl,
-        width,
-        height,
-      });
-    };
-
-    img.onerror = (err) => {
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-      reject(err);
-    };
-
-    if (typeof source === 'string') {
-      img.src = source;
-    } else {
-      objectUrl = URL.createObjectURL(source);
-      img.src = objectUrl;
+    } finally {
+      fullCanvas.width = 0;
+      fullCanvas.height = 0;
     }
-  });
+
+    return {
+      fullDataUrl,
+      upperDataUrl,
+      lowerDataUrl,
+      width,
+      height,
+    };
+  } finally {
+    loaded.cleanup();
+  }
 }
 
 function buildApiHeaders(): Record<string, string> {
@@ -449,7 +575,7 @@ async function attemptTargetedUnresolvedRowRecovery(
 
 /**
  * Primary Gemini-First Docket & Invoice Extraction Pipeline (`gemini-4-hydrogen` -> `gemini-3.1-flash-lite` fallback):
- * - Prepares high-resolution images + overlapping upper/lower horizontal slices + PDF selectable text hints.
+ * - Prepares high-resolution images + overlapping upper/lower horizontal slices + PDF selectable text hints sequentially (preventing iOS Safari WebKit canvas memory exhaustion).
  * - Uses dynamic platform-safe client timeouts (65s single-page / 92s multi-page inside Cloudflare 100s limit).
  * - Allows at most 1 automatic client retry on transient errors (503, 502, 429, network drop).
  * - Never retries permanent errors (400, 401, 403, 404, quota exceeded) or Cloudflare 524 / 504 timeouts.
@@ -481,9 +607,12 @@ export async function executeGeminiDocketExtraction(
         : 'Preparing high-resolution docket image for Gemini 4 Hydrogen...',
   });
 
-  const preparedList = await Promise.all(
-    images.map((img) => preparePageSlicesForGemini(img, 1800, 0.82))
-  );
+  // Process pages sequentially so iOS Safari never allocates multiple multi-megapixel canvases concurrently
+  const preparedList: Array<Awaited<ReturnType<typeof preparePageSlicesForGemini>>> = [];
+  for (let i = 0; i < images.length; i++) {
+    const prepared = await preparePageSlicesForGemini(images[i], 1800, 0.82);
+    preparedList.push(prepared);
+  }
 
   const processedPages: OfflineDocketExtractionOutput['processedPages'] = preparedList.map(
     (prepared, idx) => ({
@@ -508,20 +637,13 @@ export async function executeGeminiDocketExtraction(
   const wireSlices: PageSlicePayload[] = processedPages.map((p) => {
     const sp = p.slicePayload!;
     const fullB64 = stripBase64Prefix(sp.fullDataUrl);
-    const upperB64 = stripBase64Prefix(sp.upperDataUrl);
-    const lowerB64 = stripBase64Prefix(sp.lowerDataUrl);
-    const distinctUpper = sp.upperDataUrl && upperB64 && upperB64 !== fullB64 ? sp.upperDataUrl : undefined;
-    const distinctLower =
-      sp.lowerDataUrl && lowerB64 && lowerB64 !== fullB64 && lowerB64 !== upperB64
-        ? sp.lowerDataUrl
-        : undefined;
     if (fullB64) clientWireImageCount++;
-    if (distinctUpper) clientWireImageCount++;
-    if (distinctLower) clientWireImageCount++;
+    // Send only the full-page high-resolution view on the initial pass so Gemini 4 Hydrogen
+    // processes 1 image per page (~66% lower vision token load) and completes within ~11s.
+    // The upperDataUrl and lowerDataUrl slices remain in processedPages[i].slicePayload
+    // for attemptTargetedRowRecovery if any row number is missed.
     return {
       fullDataUrl: sp.fullDataUrl,
-      upperDataUrl: distinctUpper,
-      lowerDataUrl: distinctLower,
       pdfSelectableText: sp.pdfSelectableText,
     };
   });

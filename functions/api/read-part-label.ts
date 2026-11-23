@@ -82,14 +82,16 @@ export const onRequestPost = async (context: EventContext): Promise<Response> =>
     const promptText = `Examine this industrial part or pallet label photograph and transcribe the literal label details.${knownContext}
 Rules:
 1. Preserve printed Part Numbers, barcode values, or QR text literally as printed without guessing blurred digits.
-2. Extract:
-   - detectedCode: primary barcode, QR, or Part Number
-   - partNumber: printed Part Number / Drawing No ("" if none visible)
-   - description: description line if printed ("" otherwise)
-   - quantity: numeric pallet/label quantity if printed (0 if not explicitly printed)
-   - unit: unit like EA, PCS, SET if shown
-   - rawText: literal multi-line text visible on the label
-   - confidence: "high", "medium", or "low"`;
+2. Return ONLY a valid raw JSON object (no markdown fences):
+   {
+     "detectedCode": "primary barcode, QR, or Part Number",
+     "partNumber": "printed Part Number / Drawing No (\\"\\" if none visible)",
+     "description": "description line if printed (\\"\\" otherwise)",
+     "quantity": 0,
+     "unit": "unit like EA, PCS, SET if shown",
+     "rawText": "literal multi-line text visible on the label",
+     "confidence": "high"
+   }`;
 
     const responseSchema = {
       type: 'OBJECT',
@@ -113,12 +115,12 @@ Rules:
 
     for (const model of models) {
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-      const generationConfig: Record<string, unknown> = {
-        responseMimeType: 'application/json',
-        responseSchema,
-      };
+      const generationConfig: Record<string, unknown> = {};
       if (model.includes('gemini-4-hydrogen')) {
         generationConfig.thinkingConfig = { thinkingLevel: 'LOW' };
+      } else {
+        generationConfig.responseMimeType = 'application/json';
+        generationConfig.responseSchema = responseSchema;
       }
 
       const controller = new AbortController();
@@ -156,9 +158,17 @@ Rules:
         }
 
         const resJson: any = await res.json();
-        const rawText = resJson?.candidates?.[0]?.content?.parts?.[0]?.text;
+        const candidateParts: any[] = resJson?.candidates?.[0]?.content?.parts || [];
+        const nonThoughtPart = candidateParts.find(
+          (p: any) => !p?.thought && typeof p?.text === 'string' && p.text.trim().length > 0
+        );
+        const rawText = (nonThoughtPart?.text || candidateParts[0]?.text || '').trim();
         if (rawText) {
-          parsed = JSON.parse(rawText);
+          const cleanedJson = rawText
+            .replace(/^```(?:json)?\s*/i, '')
+            .replace(/\s*```$/i, '')
+            .trim();
+          parsed = JSON.parse(cleanedJson);
           modelUsed = model;
           break;
         }

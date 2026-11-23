@@ -179,11 +179,31 @@ export function createInitialDiagnostics(mode: ScanMode = 'gci'): CameraScannerD
 }
 
 /**
- * Ranks available videoinput devices so the primary rear wide-angle camera (with fast Dual-Pixel PDAF & OIS)
- * is selected first on multi-camera phones like the Samsung S25 Ultra, avoiding ultra-wide, macro, or telephoto lenses.
+ * Detects whether the current browser is running on iOS / iPadOS WebKit (iPhone, iPad, iPod).
+ */
+export function isIosWebKitDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  const platform = (navigator as any).platform || '';
+  const maxTouchPoints = navigator.maxTouchPoints || 0;
+  return (
+    /iPad|iPhone|iPod/i.test(ua) ||
+    (/Mac/i.test(platform) && maxTouchPoints > 1)
+  );
+}
+
+/**
+ * Ranks available videoinput devices so the best rear camera is selected first:
+ * - On Apple iPhones (iOS 15–18+), prioritises "Back Triple Camera", "Back Dual Wide Camera", or "Back Dual Camera"
+ *   ahead of single "Back Camera" because iOS virtual fusion cameras automatically engage the ultra-wide macro lens
+ *   for close-up 1D barcodes and QR labels (whereas single "Back Camera" cannot focus closer than ~20-25cm).
+ * - On Android multi-camera phones (e.g. Samsung S25 Ultra), prioritises the primary rear wide PDAF sensor ("camera2 0, facing back").
+ * - Filters out uninitialised devices with empty deviceId (returned by iOS Safari before permission is granted).
  */
 export function rankRearVideoDevices(devices: MediaDeviceInfo[]): MediaDeviceInfo[] {
-  const videoDevices = devices.filter((d) => d.kind === 'videoinput');
+  const videoDevices = devices.filter(
+    (d) => d.kind === 'videoinput' && typeof d.deviceId === 'string' && d.deviceId.trim().length > 0
+  );
   if (videoDevices.length <= 1) return videoDevices;
 
   const scoreDevice = (device: MediaDeviceInfo, index: number): number => {
@@ -191,7 +211,7 @@ export function rankRearVideoDevices(devices: MediaDeviceInfo[]): MediaDeviceInf
     let score = 0;
 
     // Exclude or heavily penalize front/selfie cameras
-    if (/\b(front|user|selfie|facetime)\b/i.test(label)) {
+    if (/\b(front|user|selfie|facetime|true\s*depth)\b/i.test(label)) {
       return -1000;
     }
 
@@ -200,23 +220,28 @@ export function rankRearVideoDevices(devices: MediaDeviceInfo[]): MediaDeviceInf
       score += 100;
     }
 
-    // Penalize auxiliary lenses that struggle with close-up barcode focus or distort QR geometry
-    if (/\b(ultra[\s-]?wide|uw|0\.5x|0\.6x)\b/i.test(label)) {
+    // On Apple iPhones, virtual multi-camera fusion devices ("Back Triple Camera", "Back Dual Wide Camera", "Back Dual Camera")
+    // provide automatic macro focus switching for close-up barcode & QR scanning.
+    if (/\b(back\s+triple\s+camera|back\s+dual\s+wide\s+camera|back\s+dual\s+camera|triple\s+camera|dual\s+wide\s+camera)\b/i.test(label)) {
+      score += 90;
+    } else if (/\b(ultra[\s-]?wide|uw|0\.5x|0\.6x)\b/i.test(label)) {
+      // Penalize standalone auxiliary ultra-wide lenses
       score -= 60;
     }
+
     if (/\b(tele|telephoto|periscope|3x|5x|10x|zoom)\b/i.test(label)) {
       score -= 50;
     }
-    if (/\b(macro|depth|tof|bokeh|virtual)\b/i.test(label)) {
+    if (/\b(macro|depth|tof|bokeh|virtual|desk\s*view|continuity)\b/i.test(label)) {
       score -= 80;
     }
 
     // On Android Chrome (e.g. Samsung S25 Ultra), "camera2 0, facing back" is the primary main sensor
-    if (/\b(camera2?\s*0|main|primary|wide|1x)\b/i.test(label) && !/ultra/i.test(label)) {
+    if (/\b(camera2?\s*0|main|primary|wide|1x|back\s+camera)\b/i.test(label) && !/ultra|dual|triple/i.test(label)) {
       score += 50;
     }
 
-    // Prefer earlier enumeration index among equal rear candidates (camera 0 is standard primary rear on Android)
+    // Prefer earlier enumeration index among equal rear candidates
     score -= index * 2;
     return score;
   };
@@ -236,6 +261,7 @@ export function buildCameraStreamConstraints(
   preferredDeviceId?: string
 ): MediaStreamConstraints[] {
   const profile = CAMERA_PROFILES[mode];
+  const isIos = isIosWebKitDevice();
   const baseAdvanced: Record<string, any>[] = [
     { focusMode: 'continuous' },
     { exposureMode: 'continuous' },
@@ -244,29 +270,41 @@ export function buildCameraStreamConstraints(
 
   const constraintsList: MediaStreamConstraints[] = [];
 
-  if (preferredDeviceId) {
+  if (preferredDeviceId && preferredDeviceId.trim().length > 0) {
     constraintsList.push({
       audio: false,
-      video: {
-        deviceId: { exact: preferredDeviceId },
-        width: { ideal: profile.idealWidth, min: profile.minWidth },
-        height: { ideal: profile.idealHeight, min: profile.minHeight },
-        frameRate: { ideal: profile.idealFrameRate, min: profile.minFrameRate },
-        advanced: baseAdvanced,
-      } as any,
+      video: isIos
+        ? {
+            deviceId: { exact: preferredDeviceId },
+            width: { ideal: profile.idealWidth },
+            height: { ideal: profile.idealHeight },
+          }
+        : ({
+            deviceId: { exact: preferredDeviceId },
+            width: { ideal: profile.idealWidth, min: profile.minWidth },
+            height: { ideal: profile.idealHeight, min: profile.minHeight },
+            frameRate: { ideal: profile.idealFrameRate, min: profile.minFrameRate },
+            advanced: baseAdvanced,
+          } as any),
     });
   }
 
-  // Primary environment constraint with profile resolution + continuous focus/exposure/WB hints
+  // Primary environment constraint with profile resolution
   constraintsList.push({
     audio: false,
-    video: {
-      facingMode: { ideal: 'environment' },
-      width: { ideal: profile.idealWidth, min: profile.minWidth },
-      height: { ideal: profile.idealHeight, min: profile.minHeight },
-      frameRate: { ideal: profile.idealFrameRate, min: profile.minFrameRate },
-      advanced: baseAdvanced,
-    } as any,
+    video: isIos
+      ? {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: profile.idealWidth },
+          height: { ideal: profile.idealHeight },
+        }
+      : ({
+          facingMode: { ideal: 'environment' },
+          width: { ideal: profile.idealWidth, min: profile.minWidth },
+          height: { ideal: profile.idealHeight, min: profile.minHeight },
+          frameRate: { ideal: profile.idealFrameRate, min: profile.minFrameRate },
+          advanced: baseAdvanced,
+        } as any),
   });
 
   // Fallback environment constraint with standard 720p ideal
@@ -276,7 +314,6 @@ export function buildCameraStreamConstraints(
       facingMode: { ideal: 'environment' },
       width: { ideal: 1280 },
       height: { ideal: 720 },
-      frameRate: { ideal: 30 },
     },
   });
 
@@ -315,16 +352,18 @@ export interface AppliedTrackConfiguration {
 }
 
 /**
- * Inspects the active MediaStreamTrack capabilities, applies the mode's resolution profile,
- * and enables continuous autofocus, continuous auto-exposure, and continuous white-balance
- * without restarting the camera stream.
+ * Inspects the active MediaStreamTrack capabilities, applies the mode's resolution profile
+ * (skipping post-start dimension renegotiation on iOS Safari WebKit so the live video stream never stalls),
+ * and enables continuous autofocus, continuous auto-exposure, and continuous white-balance.
  */
 export async function applyCameraProfileToTrack(
   track: MediaStreamTrack,
   mode: ScanMode,
-  requestedZoom?: number
+  requestedZoom?: number,
+  allowResolutionChange: boolean = false
 ): Promise<AppliedTrackConfiguration> {
   const profile = CAMERA_PROFILES[mode];
+  const isIos = isIosWebKitDevice();
   const rawCapabilities: any =
     typeof track.getCapabilities === 'function' ? track.getCapabilities() : {};
   const initialSettings: any =
@@ -340,16 +379,19 @@ export async function applyCameraProfileToTrack(
     ? rawCapabilities.whiteBalanceMode
     : [];
 
-  // 1. Apply mode resolution & frameRate constraints in-place if track supports applyConstraints
+  // 1. Apply mode resolution & frameRate constraints in-place only when explicitly switching modes on non-iOS
+  // (On iOS Safari WebKit, calling applyConstraints({ width, height }) after stream start can freeze the video track)
   if (typeof track.applyConstraints === 'function') {
-    try {
-      await track.applyConstraints({
-        width: { ideal: profile.idealWidth },
-        height: { ideal: profile.idealHeight },
-        frameRate: { ideal: profile.idealFrameRate },
-      } as any);
-    } catch {
-      // Ignore if hardware locks resolution after stream start
+    if (!isIos && (allowResolutionChange || !initialSettings?.width)) {
+      try {
+        await track.applyConstraints({
+          width: { ideal: profile.idealWidth },
+          height: { ideal: profile.idealHeight },
+          frameRate: { ideal: profile.idealFrameRate },
+        } as any);
+      } catch {
+        // Ignore if hardware locks resolution after stream start
+      }
     }
 
     // 2. Apply continuous autofocus, exposure, white-balance, and optional hardware zoom
@@ -388,7 +430,6 @@ export async function applyCameraProfileToTrack(
         try {
           await track.applyConstraints(advancedPatch as any);
         } catch {
-          // Best-effort fallback: apply focusMode alone if combined patch was rejected
           if (advancedPatch.focusMode) {
             try {
               await track.applyConstraints({
@@ -400,8 +441,8 @@ export async function applyCameraProfileToTrack(
           }
         }
       }
-    } else {
-      // Unadvertised focusMode hint for mobile WebViews that accept focusMode without listing it
+    } else if (!isIos) {
+      // Unadvertised focusMode hint for Android mobile WebViews that accept focusMode without listing it
       try {
         await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] } as any);
       } catch {
@@ -502,7 +543,9 @@ export async function triggerCameraRefocusPulse(track: MediaStreamTrack | null):
       return 'single-shot (pulsed)';
     }
 
-    await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] } as any);
+    if (!isIosWebKitDevice()) {
+      await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] } as any);
+    }
     return 'continuous';
   } catch {
     return 'auto-hardware';
@@ -512,17 +555,27 @@ export async function triggerCameraRefocusPulse(track: MediaStreamTrack | null):
 /**
  * Creates a hardware-accelerated native BarcodeDetector for the given ScanMode, verifying that
  * the browser supports the required barcode formats for that mode.
+ * On iOS / iPadOS WebKit, native BarcodeDetector is skipped because WebKit's experimental Shape Detection
+ * silently returns empty results on live WebRTC <video> elements or lacks verified 1D barcode support.
  */
 export async function createVerifiedNativeBarcodeDetector(
   mode: ScanMode
 ): Promise<{ detector: any | null; engineName: string; supportedFormats: string[] }> {
+  if (isIosWebKitDevice()) {
+    return {
+      detector: null,
+      engineName: 'ZXing Canvas HD (iOS WebKit)',
+      supportedFormats: [],
+    };
+  }
+
   const BarcodeDetectorCtor =
     typeof window !== 'undefined' ? (window as any).BarcodeDetector : undefined;
 
   if (!BarcodeDetectorCtor) {
     return {
       detector: null,
-      engineName: 'Html5Qrcode (ZXing)',
+      engineName: 'ZXing Canvas HD (1D+2D)',
       supportedFormats: [],
     };
   }
@@ -541,21 +594,25 @@ export async function createVerifiedNativeBarcodeDetector(
     }
   }
 
-  // Filter requested formats to those supported by the browser (if getSupportedFormats returned a list)
-  const effectiveFormats =
-    advertisedFormats.length > 0
-      ? profile.nativeFormats.filter((f) => advertisedFormats.includes(f))
-      : profile.nativeFormats;
+  // Require getSupportedFormats() to explicitly confirm required formats so unverified experimental
+  // implementations never hijack the scanner loop.
+  if (advertisedFormats.length === 0) {
+    return {
+      detector: null,
+      engineName: 'ZXing Canvas HD (1D+2D)',
+      supportedFormats: [],
+    };
+  }
 
-  // Verify that all critical formats for this mode are supported
-  const hasRequiredFormats =
-    advertisedFormats.length === 0 ||
-    profile.requiredFormats.every((req) => effectiveFormats.includes(req));
+  const effectiveFormats = profile.nativeFormats.filter((f) => advertisedFormats.includes(f));
+  const hasRequiredFormats = profile.requiredFormats.every((req) =>
+    effectiveFormats.includes(req)
+  );
 
   if (!hasRequiredFormats || effectiveFormats.length === 0) {
     return {
       detector: null,
-      engineName: 'Html5Qrcode (ZXing 1D Fallback)',
+      engineName: 'ZXing Canvas HD (1D+2D)',
       supportedFormats: advertisedFormats,
     };
   }
@@ -564,48 +621,273 @@ export async function createVerifiedNativeBarcodeDetector(
     const detector = new BarcodeDetectorCtor({ formats: effectiveFormats });
     const engineName =
       mode === 'gci'
-        ? 'BarcodeDetector (Native QR)'
+        ? 'BarcodeDetector (Native QR) + ZXing'
         : mode === 'laser_central'
-        ? `BarcodeDetector (Native 1D+2D [${effectiveFormats.length}])`
-        : 'BarcodeDetector (1D) + Offline OCR';
+        ? `BarcodeDetector (Native 1D+2D [${effectiveFormats.length}]) + ZXing`
+        : 'BarcodeDetector (1D+2D) + ZXing + OCR';
     return {
       detector,
       engineName,
       supportedFormats: effectiveFormats,
     };
   } catch {
-    try {
-      const detector = new BarcodeDetectorCtor();
-      return {
-        detector,
-        engineName: 'BarcodeDetector (Native Default)',
-        supportedFormats: advertisedFormats,
-      };
-    } catch {
-      return {
-        detector: null,
-        engineName: 'Html5Qrcode (ZXing)',
-        supportedFormats: [],
-      };
-    }
+    return {
+      detector: null,
+      engineName: 'ZXing Canvas HD (1D+2D)',
+      supportedFormats: [],
+    };
   }
 }
 
 /**
+ * Enables ZXing's TRY_HARDER hint on an Html5Qrcode instance's underlying ZXing decoder
+ * so 1D barcodes (Code-128, Code-39, EAN, UPC, ITF) and dense/tilted QR codes decode reliably on iOS Safari.
+ */
+export function enableZxingTryHarderOnScanner(scannerInstance: any): void {
+  try {
+    const qrcodeShim = scannerInstance?.qrcode;
+    const decoders = [qrcodeShim?.primaryDecoder, qrcodeShim?.secondaryDecoder].filter(Boolean);
+    for (const dec of decoders) {
+      if (dec?.hints instanceof Map) {
+        for (const [key, val] of dec.hints.entries()) {
+          if (val === false) {
+            dec.hints.set(key, true);
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore internal structure differences
+  }
+}
+
+/**
+ * Applies fast 1D/2D barcode contrast normalization to a canvas in-place
+ * (stretching dark bars toward 0 and light paper spaces toward 255) to help ZXing
+ * decode low-contrast or glare-affected 1D barcodes and QR codes on mobile cameras.
+ */
+export function normalizeCanvasContrastForBarcodeInPlace(canvas: HTMLCanvasElement): void {
+  const w = canvas.width;
+  const h = canvas.height;
+  if (w < 16 || h < 16) return;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return;
+
+  const imgData = ctx.getImageData(0, 0, w, h);
+  const data = imgData.data;
+  const numPixels = w * h;
+  const hist = new Uint32Array(256);
+
+  for (let i = 0; i < numPixels; i++) {
+    const idx = i * 4;
+    const lum = (data[idx] * 77 + data[idx + 1] * 150 + data[idx + 2] * 29) >> 8;
+    hist[lum]++;
+  }
+
+  const lowTarget = Math.max(1, Math.floor(numPixels * 0.02));
+  const highTarget = Math.floor(numPixels * 0.95);
+  let cum = 0;
+  let pLow = 0;
+  let pHigh = 255;
+
+  for (let v = 0; v < 256; v++) {
+    cum += hist[v];
+    if (cum <= lowTarget) pLow = v;
+    if (cum <= highTarget) pHigh = v;
+  }
+
+  const range = Math.max(40, pHigh - pLow);
+  for (let i = 0; i < numPixels; i++) {
+    const idx = i * 4;
+    const lum = (data[idx] * 77 + data[idx + 1] * 150 + data[idx + 2] * 29) >> 8;
+    const stretched = Math.min(255, Math.max(0, Math.round(((lum - pLow) * 255) / range)));
+    data[idx] = stretched;
+    data[idx + 1] = stretched;
+    data[idx + 2] = stretched;
+  }
+
+  ctx.putImageData(imgData, 0, 0);
+}
+
+/**
+ * Decodes 1D barcodes and 2D QR codes from a given source (HTMLVideoElement, HTMLCanvasElement, ImageBitmap, or HTMLImageElement)
+ * using an Html5Qrcode / ZXing decoder instance across multiple aspect-correct crops (center guide region,
+ * horizontal 1D barcode band, contrast-enhanced pass, and full frame).
+ */
+export async function decodeSourceWithZxingCanvasCrops(
+  source: HTMLVideoElement | HTMLCanvasElement | HTMLImageElement | ImageBitmap,
+  sourceWidth: number,
+  sourceHeight: number,
+  mode: ScanMode,
+  zxingDecodeCanvasFn: (canvas: HTMLCanvasElement) => Promise<string | null>,
+  workCanvas?: HTMLCanvasElement,
+  passIndex: number = 0
+): Promise<string[]> {
+  if (sourceWidth < 16 || sourceHeight < 16) return [];
+
+  const canvas = workCanvas || document.createElement('canvas');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return [];
+
+  // Calculate visible area if source is a live <video> with object-fit: cover
+  let visX = 0;
+  let visY = 0;
+  let visW = sourceWidth;
+  let visH = sourceHeight;
+
+  if (typeof HTMLVideoElement !== 'undefined' && source instanceof HTMLVideoElement) {
+    const cw = source.clientWidth || sourceWidth;
+    const ch = source.clientHeight || sourceHeight;
+    if (cw > 0 && ch > 0 && sourceWidth > 0 && sourceHeight > 0) {
+      const coverScale = Math.max(cw / sourceWidth, ch / sourceHeight);
+      visW = Math.min(sourceWidth, Math.max(64, Math.round(cw / coverScale)));
+      visH = Math.min(sourceHeight, Math.max(64, Math.round(ch / coverScale)));
+      visX = Math.max(0, Math.min(sourceWidth - visW, Math.round((sourceWidth - visW) / 2)));
+      visY = Math.max(0, Math.min(sourceHeight - visH, Math.round((sourceHeight - visH) / 2)));
+    }
+  }
+
+  interface CropSpec {
+    sx: number;
+    sy: number;
+    sw: number;
+    sh: number;
+    maxTargetDim: number;
+    enhanceContrast?: boolean;
+  }
+
+  const crops: CropSpec[] = [];
+
+  if (mode === 'gci') {
+    // 1. Center square QR region (84% of visible shorter side) — zero aspect ratio distortion
+    const sqSize = Math.max(64, Math.round(Math.min(visW, visH) * 0.84));
+    const sqX = visX + Math.max(0, Math.round((visW - sqSize) / 2));
+    const sqY = visY + Math.max(0, Math.round((visH - sqSize) / 2));
+    crops.push({ sx: sqX, sy: sqY, sw: sqSize, sh: sqSize, maxTargetDim: 760 });
+
+    // 2. Full visible frame or contrast-enhanced square crop
+    if (passIndex % 2 === 1) {
+      crops.push({
+        sx: sqX,
+        sy: sqY,
+        sw: sqSize,
+        sh: sqSize,
+        maxTargetDim: 760,
+        enhanceContrast: true,
+      });
+    } else {
+      crops.push({ sx: visX, sy: visY, sw: visW, sh: visH, maxTargetDim: 960 });
+    }
+  } else {
+    // Laser Central (1D Barcode + 2D QR) & OCR Label modes:
+    // 1. Wide horizontal center band for 1D Code-128 / Code-39 barcodes (94% width x 52% height)
+    const bandW = Math.max(64, Math.round(visW * 0.94));
+    const bandH = Math.max(64, Math.round(visH * 0.52));
+    const bandX = visX + Math.max(0, Math.round((visW - bandW) / 2));
+    const bandY = visY + Math.max(0, Math.round((visH - bandH) / 2));
+    crops.push({ sx: bandX, sy: bandY, sw: bandW, sh: bandH, maxTargetDim: 1280 });
+
+    // 2. Contrast-stretched 1D/2D pass or wider square-ish crop for 2D QR codes
+    if (passIndex % 2 === 1) {
+      crops.push({
+        sx: bandX,
+        sy: bandY,
+        sw: bandW,
+        sh: bandH,
+        maxTargetDim: 1280,
+        enhanceContrast: true,
+      });
+    } else {
+      const fullH = Math.max(64, Math.round(visH * 0.86));
+      const fullY = visY + Math.max(0, Math.round((visH - fullH) / 2));
+      crops.push({ sx: visX, sy: fullY, sw: visW, sh: fullH, maxTargetDim: 1100 });
+    }
+  }
+
+  const hits: string[] = [];
+
+  try {
+    for (const crop of crops) {
+      const sx = Math.max(0, Math.min(sourceWidth - 16, crop.sx));
+      const sy = Math.max(0, Math.min(sourceHeight - 16, crop.sy));
+      const sw = Math.max(16, Math.min(sourceWidth - sx, crop.sw));
+      const sh = Math.max(16, Math.min(sourceHeight - sy, crop.sh));
+
+      const maxDim = Math.max(sw, sh);
+      const scale = maxDim > crop.maxTargetDim ? crop.maxTargetDim / maxDim : 1;
+      const tw = Math.max(32, Math.round(sw * scale));
+      const th = Math.max(32, Math.round(sh * scale));
+
+      canvas.width = tw;
+      canvas.height = th;
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(source, sx, sy, sw, sh, 0, 0, tw, th);
+
+      if (crop.enhanceContrast) {
+        normalizeCanvasContrastForBarcodeInPlace(canvas);
+      }
+
+      try {
+        const decodedText = await zxingDecodeCanvasFn(canvas);
+        const cleaned = typeof decodedText === 'string' ? decodedText.trim() : '';
+        if (cleaned && !isIgnoredNonPartQrPayload(cleaned) && !hits.includes(cleaned)) {
+          hits.push(cleaned);
+          break;
+        }
+      } catch {
+        // No barcode in this crop; proceed to next crop
+      }
+    }
+  } finally {
+    if (!workCanvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  }
+
+  return hits;
+}
+
+/**
  * Fast single-frame barcode/QR decoder for manual shutter captures and gallery/file uploads.
- * Runs native BarcodeDetector on a video frame, canvas, or uploaded File/DataURL in <25ms
- * before falling back to OCR.
+ * Runs native BarcodeDetector first when supported, and automatically falls back to multi-crop
+ * ZXing (Html5Qrcode) canvas decoding so iPhones and iOS Safari decode still frames and uploaded photos reliably.
  */
 export async function decodeStillImageOrVideoFrameBarcodes(
   source: HTMLVideoElement | HTMLCanvasElement | File | string,
   mode: ScanMode
 ): Promise<{ rawValues: string[]; elapsedMs: number; engineUsed: string }> {
   const t0 = performance.now();
-  const { detector, engineName } = await createVerifiedNativeBarcodeDetector(
-    mode === 'gci' ? 'gci' : 'laser_central'
-  );
+  const effectiveMode = mode === 'gci' ? 'gci' : 'laser_central';
+  const { detector, engineName } = await createVerifiedNativeBarcodeDetector(effectiveMode);
 
-  if (!detector) {
+  let imageSource: HTMLVideoElement | HTMLCanvasElement | HTMLImageElement | ImageBitmap | null =
+    null;
+  let sourceWidth = 0;
+  let sourceHeight = 0;
+
+  try {
+    if (typeof HTMLVideoElement !== 'undefined' && source instanceof HTMLVideoElement) {
+      imageSource = source;
+      sourceWidth = source.videoWidth || 1280;
+      sourceHeight = source.videoHeight || 720;
+    } else if (typeof HTMLCanvasElement !== 'undefined' && source instanceof HTMLCanvasElement) {
+      imageSource = source;
+      sourceWidth = source.width;
+      sourceHeight = source.height;
+    } else if (typeof File !== 'undefined' && source instanceof File) {
+      const img = await loadImageElementFromSource(source);
+      imageSource = img;
+      sourceWidth = img.naturalWidth || img.width || 1200;
+      sourceHeight = img.naturalHeight || img.height || 900;
+    } else if (typeof source === 'string') {
+      const img = await loadImageElementFromSource(source);
+      imageSource = img;
+      sourceWidth = img.naturalWidth || img.width || 1200;
+      sourceHeight = img.naturalHeight || img.height || 900;
+    }
+  } catch {
     return {
       rawValues: [],
       elapsedMs: Number((performance.now() - t0).toFixed(1)),
@@ -613,49 +895,108 @@ export async function decodeStillImageOrVideoFrameBarcodes(
     };
   }
 
-  try {
-    let imageSource: CanvasImageSource | ImageBitmap;
+  if (!imageSource) {
+    return {
+      rawValues: [],
+      elapsedMs: Number((performance.now() - t0).toFixed(1)),
+      engineUsed: 'none',
+    };
+  }
 
-    if (
-      (typeof HTMLVideoElement !== 'undefined' && source instanceof HTMLVideoElement) ||
-      (typeof HTMLCanvasElement !== 'undefined' && source instanceof HTMLCanvasElement)
-    ) {
-      imageSource = source;
-    } else if (typeof File !== 'undefined' && source instanceof File) {
-      if (typeof createImageBitmap === 'function') {
-        imageSource = await createImageBitmap(source);
-      } else {
-        imageSource = await loadImageElementFromSource(source);
-      }
-    } else if (typeof source === 'string') {
-      imageSource = await loadImageElementFromSource(source);
-    } else {
-      return {
-        rawValues: [],
-        elapsedMs: Number((performance.now() - t0).toFixed(1)),
-        engineUsed: engineName,
-      };
-    }
+  const rawValues: string[] = [];
 
-    const detections = await detector.detect(imageSource);
-    const rawValues: string[] = [];
-    if (Array.isArray(detections)) {
-      for (const d of detections) {
-        const val = typeof d?.rawValue === 'string' ? d.rawValue.trim() : '';
-        if (val && !isIgnoredNonPartQrPayload(val) && !rawValues.includes(val)) {
-          rawValues.push(val);
+  // 1. Try verified Native BarcodeDetector first if available (Android Chrome / Desktop)
+  if (detector) {
+    try {
+      const detections = await detector.detect(imageSource);
+      if (Array.isArray(detections)) {
+        for (const d of detections) {
+          const val = typeof d?.rawValue === 'string' ? d.rawValue.trim() : '';
+          if (val && !isIgnoredNonPartQrPayload(val) && !rawValues.includes(val)) {
+            rawValues.push(val);
+          }
         }
       }
+      if (rawValues.length > 0) {
+        return {
+          rawValues,
+          elapsedMs: Number((performance.now() - t0).toFixed(1)),
+          engineUsed: engineName,
+        };
+      }
+    } catch {
+      // Fall through to ZXing Canvas decoder
+    }
+  }
+
+  // 2. Fallback / iOS Safari Primary: Multi-crop ZXing Canvas decoder (1D Code-128/Code-39/EAN/UPC + 2D QR)
+  try {
+    const html5QrModule = await import('html5-qrcode');
+    const { Html5Qrcode, Html5QrcodeSupportedFormats } = html5QrModule;
+    const formats =
+      effectiveMode === 'gci'
+        ? [Html5QrcodeSupportedFormats.QR_CODE]
+        : [
+            Html5QrcodeSupportedFormats.CODE_128,
+            Html5QrcodeSupportedFormats.CODE_39,
+            Html5QrcodeSupportedFormats.CODE_93,
+            Html5QrcodeSupportedFormats.CODABAR,
+            Html5QrcodeSupportedFormats.EAN_13,
+            Html5QrcodeSupportedFormats.EAN_8,
+            Html5QrcodeSupportedFormats.ITF,
+            Html5QrcodeSupportedFormats.UPC_A,
+            Html5QrcodeSupportedFormats.UPC_E,
+            Html5QrcodeSupportedFormats.QR_CODE,
+            Html5QrcodeSupportedFormats.DATA_MATRIX,
+            Html5QrcodeSupportedFormats.PDF_417,
+          ];
+
+    // Create an offscreen container if needed for Html5Qrcode decoder initialization
+    let tempHost = document.getElementById('pt-offscreen-zxing-host');
+    if (!tempHost) {
+      tempHost = document.createElement('div');
+      tempHost.id = 'pt-offscreen-zxing-host';
+      tempHost.style.display = 'none';
+      document.body.appendChild(tempHost);
+    }
+
+    const tempScanner: any = new Html5Qrcode('pt-offscreen-zxing-host', {
+      formatsToSupport: formats,
+      verbose: false,
+      useBarCodeDetectorIfSupported: false,
+    });
+    enableZxingTryHarderOnScanner(tempScanner);
+
+    const decodeFn = async (c: HTMLCanvasElement): Promise<string | null> => {
+      const res = await tempScanner.qrcode.decodeAsync(c);
+      return typeof res?.text === 'string' ? res.text : null;
+    };
+
+    // Run both standard and contrast-enhanced passes on the still frame
+    for (let pass = 0; pass <= 1; pass++) {
+      const hits = await decodeSourceWithZxingCanvasCrops(
+        imageSource,
+        sourceWidth,
+        sourceHeight,
+        effectiveMode,
+        decodeFn,
+        undefined,
+        pass
+      );
+      for (const h of hits) {
+        if (!rawValues.includes(h)) rawValues.push(h);
+      }
+      if (rawValues.length > 0) break;
     }
 
     return {
       rawValues,
       elapsedMs: Number((performance.now() - t0).toFixed(1)),
-      engineUsed: engineName,
+      engineUsed: 'ZXing Canvas HD (1D+2D)',
     };
   } catch {
     return {
-      rawValues: [],
+      rawValues,
       elapsedMs: Number((performance.now() - t0).toFixed(1)),
       engineUsed: engineName,
     };
@@ -664,11 +1005,32 @@ export async function decodeStillImageOrVideoFrameBarcodes(
 
 function loadImageElementFromSource(source: File | string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
+    let objectUrl: string | null = null;
     const publishUrl = (url: string) => {
       const img = new Image();
-      img.crossOrigin = 'anonymous';
-      img.onload = () => resolve(img);
-      img.onerror = (err) => reject(err);
+      if (/^https?:\/\//i.test(url)) {
+        img.crossOrigin = 'anonymous';
+      }
+      img.onload = () => {
+        if (objectUrl) {
+          try {
+            URL.revokeObjectURL(objectUrl);
+          } catch {
+            // Ignore
+          }
+        }
+        resolve(img);
+      };
+      img.onerror = (err) => {
+        if (objectUrl) {
+          try {
+            URL.revokeObjectURL(objectUrl);
+          } catch {
+            // Ignore
+          }
+        }
+        reject(err);
+      };
       img.src = url;
     };
 
@@ -677,9 +1039,7 @@ function loadImageElementFromSource(source: File | string): Promise<HTMLImageEle
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = () => publishUrl(reader.result as string);
-    reader.onerror = (err) => reject(err);
-    reader.readAsDataURL(source);
+    objectUrl = URL.createObjectURL(source);
+    publishUrl(objectUrl);
   });
 }

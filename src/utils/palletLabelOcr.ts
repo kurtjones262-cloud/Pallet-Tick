@@ -500,6 +500,18 @@ async function captureAndPreprocessLabelImage(
   const enhancedCanvas = enhanceLabelContrastSmoothly(deskewedCanvas, gentleMode);
   const enhancedOcrDataUrl = enhancedCanvas.toDataURL('image/jpeg', 0.95);
 
+  // Release temporary canvas backing memory on iOS Safari WebKit
+  if (enhancedCanvas !== deskewedCanvas && enhancedCanvas !== sourceCanvas) {
+    enhancedCanvas.width = 0;
+    enhancedCanvas.height = 0;
+  }
+  if (deskewedCanvas !== sourceCanvas) {
+    deskewedCanvas.width = 0;
+    deskewedCanvas.height = 0;
+  }
+  sourceCanvas.width = 0;
+  sourceCanvas.height = 0;
+
   return {
     croppedPreviewDataUrl,
     enhancedOcrDataUrl,
@@ -1076,7 +1088,9 @@ function readFileAsDataUrl(file: File): Promise<string> {
 function loadImage(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
-    img.crossOrigin = 'anonymous';
+    if (/^https?:\/\//i.test(src)) {
+      img.crossOrigin = 'anonymous';
+    }
     img.onload = () => resolve(img);
     img.onerror = (e) => reject(e);
     img.src = src;

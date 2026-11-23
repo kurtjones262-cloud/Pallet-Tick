@@ -240,6 +240,16 @@ async function runTests() {
     for (const req of geminiRequests) {
       const sentCfg = req.body?.generationConfig || {};
       assert.equal(sentCfg.thinkingConfig?.thinkingLevel, 'LOW');
+      assert.equal(
+        sentCfg.responseMimeType,
+        undefined,
+        'Must omit responseMimeType on gemini-4-hydrogen to prevent constrained-decoding 110s-167s hangs/503s'
+      );
+      assert.equal(
+        sentCfg.responseSchema,
+        undefined,
+        'Must omit responseSchema on gemini-4-hydrogen to prevent constrained-decoding 110s-167s hangs/503s'
+      );
       assert.equal(sentCfg.temperature, undefined, 'Must not send temperature to gemini-4-hydrogen');
       assert.equal(sentCfg.topP, undefined, 'Must not send topP');
       assert.equal(sentCfg.topK, undefined, 'Must not send topK');
@@ -1370,10 +1380,15 @@ async function runTests() {
       const pingMs = Date.now() - pingStart;
       const liveJson: any = await liveRes.json();
       if (liveRes.status === 200) {
-        assert.equal(liveJson.aiModelUsed, DEFAULT_PRIMARY_VISION_MODEL);
+        assert.equal(liveJson.ocrDiagnostics?.configuredPrimaryModel, DEFAULT_PRIMARY_VISION_MODEL);
+        if (liveJson.fallbackUsed) {
+          assert.equal(liveJson.aiModelUsed, DEFAULT_FALLBACK_VISION_MODELS[0]);
+        } else {
+          assert.equal(liveJson.aiModelUsed, DEFAULT_PRIMARY_VISION_MODEL);
+        }
         assert(Array.isArray(liveJson.items) && liveJson.items.length > 0);
         console.log(
-          `  ✅ LIVE GEMINI PASS: model=${liveJson.aiModelUsed}, durationMs=${pingMs}, items=${liveJson.items.length}, statusCode=${liveJson.ocrDiagnostics?.statusCode || 200}`
+          `  ✅ LIVE GEMINI PASS: configuredPrimary=${liveJson.ocrDiagnostics?.configuredPrimaryModel}, modelUsed=${liveJson.aiModelUsed}, fallbackUsed=${liveJson.fallbackUsed}, durationMs=${pingMs}, items=${liveJson.items.length}`
         );
         passed += 3;
       } else if (liveRes.status === 403) {

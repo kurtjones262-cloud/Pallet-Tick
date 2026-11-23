@@ -164,6 +164,12 @@ export function buildExhaustedOcrErrorMessage(
 
 const OBSOLETE_PRIMARY_MODELS = new Set([
   'gemini-3.8-flash',
+  'gemini-3-flash-preview',
+  'gemini-3.1-flash-lite',
+  'gemini-3.1-flash-lite-preview',
+  'gemini-flash-latest',
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
   'gemini-1.5-flash',
   'gemini-1.5-pro',
   'gemini-2.0-flash',
@@ -1294,8 +1300,59 @@ MANDATORY 100%-RECALL EXTRACTION RULES:
    - confidence: "high", "medium", or "low" (use "low" if smudged, faded, ambiguous, or split awkwardly).
    - validationWarnings: Array of short warnings for this row if uncertain (else []).`;
 
+  const jsonFormatSpec = `
+
+OUTPUT FORMAT (STRICT RAW JSON OBJECT ONLY — NO MARKDOWN CODE FENCES OR EXTRA COMMENTARY):
+Return a single valid JSON object with these exact keys:
+{
+  "docketNumber": "",
+  "supplier": "",
+  "customerName": "",
+  "deliveryDate": "",
+  "orderNumber": "",
+  "jobNumber": "",
+  "carrier": "",
+  "palletCount": 0,
+  "validationWarnings": [],
+  "pageHeaders": [
+    {
+      "page": ${pageNumbers[0] || 1},
+      "docketNumber": "",
+      "supplier": "",
+      "customerName": "",
+      "deliveryDate": "",
+      "orderNumber": "",
+      "jobNumber": "",
+      "carrier": "",
+      "palletCount": 0,
+      "startsNewDocket": false
+    }
+  ],
+  "hasPrintedNoColumn": true,
+  "firstVisibleRowNo": "",
+  "lastVisibleRowNo": "",
+  "items": [
+    {
+      "page": ${pageNumbers[0] || 1},
+      "no": "1",
+      "part": "",
+      "desc": "",
+      "rev": "",
+      "mat": "",
+      "thk": "",
+      "dim": "",
+      "wt": "",
+      "unit": "",
+      "qty": 1,
+      "originalText": "",
+      "confidence": "high",
+      "validationWarnings": []
+    }
+  ]
+}`;
+
   if (!isGciSupplierHint(supplierHint)) {
-    return basePrompt;
+    return `${basePrompt}${jsonFormatSpec}`;
   }
 
   return `${basePrompt}
@@ -1308,7 +1365,24 @@ MANDATORY 100%-RECALL EXTRACTION RULES:
    - Set 'supplier' to "GCI".
    - Multi-page & multi-docket GCI grouping: Use "Job No" as the primary identifier for independent GCI dockets. Group continuation pages sharing the same "Job No" together; if a page has a different "Job No", set startsNewDocket=true and keep its corresponding "Client Order No" in 'orderNumber'.
    - Missing or unreadable Job No: If "Job No" is missing or unreadable on a page, leave 'docketNumber' and 'jobNumber' empty "" and note it in 'validationWarnings'. NEVER substitute "Client Order No" into 'docketNumber'.
-   - Exclude GCI non-part administrative entries: Do NOT include rows with Client Part Code "CUSTOMER-LABELS" (Part Description "CUSTOMER LABELS") or "DELIVERY_EXCL" (Part Description "CUSTOMERS TRANSPORT"). Preserve all genuine manufactured parts (including rows with "TAPPED", "NO CSK", "COUNTERSINK", etc.).`;
+   - Exclude GCI non-part administrative entries: Do NOT include rows with Client Part Code "CUSTOMER-LABELS" (Part Description "CUSTOMER LABELS") or "DELIVERY_EXCL" (Part Description "CUSTOMERS TRANSPORT"). Preserve all genuine manufactured parts (including rows with "TAPPED", "NO CSK", "COUNTERSINK", etc.).${jsonFormatSpec}`;
+}
+
+export function extractNonThoughtTextFromGeminiResult(result: any): string {
+  const parts = result?.candidates?.[0]?.content?.parts;
+  if (Array.isArray(parts) && parts.length > 0) {
+    const nonThoughtTexts = parts
+      .filter((p: any) => !p?.thought && typeof p?.text === 'string' && p.text.trim().length > 0)
+      .map((p: any) => p.text.trim());
+    if (nonThoughtTexts.length > 0) {
+      return nonThoughtTexts.join('\n').trim();
+    }
+    const anyText = parts.find((p: any) => typeof p?.text === 'string' && p.text.trim().length > 0)?.text;
+    if (anyText) {
+      return String(anyText).trim();
+    }
+  }
+  return String(result?.text ?? '').trim();
 }
 
 export function buildRestDocketResponseSchema(): Record<string, unknown> {
@@ -1478,16 +1552,25 @@ export async function generateWithRetryAndFallback(
       const timer = setTimeout(() => controller.abort(), timeoutMs);
 
       try {
+        const isHydrogenModel = currentModel.includes('gemini-4-hydrogen');
         const config: Record<string, unknown> = {
           systemInstruction,
-          responseMimeType: 'application/json',
-          responseSchema,
           abortSignal: controller.signal,
         };
 
-        // Gemini 4 Hydrogen supports ThinkingLevel.LOW / MEDIUM (never pass temperature/topP/topK/MINIMAL)
-        if (ThinkingLevel && currentModel.includes('gemini-4-hydrogen')) {
-          config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW || ThinkingLevel.MEDIUM };
+        // Gemini 4 Hydrogen supports ThinkingLevel.LOW / MEDIUM (never pass temperature/topP/topK/MINIMAL).
+        // Omit constrained-decoding responseMimeType/responseSchema on gemini-4-hydrogen because
+        // constrained schema grammar compilation on Hydrogen causes 110s-167s stalls or 503 errors,
+        // whereas unconstrained JSON generation with thinkingLevel LOW completes in ~11s.
+        if (isHydrogenModel) {
+          if (ThinkingLevel) {
+            config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW || ThinkingLevel.MEDIUM };
+          } else {
+            config.thinkingConfig = { thinkingLevel: 'LOW' };
+          }
+        } else {
+          config.responseMimeType = 'application/json';
+          config.responseSchema = responseSchema;
         }
 
         const response = await ai.models.generateContent({
@@ -1501,7 +1584,7 @@ export async function generateWithRetryAndFallback(
         const requestCompletedAt = new Date(attemptEndMs).toISOString();
         const durationMs = Math.max(1, attemptEndMs - attemptStartMs);
 
-        const rawText = (response?.text ?? '').trim();
+        const rawText = extractNonThoughtTextFromGeminiResult(response);
         const validated = validateAndParseOcrJsonResponse(rawText, mode);
         const tokenUsage = extractTokenUsageFromGeminiResponse(response);
 
@@ -1636,14 +1719,20 @@ export async function generateWithRetryAndFallback(
         }
 
         // Do not retry 404 invalid model, daily quota exhaustion, or request timeout on the same model:
-        // record cooldown and immediately advance to the next fallback model if available.
+        // Only place primaryModel into cross-request cooldown on permanent 404 or daily quota exhaustion
+        // so a single transient timeout/503 never forces subsequent scans onto fallback models.
         if (
           !isValidationFailure &&
           (classification.isInvalidModel ||
             classification.isModelDailyQuotaExhausted ||
             classification.isTimeout)
         ) {
-          if (useCooldownMemory) {
+          if (
+            useCooldownMemory &&
+            (isFallbackModel ||
+              classification.isInvalidModel ||
+              classification.isModelDailyQuotaExhausted)
+          ) {
             const cooldownMs = classification.isTimeout
               ? MODEL_TRANSIENT_COOLDOWN_MS
               : MODEL_COOLDOWN_DURATION_MS;
@@ -1675,8 +1764,12 @@ export async function generateWithRetryAndFallback(
           continue;
         }
 
-        // Retries exhausted for this model on 503/429 -> put model in brief cooldown before failing over
-        if (useCooldownMemory && (classification.isHighDemand503 || classification.isRateLimit)) {
+        // Retries exhausted for fallback model on 503/429 -> put fallback model in brief cooldown
+        if (
+          useCooldownMemory &&
+          isFallbackModel &&
+          (classification.isHighDemand503 || classification.isRateLimit)
+        ) {
           modelQuotaCooldownUntil.set(currentModel, Date.now() + MODEL_TRANSIENT_COOLDOWN_MS);
         }
       }
@@ -2696,7 +2789,8 @@ During the initial pass, the following row numbers in the "No" / "Item" / "Pos" 
 ${instructionsPerPage.join('\n')}
 
 Scan the provided page images carefully, locate EVERY row whose printed "No" matches one of the numbers listed above, and return its exact details in 'items'.
-STRICT RULE: Only return rows that are actually visible in the images.`;
+STRICT RULE: Only return rows that are actually visible in the images.
+Return ONLY a valid raw JSON object (no markdown fences): { "items": [{ "page": 1, "no": "", "part": "", "desc": "", "rev": "", "mat": "", "thk": "", "dim": "", "wt": "", "qty": 1 }] }`;
 
   const responseSchema = {
     type: Type.OBJECT,
@@ -3010,14 +3104,16 @@ export async function extractPartCodeWithGeminiVision(
   const promptText = `Examine this industrial part or pallet label photograph and transcribe the literal label details.${knownContext}
 Rules:
 1. Preserve printed Part Numbers, barcode values (e.g. "482910-3"), or QR text exactly as printed without guessing blurred digits.
-2. Extract:
-   - detectedCode: primary barcode value, QR text, or Part Number (or "" if unreadable)
-   - partNumber: printed Part Number / Drawing No (or "" if none visible)
-   - description: part description line if printed (or "")
-   - quantity: numeric pallet/label quantity if printed (0 if not explicitly printed)
-   - unit: unit like EA, PCS, SET if shown
-   - rawText: literal multi-line text visible on the label
-   - confidence: "high", "medium", or "low"`;
+2. Extract and return ONLY a valid raw JSON object (no markdown fences):
+   {
+     "detectedCode": "primary barcode value, QR text, or Part Number (or \\"\\" if unreadable)",
+     "partNumber": "printed Part Number / Drawing No (or \\"\\" if none visible)",
+     "description": "part description line if printed (or \\"\\")",
+     "quantity": 0,
+     "unit": "unit like EA, PCS, SET if shown",
+     "rawText": "literal multi-line text visible on the label",
+     "confidence": "high"
+   }`;
 
   const responseSchema = {
     type: Type.OBJECT,
@@ -3075,12 +3171,12 @@ async function callGeminiRestSingleAttemptShared(
 ): Promise<{ text: string; statusCode: number; tokenUsage?: TokenUsageSummary }> {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
 
-  const generationConfig: Record<string, unknown> = {
-    responseMimeType: 'application/json',
-    responseSchema,
-  };
+  const generationConfig: Record<string, unknown> = {};
   if (model.includes('gemini-4-hydrogen')) {
     generationConfig.thinkingConfig = { thinkingLevel: 'LOW' };
+  } else {
+    generationConfig.responseMimeType = 'application/json';
+    generationConfig.responseSchema = responseSchema;
   }
 
   const requestBody = {
@@ -3126,7 +3222,7 @@ async function callGeminiRestSingleAttemptShared(
   }
 
   const result: any = await response.json();
-  const text = result?.candidates?.[0]?.content?.parts?.[0]?.text;
+  const text = extractNonThoughtTextFromGeminiResult(result);
   if (!text) {
     const emptyErr: any = new Error(
       'Malformed OCR response: Empty response received from Gemini AI model.'
@@ -3390,10 +3486,16 @@ export async function executeGeminiRestWithRetryAndFallback(params: {
             classification.isModelDailyQuotaExhausted ||
             classification.isTimeout)
         ) {
-          cooldownMap.set(
-            model,
-            Date.now() + (classification.isTimeout ? transientCooldownMs : modelCooldownMs)
-          );
+          if (
+            isFallback ||
+            classification.isInvalidModel ||
+            classification.isModelDailyQuotaExhausted
+          ) {
+            cooldownMap.set(
+              model,
+              Date.now() + (classification.isTimeout ? transientCooldownMs : modelCooldownMs)
+            );
+          }
           onLog?.('info', 'model_fast_failover', {
             failedModel: model,
             nextModel: candidateModels[mIdx + 1] || 'none',
@@ -3407,7 +3509,7 @@ export async function executeGeminiRestWithRetryAndFallback(params: {
           const waitMs = computeExponentialBackoffWithJitter(retry + 1, baseBackoffMs);
           const remainingAfterWaitMs = effectiveDeadlineMs - Date.now() - waitMs;
           if (remainingAfterWaitMs < Math.min(timeoutMs, minViableFallbackTimeoutMs)) {
-            if (classification.isHighDemand503 || classification.isRateLimit) {
+            if (isFallback && (classification.isHighDemand503 || classification.isRateLimit)) {
               cooldownMap.set(model, Date.now() + transientCooldownMs);
             }
             break;
@@ -3424,7 +3526,7 @@ export async function executeGeminiRestWithRetryAndFallback(params: {
           continue;
         }
 
-        if (classification.isHighDemand503 || classification.isRateLimit) {
+        if (isFallback && (classification.isHighDemand503 || classification.isRateLimit)) {
           cooldownMap.set(model, Date.now() + transientCooldownMs);
         }
       }

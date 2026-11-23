@@ -73,7 +73,7 @@ export const onRequestPost = async (context: EventContext): Promise<Response> =>
     }
 
     parts.push({
-      text: `TARGETED RECOVERY on Page ${pageNumber}: Locate ONLY row numbers [ ${missingNos.join(', ')} ] in the printed No column and transcribe each literally without fabricating missing values.`,
+      text: `TARGETED RECOVERY on Page ${pageNumber}: Locate ONLY row numbers [ ${missingNos.join(', ')} ] in the printed No column and transcribe each literally without fabricating missing values.\nReturn ONLY a valid raw JSON object (no markdown fences): { "items": [{ "page": ${Number(pageNumber) || 1}, "no": "", "part": "", "desc": "", "rev": "", "mat": "", "thk": "", "dim": "", "wt": "", "unit": "", "qty": 1, "originalText": "", "confidence": "high", "validationWarnings": [] }] }`,
     });
 
     const responseSchema = {
@@ -111,12 +111,12 @@ export const onRequestPost = async (context: EventContext): Promise<Response> =>
 
     for (const model of models) {
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-      const generationConfig: Record<string, unknown> = {
-        responseMimeType: 'application/json',
-        responseSchema,
-      };
+      const generationConfig: Record<string, unknown> = {};
       if (model.includes('gemini-4-hydrogen')) {
         generationConfig.thinkingConfig = { thinkingLevel: 'LOW' };
+      } else {
+        generationConfig.responseMimeType = 'application/json';
+        generationConfig.responseSchema = responseSchema;
       }
 
       const controller = new AbortController();
@@ -145,9 +145,17 @@ export const onRequestPost = async (context: EventContext): Promise<Response> =>
         }
 
         const resJson: any = await res.json();
-        const rawText = resJson?.candidates?.[0]?.content?.parts?.[0]?.text;
+        const candidateParts: any[] = resJson?.candidates?.[0]?.content?.parts || [];
+        const nonThoughtPart = candidateParts.find(
+          (p: any) => !p?.thought && typeof p?.text === 'string' && p.text.trim().length > 0
+        );
+        const rawText = (nonThoughtPart?.text || candidateParts[0]?.text || '').trim();
         if (rawText) {
-          parsed = JSON.parse(rawText);
+          const cleanedJson = rawText
+            .replace(/^```(?:json)?\s*/i, '')
+            .replace(/\s*```$/i, '')
+            .trim();
+          parsed = JSON.parse(cleanedJson);
           if (Array.isArray(parsed?.items)) break;
         }
       } catch {

@@ -223,13 +223,19 @@ export const NewDeliveryModal: React.FC<NewDeliveryModalProps> = ({
           continue;
         }
 
-        // 2. Handle Images (JPG, JPEG, PNG, WebP, etc.)
+        // 2. Handle Images (JPG, JPEG, PNG, WebP, HEIC, etc.)
         if (isSupportedImageFile(file) || origin === 'camera' || origin === 'gallery') {
           setLoadingFileStatus(
             `${filePrefix}Staging image "${file.name || `Photo ${i + 1}`}"...`
           );
           try {
-            const prepared = await prepareColorImageForGemini(file, 2600, 0.92);
+            let prepared: { dataUrl: string; width: number; height: number };
+            try {
+              prepared = await prepareColorImageForGemini(file, 2000, 0.9);
+            } catch {
+              // Retry at 1500px if a high-megapixel iOS camera image hit WebKit memory pressure
+              prepared = await prepareColorImageForGemini(file, 1500, 0.85);
+            }
             newPages.push({
               id: `page_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 5)}`,
               sourceFileId,
@@ -538,34 +544,37 @@ export const NewDeliveryModal: React.FC<NewDeliveryModalProps> = ({
               disabled={isLoadingFiles}
               className="sr-only"
               onChange={async (e) => {
-                await handleFilesAdded(e.target.files, 'camera');
-                e.target.value = '';
+                const inputEl = e.currentTarget;
+                await handleFilesAdded(inputEl.files, 'camera');
+                inputEl.value = '';
               }}
             />
             <input
               id="invoice-upload-gallery-input"
               ref={galleryInputRef}
               type="file"
-              accept="image/jpeg,image/png,image/webp,image/jpg,image/heic,image/*"
+              accept="image/*"
               multiple
               disabled={isLoadingFiles}
               className="sr-only"
               onChange={async (e) => {
-                await handleFilesAdded(e.target.files, 'gallery');
-                e.target.value = '';
+                const inputEl = e.currentTarget;
+                await handleFilesAdded(inputEl.files, 'gallery');
+                inputEl.value = '';
               }}
             />
             <input
               id="invoice-upload-files-input"
               ref={filesInputRef}
               type="file"
-              accept=".pdf,application/pdf,image/*,.txt,.csv,*/*"
+              accept="application/pdf,.pdf,image/*,.txt,.csv"
               multiple
               disabled={isLoadingFiles}
               className="sr-only"
               onChange={async (e) => {
-                await handleFilesAdded(e.target.files, 'files');
-                e.target.value = '';
+                const inputEl = e.currentTarget;
+                await handleFilesAdded(inputEl.files, 'files');
+                inputEl.value = '';
               }}
             />
 

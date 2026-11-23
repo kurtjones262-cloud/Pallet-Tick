@@ -34,6 +34,7 @@ __export(docketOcr_exports, {
   executeGeminiRestWithRetryAndFallback: () => executeGeminiRestWithRetryAndFallback,
   extractDocketWithGeminiVision: () => extractDocketWithGeminiVision,
   extractGciFieldsFromSelectableText: () => extractGciFieldsFromSelectableText,
+  extractNonThoughtTextFromGeminiResult: () => extractNonThoughtTextFromGeminiResult,
   extractPartCodeWithGeminiVision: () => extractPartCodeWithGeminiVision,
   extractTokenUsageFromGeminiResponse: () => extractTokenUsageFromGeminiResponse,
   finalizeExtractedDocketBatches: () => finalizeExtractedDocketBatches,
@@ -738,8 +739,58 @@ MANDATORY 100%-RECALL EXTRACTION RULES:
    - originalText: Exact raw text string read from this row when helpful for review/verification.
    - confidence: "high", "medium", or "low" (use "low" if smudged, faded, ambiguous, or split awkwardly).
    - validationWarnings: Array of short warnings for this row if uncertain (else []).`;
+  const jsonFormatSpec = `
+
+OUTPUT FORMAT (STRICT RAW JSON OBJECT ONLY \u2014 NO MARKDOWN CODE FENCES OR EXTRA COMMENTARY):
+Return a single valid JSON object with these exact keys:
+{
+  "docketNumber": "",
+  "supplier": "",
+  "customerName": "",
+  "deliveryDate": "",
+  "orderNumber": "",
+  "jobNumber": "",
+  "carrier": "",
+  "palletCount": 0,
+  "validationWarnings": [],
+  "pageHeaders": [
+    {
+      "page": ${pageNumbers[0] || 1},
+      "docketNumber": "",
+      "supplier": "",
+      "customerName": "",
+      "deliveryDate": "",
+      "orderNumber": "",
+      "jobNumber": "",
+      "carrier": "",
+      "palletCount": 0,
+      "startsNewDocket": false
+    }
+  ],
+  "hasPrintedNoColumn": true,
+  "firstVisibleRowNo": "",
+  "lastVisibleRowNo": "",
+  "items": [
+    {
+      "page": ${pageNumbers[0] || 1},
+      "no": "1",
+      "part": "",
+      "desc": "",
+      "rev": "",
+      "mat": "",
+      "thk": "",
+      "dim": "",
+      "wt": "",
+      "unit": "",
+      "qty": 1,
+      "originalText": "",
+      "confidence": "high",
+      "validationWarnings": []
+    }
+  ]
+}`;
   if (!isGciSupplierHint(supplierHint)) {
-    return basePrompt;
+    return `${basePrompt}${jsonFormatSpec}`;
   }
   return `${basePrompt}
 
@@ -751,7 +802,21 @@ MANDATORY 100%-RECALL EXTRACTION RULES:
    - Set 'supplier' to "GCI".
    - Multi-page & multi-docket GCI grouping: Use "Job No" as the primary identifier for independent GCI dockets. Group continuation pages sharing the same "Job No" together; if a page has a different "Job No", set startsNewDocket=true and keep its corresponding "Client Order No" in 'orderNumber'.
    - Missing or unreadable Job No: If "Job No" is missing or unreadable on a page, leave 'docketNumber' and 'jobNumber' empty "" and note it in 'validationWarnings'. NEVER substitute "Client Order No" into 'docketNumber'.
-   - Exclude GCI non-part administrative entries: Do NOT include rows with Client Part Code "CUSTOMER-LABELS" (Part Description "CUSTOMER LABELS") or "DELIVERY_EXCL" (Part Description "CUSTOMERS TRANSPORT"). Preserve all genuine manufactured parts (including rows with "TAPPED", "NO CSK", "COUNTERSINK", etc.).`;
+   - Exclude GCI non-part administrative entries: Do NOT include rows with Client Part Code "CUSTOMER-LABELS" (Part Description "CUSTOMER LABELS") or "DELIVERY_EXCL" (Part Description "CUSTOMERS TRANSPORT"). Preserve all genuine manufactured parts (including rows with "TAPPED", "NO CSK", "COUNTERSINK", etc.).${jsonFormatSpec}`;
+}
+function extractNonThoughtTextFromGeminiResult(result) {
+  const parts = result?.candidates?.[0]?.content?.parts;
+  if (Array.isArray(parts) && parts.length > 0) {
+    const nonThoughtTexts = parts.filter((p) => !p?.thought && typeof p?.text === "string" && p.text.trim().length > 0).map((p) => p.text.trim());
+    if (nonThoughtTexts.length > 0) {
+      return nonThoughtTexts.join("\n").trim();
+    }
+    const anyText = parts.find((p) => typeof p?.text === "string" && p.text.trim().length > 0)?.text;
+    if (anyText) {
+      return String(anyText).trim();
+    }
+  }
+  return String(result?.text ?? "").trim();
 }
 function buildRestDocketResponseSchema() {
   return {
@@ -884,14 +949,20 @@ async function generateWithRetryAndFallback(ai, ThinkingLevel, parts, systemInst
       const requestStartedAt = new Date(attemptStartMs).toISOString();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
+        const isHydrogenModel = currentModel.includes("gemini-4-hydrogen");
         const config = {
           systemInstruction,
-          responseMimeType: "application/json",
-          responseSchema,
           abortSignal: controller.signal
         };
-        if (ThinkingLevel && currentModel.includes("gemini-4-hydrogen")) {
-          config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW || ThinkingLevel.MEDIUM };
+        if (isHydrogenModel) {
+          if (ThinkingLevel) {
+            config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW || ThinkingLevel.MEDIUM };
+          } else {
+            config.thinkingConfig = { thinkingLevel: "LOW" };
+          }
+        } else {
+          config.responseMimeType = "application/json";
+          config.responseSchema = responseSchema;
         }
         const response = await ai.models.generateContent({
           model: currentModel,
@@ -902,7 +973,7 @@ async function generateWithRetryAndFallback(ai, ThinkingLevel, parts, systemInst
         const attemptEndMs = Date.now();
         const requestCompletedAt = new Date(attemptEndMs).toISOString();
         const durationMs = Math.max(1, attemptEndMs - attemptStartMs);
-        const rawText = (response?.text ?? "").trim();
+        const rawText = extractNonThoughtTextFromGeminiResult(response);
         const validated = validateAndParseOcrJsonResponse(rawText, mode);
         const tokenUsage = extractTokenUsageFromGeminiResponse(response);
         attemptDiagnostics.push({
@@ -1017,7 +1088,7 @@ async function generateWithRetryAndFallback(ai, ThinkingLevel, parts, systemInst
           throw permErr;
         }
         if (!isValidationFailure && (classification.isInvalidModel || classification.isModelDailyQuotaExhausted || classification.isTimeout)) {
-          if (useCooldownMemory) {
+          if (useCooldownMemory && (isFallbackModel || classification.isInvalidModel || classification.isModelDailyQuotaExhausted)) {
             const cooldownMs = classification.isTimeout ? MODEL_TRANSIENT_COOLDOWN_MS : MODEL_COOLDOWN_DURATION_MS;
             modelQuotaCooldownUntil.set(currentModel, Date.now() + cooldownMs);
           }
@@ -1042,7 +1113,7 @@ async function generateWithRetryAndFallback(ai, ThinkingLevel, parts, systemInst
           await sleep(waitMs);
           continue;
         }
-        if (useCooldownMemory && (classification.isHighDemand503 || classification.isRateLimit)) {
+        if (useCooldownMemory && isFallbackModel && (classification.isHighDemand503 || classification.isRateLimit)) {
           modelQuotaCooldownUntil.set(currentModel, Date.now() + MODEL_TRANSIENT_COOLDOWN_MS);
         }
       }
@@ -1862,7 +1933,8 @@ During the initial pass, the following row numbers in the "No" / "Item" / "Pos" 
 ${instructionsPerPage.join("\n")}
 
 Scan the provided page images carefully, locate EVERY row whose printed "No" matches one of the numbers listed above, and return its exact details in 'items'.
-STRICT RULE: Only return rows that are actually visible in the images.`;
+STRICT RULE: Only return rows that are actually visible in the images.
+Return ONLY a valid raw JSON object (no markdown fences): { "items": [{ "page": 1, "no": "", "part": "", "desc": "", "rev": "", "mat": "", "thk": "", "dim": "", "wt": "", "qty": 1 }] }`;
   const responseSchema = {
     type: Type.OBJECT,
     properties: {
@@ -2077,14 +2149,16 @@ ${knownParts.slice(0, 120).map((p) => `- Docket No: ${p.itemNumber} | Part#: ${p
   const promptText = `Examine this industrial part or pallet label photograph and transcribe the literal label details.${knownContext}
 Rules:
 1. Preserve printed Part Numbers, barcode values (e.g. "482910-3"), or QR text exactly as printed without guessing blurred digits.
-2. Extract:
-   - detectedCode: primary barcode value, QR text, or Part Number (or "" if unreadable)
-   - partNumber: printed Part Number / Drawing No (or "" if none visible)
-   - description: part description line if printed (or "")
-   - quantity: numeric pallet/label quantity if printed (0 if not explicitly printed)
-   - unit: unit like EA, PCS, SET if shown
-   - rawText: literal multi-line text visible on the label
-   - confidence: "high", "medium", or "low"`;
+2. Extract and return ONLY a valid raw JSON object (no markdown fences):
+   {
+     "detectedCode": "primary barcode value, QR text, or Part Number (or \\"\\" if unreadable)",
+     "partNumber": "printed Part Number / Drawing No (or \\"\\" if none visible)",
+     "description": "part description line if printed (or \\"\\")",
+     "quantity": 0,
+     "unit": "unit like EA, PCS, SET if shown",
+     "rawText": "literal multi-line text visible on the label",
+     "confidence": "high"
+   }`;
   const responseSchema = {
     type: Type.OBJECT,
     properties: {
@@ -2125,12 +2199,12 @@ Rules:
 }
 async function callGeminiRestSingleAttemptShared(apiKey, model, systemInstruction, parts, responseSchema, timeoutMs = GEMINI_REQUEST_TIMEOUT_MS) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-  const generationConfig = {
-    responseMimeType: "application/json",
-    responseSchema
-  };
+  const generationConfig = {};
   if (model.includes("gemini-4-hydrogen")) {
     generationConfig.thinkingConfig = { thinkingLevel: "LOW" };
+  } else {
+    generationConfig.responseMimeType = "application/json";
+    generationConfig.responseSchema = responseSchema;
   }
   const requestBody = {
     systemInstruction: {
@@ -2171,7 +2245,7 @@ async function callGeminiRestSingleAttemptShared(apiKey, model, systemInstructio
     throw err;
   }
   const result = await response.json();
-  const text = result?.candidates?.[0]?.content?.parts?.[0]?.text;
+  const text = extractNonThoughtTextFromGeminiResult(result);
   if (!text) {
     const emptyErr = new Error(
       "Malformed OCR response: Empty response received from Gemini AI model."
@@ -2382,10 +2456,12 @@ async function executeGeminiRestWithRetryAndFallback(params) {
           throw permErr;
         }
         if (!isValidationFailure && (classification.isInvalidModel || classification.isModelDailyQuotaExhausted || classification.isTimeout)) {
-          cooldownMap.set(
-            model,
-            Date.now() + (classification.isTimeout ? transientCooldownMs : modelCooldownMs)
-          );
+          if (isFallback || classification.isInvalidModel || classification.isModelDailyQuotaExhausted) {
+            cooldownMap.set(
+              model,
+              Date.now() + (classification.isTimeout ? transientCooldownMs : modelCooldownMs)
+            );
+          }
           onLog?.("info", "model_fast_failover", {
             failedModel: model,
             nextModel: candidateModels[mIdx + 1] || "none",
@@ -2398,7 +2474,7 @@ async function executeGeminiRestWithRetryAndFallback(params) {
           const waitMs = computeExponentialBackoffWithJitter(retry + 1, baseBackoffMs);
           const remainingAfterWaitMs = effectiveDeadlineMs - Date.now() - waitMs;
           if (remainingAfterWaitMs < Math.min(timeoutMs, minViableFallbackTimeoutMs)) {
-            if (classification.isHighDemand503 || classification.isRateLimit) {
+            if (isFallback && (classification.isHighDemand503 || classification.isRateLimit)) {
               cooldownMap.set(model, Date.now() + transientCooldownMs);
             }
             break;
@@ -2414,7 +2490,7 @@ async function executeGeminiRestWithRetryAndFallback(params) {
           await sleep(waitMs);
           continue;
         }
-        if (classification.isHighDemand503 || classification.isRateLimit) {
+        if (isFallback && (classification.isHighDemand503 || classification.isRateLimit)) {
           cooldownMap.set(model, Date.now() + transientCooldownMs);
         }
       }
@@ -2550,6 +2626,12 @@ var init_docketOcr = __esm({
     INITIAL_BACKOFF_MS = 1800;
     OBSOLETE_PRIMARY_MODELS = /* @__PURE__ */ new Set([
       "gemini-3.8-flash",
+      "gemini-3-flash-preview",
+      "gemini-3.1-flash-lite",
+      "gemini-3.1-flash-lite-preview",
+      "gemini-flash-latest",
+      "gemini-2.5-flash",
+      "gemini-2.5-flash-lite",
       "gemini-1.5-flash",
       "gemini-1.5-pro",
       "gemini-2.0-flash",

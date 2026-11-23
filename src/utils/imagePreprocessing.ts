@@ -662,8 +662,8 @@ export async function preprocessDocketImage(
 
   const img = await loadImageElement(displayDataUrl);
 
-  // Maximum dimension for OCR (2600px preserves small table text on 40+ row dockets)
-  const MAX_DIM = options?.maxDimension || 2600;
+  // Maximum dimension for OCR (2000px preserves small table text on 40+ row dockets while respecting iOS WebKit canvas memory limits)
+  const MAX_DIM = options?.maxDimension || 2000;
   const rotationDegrees = options?.rotationDegrees || 0;
   let rawWidth = img.naturalWidth || img.width || 1600;
   let rawHeight = img.naturalHeight || img.height || 2200;
@@ -687,6 +687,8 @@ export async function preprocessDocketImage(
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
 
   if (!ctx) {
+    canvas.width = 0;
+    canvas.height = 0;
     return {
       ocrDataUrl: displayDataUrl,
       displayDataUrl,
@@ -713,42 +715,47 @@ export async function preprocessDocketImage(
     };
   }
 
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fillRect(0, 0, targetWidth, targetHeight);
+  try {
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, targetWidth, targetHeight);
 
-  if (rotationDegrees !== 0) {
-    ctx.save();
-    ctx.translate(targetWidth / 2, targetHeight / 2);
-    ctx.rotate((rotationDegrees * Math.PI) / 180);
-    ctx.drawImage(img, -rawWidth / 2, -rawHeight / 2, rawWidth, rawHeight);
-    ctx.restore();
-  } else {
-    ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+    if (rotationDegrees !== 0) {
+      ctx.save();
+      ctx.translate(targetWidth / 2, targetHeight / 2);
+      ctx.rotate((rotationDegrees * Math.PI) / 180);
+      ctx.drawImage(img, -rawWidth / 2, -rawHeight / 2, rawWidth, rawHeight);
+      ctx.restore();
+    } else {
+      ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+    }
+
+    const imageData = ctx.getImageData(0, 0, targetWidth, targetHeight);
+    const diagnostics = preprocessRgbaImageBufferInPlace(
+      imageData.data,
+      targetWidth,
+      targetHeight
+    );
+    diagnostics.rotationAppliedDegrees = rotationDegrees;
+
+    ctx.putImageData(imageData, 0, 0);
+
+    const ocrDataUrl = canvas.toDataURL('image/jpeg', 0.92);
+    diagnostics.durationMs = Math.max(
+      1,
+      Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startMs)
+    );
+
+    return {
+      ocrDataUrl: ocrDataUrl && ocrDataUrl.startsWith('data:image/') ? ocrDataUrl : displayDataUrl,
+      displayDataUrl,
+      width: targetWidth,
+      height: targetHeight,
+      diagnostics,
+    };
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
   }
-
-  const imageData = ctx.getImageData(0, 0, targetWidth, targetHeight);
-  const diagnostics = preprocessRgbaImageBufferInPlace(
-    imageData.data,
-    targetWidth,
-    targetHeight
-  );
-  diagnostics.rotationAppliedDegrees = rotationDegrees;
-
-  ctx.putImageData(imageData, 0, 0);
-
-  const ocrDataUrl = canvas.toDataURL('image/jpeg', 0.92);
-  diagnostics.durationMs = Math.max(
-    1,
-    Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startMs)
-  );
-
-  return {
-    ocrDataUrl,
-    displayDataUrl,
-    width: targetWidth,
-    height: targetHeight,
-    diagnostics,
-  };
 }
 
 function readFileAsDataUrl(file: File): Promise<string> {
@@ -763,7 +770,9 @@ function readFileAsDataUrl(file: File): Promise<string> {
 function loadImageElement(url: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
-    img.crossOrigin = 'anonymous';
+    if (/^https?:\/\//i.test(url)) {
+      img.crossOrigin = 'anonymous';
+    }
     img.onload = () => resolve(img);
     img.onerror = (err) => reject(err);
     img.src = url;

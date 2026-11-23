@@ -205,7 +205,7 @@ async function handleRecoverDocketItems(request: Request, env: Env): Promise<Res
   }
 
   parts.push({
-    text: `TARGETED RECOVERY on Page ${pageNumber}: Locate row numbers [ ${missingNos.join(', ')} ] in the printed No column and transcribe each.`,
+    text: `TARGETED RECOVERY on Page ${pageNumber}: Locate row numbers [ ${missingNos.join(', ')} ] in the printed No column and transcribe each.\nReturn ONLY a valid raw JSON object (no markdown fences): { "items": [{ "page": ${Number(pageNumber) || 1}, "no": "", "part": "", "desc": "", "rev": "", "mat": "", "thk": "", "dim": "", "wt": "", "qty": 1 }] }`,
   });
 
   const responseSchema = {
@@ -546,7 +546,7 @@ export default {
           parts: [
             { inlineData: { mimeType: parsedImg.mimeType, data: parsedImg.base64Data } },
             {
-              text: `Examine this industrial part or pallet label photograph and transcribe the literal label details.${knownContext}\nExtract detectedCode, partNumber, description, quantity (numeric or 0), unit, rawText, confidence (high|medium|low).`,
+              text: `Examine this industrial part or pallet label photograph and transcribe the literal label details.${knownContext}\nReturn ONLY a valid raw JSON object (no markdown fences): { "detectedCode": "", "partNumber": "", "description": "", "quantity": 0, "unit": "", "rawText": "", "confidence": "high" }`,
             },
           ],
           responseSchema: schema,

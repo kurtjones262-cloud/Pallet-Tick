@@ -343,7 +343,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search last 4 digits, part #, docket # or supplier..."
+              placeholder="Search full part #, partial digits, docket # or supplier..."
               className="w-full h-11 pl-10 pr-9 rounded-xl bg-[var(--pt-card,#15182A)] border border-[var(--pt-border,#29243D)] focus:border-[var(--pt-primary,#A020F0)] text-xs font-mono text-white placeholder:text-[var(--pt-text-muted,#737B94)] outline-none transition-colors"
             />
             {searchQuery && (

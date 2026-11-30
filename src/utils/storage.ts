@@ -1407,6 +1407,29 @@ function doesPartNumberMatchQrPayload(part: DeliveryPart, normalizedInput: strin
 
   if (partNumNorm === inputNorm) return true;
 
+  // Match full part number including revision (e.g. "PLT-2048-A", "PLT-2048 A", "PLT-2048 REV A")
+  const revNorm = normalizePartCodeForMatch(part.revision || '');
+  if (revNorm) {
+    if (
+      `${partNumNorm}-${revNorm}` === inputNorm ||
+      `${partNumNorm} ${revNorm}` === inputNorm ||
+      `${partNumNorm} REV ${revNorm}` === inputNorm
+    ) {
+      return true;
+    }
+  }
+
+  // Separator-agnostic exact match for full part numbers (e.g. "PLT2048" === "PLT-2048")
+  const strippedPart = partNumNorm.replace(/[^A-Z0-9]/g, '');
+  const strippedInput = inputNorm.replace(/[^A-Z0-9]/g, '');
+  const strippedPartWithRev = revNorm ? `${strippedPart}${revNorm.replace(/[^A-Z0-9]/g, '')}` : '';
+  if (
+    strippedPart.length >= 4 &&
+    (strippedPart === strippedInput || (strippedPartWithRev && strippedPartWithRev === strippedInput))
+  ) {
+    return true;
+  }
+
   // Support structured QR payloads (e.g. "PART: PLT-105\nQTY: 4" or JSON/CSV) containing the part number token
   if (partNumNorm.length >= 3 && inputNorm.includes(partNumNorm)) {
     const escaped = partNumNorm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

@@ -514,21 +514,57 @@ export const DocketOcrReviewModal: React.FC<DocketOcrReviewModalProps> = ({
 
   const fullPreviewItems = useMemo(() => {
     const q = fullPreviewSearch.trim().toLowerCase();
+    const strippedQ = q.replace(/[^a-z0-9]/g, '');
+    const tokens = q
+      .split(/\s+/)
+      .filter(Boolean)
+      .filter((t) => /[a-z0-9]/i.test(t));
+
     return items
       .map((item, originalIdx) => ({ item, originalIdx }))
       .filter(({ item }) => {
         if (fullPreviewFilter === 'flagged' && item.confidence !== 'low') return false;
         if (!q) return true;
-        return (
-          String(item.itemNumber || '').toLowerCase().includes(q) ||
-          String(item.partNumber || '').toLowerCase().includes(q) ||
-          String(item.description || '').toLowerCase().includes(q) ||
-          String(item.rev || item.revision || '').toLowerCase().includes(q) ||
-          String(item.material || '').toLowerCase().includes(q) ||
-          String(item.thickness || '').toLowerCase().includes(q) ||
-          String(item.dimensions || item.weight || '').toLowerCase().includes(q) ||
-          String(item.palletNumber || '').toLowerCase().includes(q)
-        );
+
+        const pNum = String(item.partNumber || '').toLowerCase();
+        const rev = String(item.rev || item.revision || '').toLowerCase();
+        const combinedPart = rev ? `${pNum}-${rev}` : pNum;
+        const strippedPart = pNum.replace(/[^a-z0-9]/g, '');
+        const strippedCombined = combinedPart.replace(/[^a-z0-9]/g, '');
+
+        if (
+          strippedQ &&
+          (strippedPart.includes(strippedQ) ||
+            strippedCombined.includes(strippedQ) ||
+            (tokens.length <= 1 && strippedPart.length >= 4 && strippedQ.includes(strippedPart)))
+        ) {
+          return true;
+        }
+
+        const haystack = [
+          item.itemNumber,
+          item.partNumber,
+          combinedPart,
+          item.description,
+          item.rev || item.revision,
+          item.material,
+          item.thickness,
+          item.dimensions || item.weight,
+          item.palletNumber,
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+
+        if (haystack.includes(q)) return true;
+        if (tokens.length > 0) {
+          return tokens.every((tok) => {
+            if (haystack.includes(tok)) return true;
+            const st = tok.replace(/[^a-z0-9]/g, '');
+            return Boolean(st && (strippedPart.includes(st) || strippedCombined.includes(st)));
+          });
+        }
+        return false;
       });
   }, [items, fullPreviewSearch, fullPreviewFilter]);
 

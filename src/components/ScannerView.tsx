@@ -2464,7 +2464,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       });
       for (const m of matches) {
         results.push({ part: m, docketNumber: del.docketNumber });
-        if (results.length >= 6) return results;
+        if (results.length >= 12) return results;
       }
     }
     return results;
@@ -3450,14 +3450,14 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
             <form onSubmit={handleManualCodeSubmit} className="space-y-4">
               <div>
                 <label className="text-[11px] font-mono uppercase text-[var(--pt-text-secondary,#A3A8BD)] block mb-1.5 font-semibold">
-                  Enter Part #, Last 4 Digits or Barcode:
+                  Enter Full Part #, Partial Digits or Barcode:
                 </label>
                 <input
                   type="text"
                   autoFocus
                   value={manualCodeInput}
                   onChange={(e) => setManualCodeInput(e.target.value.toUpperCase())}
-                  placeholder="e.g. 2048, BRK, or PART-9002"
+                  placeholder="e.g. LC-10045-2048, 2048, or 482910-03"
                   className="w-full h-11 px-3.5 rounded-xl bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] focus:border-[var(--pt-primary,#A020F0)] text-white font-mono font-bold text-base outline-none uppercase shadow-inner"
                 />
 

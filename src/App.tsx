@@ -39,6 +39,7 @@ import { DataMigrationModal } from './components/DataMigrationModal';
 import { LoginView } from './components/LoginView';
 import { FirstTimeAdminSetupModal } from './components/FirstTimeAdminSetupModal';
 import { UserManagementModal } from './components/UserManagementModal';
+import { PdfExportFallbackModal } from './components/PdfExportFallbackModal';
 import {
   apiGetSession,
   apiLogin,
@@ -755,6 +756,9 @@ export function App() {
             currentUser={currentUser}
           />
         )}
+
+      {/* Apple / iOS / Safari PDF & File Export Sheet */}
+      <PdfExportFallbackModal />
     </div>
   );
 }

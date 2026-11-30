@@ -625,6 +625,99 @@ function isNativeMobileRuntime(): boolean {
   return Boolean(getPalletTickNativeBridge());
 }
 
+function isAppleTouchDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  if (/iPad|iPhone|iPod/i.test(ua)) {
+    return true;
+  }
+  const platform = navigator.platform || '';
+  const maxTouchPoints = typeof navigator.maxTouchPoints === 'number' ? navigator.maxTouchPoints : 0;
+  return (platform === 'MacIntel' || /Macintosh/i.test(ua)) && maxTouchPoints > 1;
+}
+
+function isAppleSafari(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return /Safari/i.test(ua) && !/Chrome|Chromium|CriOS|FxiOS|EdgiOS|OPiOS|Android/i.test(ua);
+}
+
+function isEmbeddedIframe(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
+export function dispatchFileExportFallback(blob: Blob, filename: string, mimeType?: string): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(
+    new CustomEvent('parttrack_pdf_export_ready', {
+      detail: {
+        blob,
+        filename,
+        mimeType: mimeType || blob.type || 'application/pdf',
+      },
+    })
+  );
+}
+
+function triggerSynchronousBlobDownload(blob: Blob, filename: string): void {
+  const blobUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = blobUrl;
+  anchor.download = filename;
+  anchor.rel = 'noopener noreferrer';
+  anchor.className = 'sr-only';
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  // Keep blob URL alive long enough for Safari/WebKit to finish reading the file
+  window.setTimeout(() => {
+    try {
+      URL.revokeObjectURL(blobUrl);
+    } catch {
+      // Ignore revoke failure
+    }
+  }, 60_000);
+}
+
+function tryWebShareFile(
+  blob: Blob,
+  filename: string,
+  mimeType: string,
+  onFallback: () => void
+): boolean {
+  if (
+    typeof navigator === 'undefined' ||
+    typeof navigator.share !== 'function' ||
+    typeof File === 'undefined'
+  ) {
+    return false;
+  }
+
+  try {
+    const file = new File([blob], filename, { type: mimeType });
+    if (typeof navigator.canShare === 'function' && !navigator.canShare({ files: [file] })) {
+      return false;
+    }
+
+    navigator
+      .share({ files: [file], title: filename })
+      .catch((err: any) => {
+        if (err?.name === 'AbortError') {
+          return;
+        }
+        onFallback();
+      });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function saveOrPrintPdfDocument(doc: jsPDF, filename: string): void {
   const nativeBridge = getPalletTickNativeBridge();
   if (nativeBridge && typeof nativeBridge.exportOrPrintPdf === 'function') {
@@ -633,22 +726,39 @@ function saveOrPrintPdfDocument(doc: jsPDF, filename: string): void {
     return;
   }
 
-  if (isNativeMobileRuntime() && typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
-    try {
-      const pdfBlob = doc.output('blob');
-      const file = new File([pdfBlob], filename, { type: 'application/pdf' });
-      if (!navigator.canShare || navigator.canShare({ files: [file] })) {
-        navigator.share({ files: [file], title: filename }).catch(() => {
-          doc.save(filename);
-        });
-        return;
-      }
-    } catch {
-      // Fall back to standard doc.save
+  const pdfBlob = doc.output('blob');
+  const appleTouch = isAppleTouchDevice();
+
+  // iPhone / iPad (Safari, Chrome, Edge, Firefox, PWA) and Capacitor native:
+  // Use the native Share Sheet synchronously inside the tap gesture when available;
+  // otherwise provide immediate download + interactive Open/Download/Share fallback sheet.
+  if (appleTouch || isNativeMobileRuntime()) {
+    const startedShare = tryWebShareFile(pdfBlob, filename, 'application/pdf', () => {
+      dispatchFileExportFallback(pdfBlob, filename, 'application/pdf');
+    });
+    if (startedShare) {
+      return;
     }
+
+    try {
+      triggerSynchronousBlobDownload(pdfBlob, filename);
+    } catch {
+      // Fallback modal below guarantees access even if download attribute is ignored
+    }
+    dispatchFileExportFallback(pdfBlob, filename, 'application/pdf');
+    return;
   }
 
-  doc.save(filename);
+  // macOS Safari & Desktop / Android browsers:
+  // Avoid jsPDF.save()'s internal setTimeout(..., 0) which breaks Safari user activation.
+  try {
+    triggerSynchronousBlobDownload(pdfBlob, filename);
+    if (isAppleSafari() && isEmbeddedIframe()) {
+      dispatchFileExportFallback(pdfBlob, filename, 'application/pdf');
+    }
+  } catch {
+    dispatchFileExportFallback(pdfBlob, filename, 'application/pdf');
+  }
 }
 
 export function exportDeliveryPdf(delivery: Delivery): void {
@@ -776,12 +886,28 @@ export function exportDeliveryCsv(delivery: Delivery): void {
   }
 
   const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.setAttribute('href', url);
-  link.setAttribute('download', filename);
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(url);
+  if (isAppleTouchDevice() || isNativeMobileRuntime()) {
+    const startedShare = tryWebShareFile(blob, filename, 'text/csv', () => {
+      dispatchFileExportFallback(blob, filename, 'text/csv');
+    });
+    if (startedShare) {
+      return;
+    }
+    try {
+      triggerSynchronousBlobDownload(blob, filename);
+    } catch {
+      // Fallback sheet handles download
+    }
+    dispatchFileExportFallback(blob, filename, 'text/csv');
+    return;
+  }
+
+  try {
+    triggerSynchronousBlobDownload(blob, filename);
+    if (isAppleSafari() && isEmbeddedIframe()) {
+      dispatchFileExportFallback(blob, filename, 'text/csv');
+    }
+  } catch {
+    dispatchFileExportFallback(blob, filename, 'text/csv');
+  }
 }

@@ -576,9 +576,20 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                     type="text"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Search last 4 digits, part #, description or item No..."
-                    className="w-full h-10 pl-9 pr-4 bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] focus:border-[var(--pt-primary,#A020F0)] rounded-xl text-xs font-mono text-white placeholder:text-[var(--pt-text-muted,#737B94)] outline-none"
+                    placeholder="Search full part #, partial digits, description or item No..."
+                    className="w-full h-10 pl-9 pr-9 bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] focus:border-[var(--pt-primary,#A020F0)] rounded-xl text-xs font-mono text-white placeholder:text-[var(--pt-text-muted,#737B94)] outline-none"
                   />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setSearchQuery('')}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--pt-text-muted,#737B94)] hover:text-white p-1 cursor-pointer"
+                      title="Clear search"
+                      aria-label="Clear search"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
 
                 {/* Status Filter Pills */}

@@ -2,6 +2,7 @@ import JSZip from 'jszip';
 import { Delivery } from '../types/delivery';
 import {
   createDeliveryPdfDoc,
+  dispatchFileExportFallback,
   generateDeliveryCsvContent,
   generateScanHistoryCsvContent,
   generateUnexpectedPartsCsvContent,
@@ -22,6 +23,17 @@ function dataUrlToUint8Array(dataUrl: string): Uint8Array {
     bytes[i] = binaryString.charCodeAt(i);
   }
   return bytes;
+}
+
+function isAppleDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  if (/iPad|iPhone|iPod/i.test(ua)) return true;
+  const maxTouchPoints = typeof navigator.maxTouchPoints === 'number' ? navigator.maxTouchPoints : 0;
+  if ((navigator.platform === 'MacIntel' || /Macintosh/i.test(ua)) && maxTouchPoints > 1) {
+    return true;
+  }
+  return /Safari/i.test(ua) && !/Chrome|Chromium|CriOS|FxiOS|EdgiOS|OPiOS|Android/i.test(ua);
 }
 
 /**
@@ -46,10 +58,23 @@ function triggerDownload(blob: Blob, filename: string) {
   const anchor = document.createElement('a');
   anchor.href = url;
   anchor.download = filename;
+  anchor.rel = 'noopener noreferrer';
+  anchor.className = 'sr-only';
   document.body.appendChild(anchor);
   anchor.click();
   document.body.removeChild(anchor);
-  setTimeout(() => URL.revokeObjectURL(url), 1500);
+  window.setTimeout(() => {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // Ignore revoke failure
+    }
+  }, 60_000);
+
+  // Async ZIP compression expires Safari/iOS user activation, so provide a fresh tap sheet on Apple devices
+  if (isAppleDevice()) {
+    dispatchFileExportFallback(blob, filename, blob.type || 'application/zip');
+  }
 }
 
 /**

@@ -382,7 +382,13 @@ export async function applyCameraProfileToTrack(
   // 1. Apply mode resolution & frameRate constraints in-place only when explicitly switching modes on non-iOS
   // (On iOS Safari WebKit, calling applyConstraints({ width, height }) after stream start can freeze the video track)
   if (typeof track.applyConstraints === 'function') {
-    if (!isIos && (allowResolutionChange || !initialSettings?.width)) {
+    if (
+      !isIos &&
+      (allowResolutionChange ||
+        !initialSettings?.width ||
+        initialSettings.width !== profile.idealWidth ||
+        initialSettings.height !== profile.idealHeight)
+    ) {
       try {
         await track.applyConstraints({
           width: { ideal: profile.idealWidth },
@@ -564,7 +570,7 @@ export async function createVerifiedNativeBarcodeDetector(
   if (isIosWebKitDevice()) {
     return {
       detector: null,
-      engineName: 'ZXing Canvas HD (iOS WebKit)',
+      engineName: 'ZXing-C++ WASM (iOS WebKit)',
       supportedFormats: [],
     };
   }
@@ -640,18 +646,24 @@ export async function createVerifiedNativeBarcodeDetector(
 }
 
 /**
- * Enables ZXing's TRY_HARDER hint on an Html5Qrcode instance's underlying ZXing decoder
- * so 1D barcodes (Code-128, Code-39, EAN, UPC, ITF) and dense/tilted QR codes decode reliably on iOS Safari.
+ * Configures ZXing's TRY_HARDER hint on an Html5Qrcode instance's underlying ZXing decoder.
+ * Setting tryHarder=false keeps pure-JS fallback fast (~40-80ms) on normal frames,
+ * while tryHarder=true can be toggled on periodic recovery passes without freezing every frame.
  */
-export function enableZxingTryHarderOnScanner(scannerInstance: any): void {
+export function setZxingTryHarderOnScanner(scannerInstance: any, tryHarder: boolean): void {
   try {
     const qrcodeShim = scannerInstance?.qrcode;
     const decoders = [qrcodeShim?.primaryDecoder, qrcodeShim?.secondaryDecoder].filter(Boolean);
     for (const dec of decoders) {
       if (dec?.hints instanceof Map) {
-        for (const [key, val] of dec.hints.entries()) {
-          if (val === false) {
-            dec.hints.set(key, true);
+        // ZXing DecodeHintType.TRY_HARDER is numeric enum 3
+        if (dec.hints.has(3)) {
+          dec.hints.set(3, tryHarder);
+        } else {
+          for (const [key, val] of dec.hints.entries()) {
+            if (typeof val === 'boolean') {
+              dec.hints.set(key, tryHarder);
+            }
           }
         }
       }
@@ -659,6 +671,10 @@ export function enableZxingTryHarderOnScanner(scannerInstance: any): void {
   } catch {
     // Ignore internal structure differences
   }
+}
+
+export function enableZxingTryHarderOnScanner(scannerInstance: any): void {
+  setZxingTryHarderOnScanner(scannerInstance, true);
 }
 
 /**
@@ -757,50 +773,49 @@ export async function decodeSourceWithZxingCanvasCrops(
   }
 
   const crops: CropSpec[] = [];
+  const phase = passIndex % 3;
 
   if (mode === 'gci') {
-    // 1. Center square QR region (84% of visible shorter side) — zero aspect ratio distortion
     const sqSize = Math.max(64, Math.round(Math.min(visW, visH) * 0.84));
     const sqX = visX + Math.max(0, Math.round((visW - sqSize) / 2));
     const sqY = visY + Math.max(0, Math.round((visH - sqSize) / 2));
-    crops.push({ sx: sqX, sy: sqY, sw: sqSize, sh: sqSize, maxTargetDim: 760 });
 
-    // 2. Full visible frame or contrast-enhanced square crop
-    if (passIndex % 2 === 1) {
+    // Process ONE optimized crop per live frame tick to avoid main-thread stalls on mobile WebKit
+    if (phase === 0) {
+      crops.push({ sx: sqX, sy: sqY, sw: sqSize, sh: sqSize, maxTargetDim: 520 });
+    } else if (phase === 1) {
+      crops.push({ sx: visX, sy: visY, sw: visW, sh: visH, maxTargetDim: 680 });
+    } else {
       crops.push({
         sx: sqX,
         sy: sqY,
         sw: sqSize,
         sh: sqSize,
-        maxTargetDim: 760,
+        maxTargetDim: 560,
         enhanceContrast: true,
       });
-    } else {
-      crops.push({ sx: visX, sy: visY, sw: visW, sh: visH, maxTargetDim: 960 });
     }
   } else {
-    // Laser Central (1D Barcode + 2D QR) & OCR Label modes:
-    // 1. Wide horizontal center band for 1D Code-128 / Code-39 barcodes (94% width x 52% height)
     const bandW = Math.max(64, Math.round(visW * 0.94));
-    const bandH = Math.max(64, Math.round(visH * 0.52));
+    const bandH = Math.max(64, Math.round(visH * 0.5));
     const bandX = visX + Math.max(0, Math.round((visW - bandW) / 2));
     const bandY = visY + Math.max(0, Math.round((visH - bandH) / 2));
-    crops.push({ sx: bandX, sy: bandY, sw: bandW, sh: bandH, maxTargetDim: 1280 });
 
-    // 2. Contrast-stretched 1D/2D pass or wider square-ish crop for 2D QR codes
-    if (passIndex % 2 === 1) {
+    if (phase === 0) {
+      crops.push({ sx: bandX, sy: bandY, sw: bandW, sh: bandH, maxTargetDim: 860 });
+    } else if (phase === 1) {
+      const fullH = Math.max(64, Math.round(visH * 0.84));
+      const fullY = visY + Math.max(0, Math.round((visH - fullH) / 2));
+      crops.push({ sx: visX, sy: fullY, sw: visW, sh: fullH, maxTargetDim: 820 });
+    } else {
       crops.push({
         sx: bandX,
         sy: bandY,
         sw: bandW,
         sh: bandH,
-        maxTargetDim: 1280,
+        maxTargetDim: 860,
         enhanceContrast: true,
       });
-    } else {
-      const fullH = Math.max(64, Math.round(visH * 0.86));
-      const fullY = visY + Math.max(0, Math.round((visH - fullH) / 2));
-      crops.push({ sx: visX, sy: fullY, sw: visW, sh: fullH, maxTargetDim: 1100 });
     }
   }
 
@@ -815,13 +830,16 @@ export async function decodeSourceWithZxingCanvasCrops(
 
       const maxDim = Math.max(sw, sh);
       const scale = maxDim > crop.maxTargetDim ? crop.maxTargetDim / maxDim : 1;
-      const tw = Math.max(32, Math.round(sw * scale));
-      const th = Math.max(32, Math.round(sh * scale));
+      const tw = Math.max(32, Math.round((sw * scale) / 2) * 2);
+      const th = Math.max(32, Math.round((sh * scale) / 2) * 2);
 
-      canvas.width = tw;
-      canvas.height = th;
+      // Avoid reallocating WebKit GPU IOSurface buffers when dimensions already match
+      if (canvas.width !== tw || canvas.height !== th) {
+        canvas.width = tw;
+        canvas.height = th;
+      }
       ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
+      ctx.imageSmoothingQuality = 'low';
       ctx.drawImage(source, sx, sy, sw, sh, 0, 0, tw, th);
 
       if (crop.enhanceContrast) {
@@ -929,7 +947,34 @@ export async function decodeStillImageOrVideoFrameBarcodes(
     }
   }
 
-  // 2. Fallback / iOS Safari Primary: Multi-crop ZXing Canvas decoder (1D Code-128/Code-39/EAN/UPC + 2D QR)
+  // 2. Ultra-Fast C++ WebAssembly ZXing decoder (Primary on Apple iOS Safari / WebKit)
+  if (typeof window !== 'undefined') {
+    try {
+      const wasmMod = await import('./zxingWasmDecoder');
+      const wasmHits = await wasmMod.decodeStillSourceWithZxingWasm(
+        imageSource,
+        sourceWidth,
+        sourceHeight,
+        effectiveMode
+      );
+      for (const hit of wasmHits) {
+        if (hit.text && !rawValues.includes(hit.text)) {
+          rawValues.push(hit.text);
+        }
+      }
+      if (rawValues.length > 0) {
+        return {
+          rawValues,
+          elapsedMs: Number((performance.now() - t0).toFixed(1)),
+          engineUsed: 'ZXing-C++ WASM (1D+2D)',
+        };
+      }
+    } catch {
+      // Fall through to pure-JS ZXing fallback
+    }
+  }
+
+  // 3. Secondary Fallback: Multi-crop JS ZXing Canvas decoder (1D Code-128/Code-39/EAN/UPC + 2D QR)
   try {
     const html5QrModule = await import('html5-qrcode');
     const { Html5Qrcode, Html5QrcodeSupportedFormats } = html5QrModule;

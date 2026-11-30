@@ -60,10 +60,15 @@ import {
   applyCameraProfileToTrack,
   triggerCameraRefocusPulse,
   createVerifiedNativeBarcodeDetector,
-  enableZxingTryHarderOnScanner,
+  setZxingTryHarderOnScanner,
   decodeSourceWithZxingCanvasCrops,
   decodeStillImageOrVideoFrameBarcodes,
 } from '../utils/cameraManager';
+import {
+  prewarmZxingWasm,
+  createReusableCanvasPool,
+  decodeLiveFrameWithZxingWasm,
+} from '../utils/zxingWasmDecoder';
 import {
   ScanConfirmationModal,
   ActiveScanData,
@@ -315,6 +320,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   const scannerRef = useRef<Html5Qrcode | null>(null);
   const offscreenScannerRef = useRef<Html5Qrcode | null>(null);
   const nativeDetectorIntervalRef = useRef<any>(null);
+  const barcodeLoopRunIdRef = useRef<number>(0);
   const isNativeDetectingRef = useRef<boolean>(false);
   const focusMaintenanceIntervalRef = useRef<any>(null);
   const liveOcrIntervalRef = useRef<any>(null);
@@ -1284,7 +1290,11 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
    * - In OCR Label mode ('ocr_label'): scans 1D barcodes at 85ms intervals (11.8 Hz) while ignoring QR codes.
    */
   const startNativeBarcodeLoop = useCallback(async () => {
+    barcodeLoopRunIdRef.current += 1;
+    const myRunId = barcodeLoopRunIdRef.current;
+
     if (nativeDetectorIntervalRef.current) {
+      clearTimeout(nativeDetectorIntervalRef.current);
       clearInterval(nativeDetectorIntervalRef.current);
       nativeDetectorIntervalRef.current = null;
     }
@@ -1294,18 +1304,32 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     const currentRuleId: ScanMode =
       (activeSupplierRuleRef.current?.id as ScanMode) || 'laser_central';
     const profile = CAMERA_PROFILES[currentRuleId] || CAMERA_PROFILES.laser_central;
+    const isIos = isIosWebKitDevice();
 
-    const { detector, engineName } = await createVerifiedNativeBarcodeDetector(currentRuleId);
+    // Verify native BarcodeDetector and pre-warm local C++ WebAssembly ZXing reader in parallel
+    const [{ detector, engineName }, wasmAvailable] = await Promise.all([
+      createVerifiedNativeBarcodeDetector(currentRuleId),
+      prewarmZxingWasm(),
+    ]);
+
+    if (myRunId !== barcodeLoopRunIdRef.current || !isMountedRef.current) {
+      return;
+    }
 
     try {
-      const methodLabel = engineName;
+      const methodLabel = detector
+        ? engineName
+        : wasmAvailable
+        ? isIos
+          ? 'ZXing-C++ WASM (iOS WebKit)'
+          : 'ZXing-C++ WASM (1D+2D)'
+        : engineName;
       activeDecodeMethodRef.current = methodLabel;
 
-      // Always disable Html5Qrcode's internal foreverScan loop because CSS [&_video]:!h-full [&_video]:!object-cover
-      // distorts Html5Qrcode's clientWidth/clientHeight ratio on mobile viewports (especially iOS Safari WebKit).
-      // Instead, our single-flight loop below decodes aspect-correct 1:1 video crops via Native BarcodeDetector + ZXing TRY_HARDER.
+      // Always disable Html5Qrcode's internal foreverScan loop so only our single-flight
+      // aspect-correct Native BarcodeDetector / C++ WASM decoder runs per frame.
       if (scannerRef.current) {
-        enableZxingTryHarderOnScanner(scannerRef.current);
+        setZxingTryHarderOnScanner(scannerRef.current, false);
         (scannerRef.current as any).shouldScan = false;
         if ((scannerRef.current as any).foreverScanTimeout) {
           clearTimeout((scannerRef.current as any).foreverScanTimeout);
@@ -1326,38 +1350,50 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           : prev
       );
 
-      const intervalMs = profile.scanIntervalMs;
-      const workCanvas = document.createElement('canvas');
+      const targetCadenceMs = profile.scanIntervalMs;
+      const canvasPool = createReusableCanvasPool();
+      const jsFallbackCanvas = document.createElement('canvas');
       let framePassCounter = 0;
 
-      nativeDetectorIntervalRef.current = setInterval(async () => {
-        // Strict single-flight guard: never start decoding a frame if the previous frame is still decoding
+      const scheduleNextTick = (delayMs: number) => {
+        if (myRunId !== barcodeLoopRunIdRef.current || !isMountedRef.current) return;
+        nativeDetectorIntervalRef.current = setTimeout(runSingleFrameDecode, delayMs);
+      };
+
+      const runSingleFrameDecode = async () => {
+        if (myRunId !== barcodeLoopRunIdRef.current || !isMountedRef.current) {
+          return;
+        }
+
+        // Pause cleanly while confirmation, duplicate warning, conflict, or manual modal is open
         if (
           isNativeDetectingRef.current ||
-          !isMountedRef.current ||
           activeScanConfirmationRef.current !== null ||
           activeDuplicateWarningRef.current !== null ||
+          groupConflictModalRef.current !== null ||
           isManualModalOpenRef.current
         ) {
+          scheduleNextTick(120);
           return;
         }
 
         const container = document.getElementById('camera-scanner-view');
         const video = container?.querySelector('video') as HTMLVideoElement | null;
         if (!video || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+          scheduleNextTick(80);
           return;
         }
 
         isNativeDetectingRef.current = true;
         const t0 = performance.now();
-        framePassCounter = (framePassCounter + 1) % 1000;
+        framePassCounter = (framePassCounter + 1) % 10000;
 
         try {
           const activeMode: ScanMode =
             (activeSupplierRuleRef.current?.id as ScanMode) || 'laser_central';
           const currentIsOcr = activeMode === 'ocr_label';
 
-          // 1. Fast Hardware BarcodeDetector pass (when verified on Android Chrome / Desktop)
+          // 1. Hardware BarcodeDetector pass (Android Chrome / Desktop when verified)
           if (detector) {
             try {
               const barcodes = await detector.detect(video);
@@ -1365,6 +1401,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 barcodes &&
                 barcodes.length > 0 &&
                 isMountedRef.current &&
+                myRunId === barcodeLoopRunIdRef.current &&
                 activeScanConfirmationRef.current === null
               ) {
                 const validBarcodes = filterOutIgnoredQrDetections(
@@ -1391,63 +1428,95 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 }
               }
             } catch {
-              // Fall through to aspect-correct ZXing Canvas pass
+              // Fall through to WASM / ZXing pass
             }
           }
 
-          // 2. Aspect-correct 1:1 pixel Canvas + ZXing (TRY_HARDER) pass
-          // Primary decoder on Apple iPhones (iOS Safari / WebKit) and fallback for challenging 1D/2D codes on all devices
-          const activeScanner: any = scannerRef.current;
-          if (
-            activeScanner?.qrcode &&
-            typeof activeScanner.qrcode.decodeAsync === 'function' &&
-            isMountedRef.current &&
-            activeScanConfirmationRef.current === null
-          ) {
-            let detectedFormatName = activeMode === 'gci' ? 'QR_CODE' : 'CODE_128';
-            const zxingDecodeCanvasFn = async (
-              cropCanvas: HTMLCanvasElement
-            ): Promise<string | null> => {
-              const res = await activeScanner.qrcode.decodeAsync(cropCanvas);
-              const fmtName = String(res?.format?.formatName || '').toUpperCase();
-              const fmtEnum = res?.format?.format;
-              const isQrFormat =
-                fmtName === 'QR_CODE' ||
-                fmtName === 'QRCODE' ||
-                fmtEnum === Html5QrcodeSupportedFormats.QR_CODE ||
-                fmtName.includes('QR');
+          // 2. Primary on Apple iOS/iPadOS WebKit (and fallback on every 3rd miss when native detector is active):
+          //    C++ WebAssembly zxing-cpp decoder — 10x-30x faster than pure-JS ZXing with zero canvas thrashing
+          const shouldRunSoftwareDecoder = !detector || framePassCounter % 3 === 0;
+          if (shouldRunSoftwareDecoder && wasmAvailable) {
+            try {
+              const wasmHit = await decodeLiveFrameWithZxingWasm(
+                video,
+                video.videoWidth,
+                video.videoHeight,
+                activeMode,
+                canvasPool,
+                framePassCounter
+              );
 
-              if (currentIsOcr && isQrFormat) {
-                return null; // Ignore QR codes in OCR label mode
+              if (
+                wasmHit &&
+                isMountedRef.current &&
+                myRunId === barcodeLoopRunIdRef.current &&
+                activeScanConfirmationRef.current === null
+              ) {
+                const elapsedMs = performance.now() - t0;
+                recordDecodeDiagnostics(elapsedMs, true, methodLabel);
+                handleScannedCode(wasmHit.text, 'camera_barcode_qr', wasmHit.format);
+                return;
               }
-              if (activeMode === 'gci' && fmtName && !isQrFormat) {
-                return null; // GCI mode strictly targets QR codes
-              }
-              if (fmtName) {
-                detectedFormatName = fmtName;
-              }
-              return typeof res?.text === 'string' ? res.text : null;
-            };
-
-            const zxingHits = await decodeSourceWithZxingCanvasCrops(
-              video,
-              video.videoWidth,
-              video.videoHeight,
-              activeMode,
-              zxingDecodeCanvasFn,
-              workCanvas,
-              framePassCounter
-            );
-
+            } catch {
+              // Ignore transient frame decode failure
+            }
+          } else if (shouldRunSoftwareDecoder) {
+            // 3. Secondary Pure-JS ZXing Fallback (only if WebAssembly is unavailable)
+            const activeScanner: any = scannerRef.current;
             if (
-              zxingHits.length > 0 &&
+              activeScanner?.qrcode &&
+              typeof activeScanner.qrcode.decodeAsync === 'function' &&
               isMountedRef.current &&
+              myRunId === barcodeLoopRunIdRef.current &&
               activeScanConfirmationRef.current === null
             ) {
-              const elapsedMs = performance.now() - t0;
-              recordDecodeDiagnostics(elapsedMs, true, methodLabel);
-              handleScannedCode(zxingHits[0], 'camera_barcode_qr', detectedFormatName);
-              return;
+              setZxingTryHarderOnScanner(activeScanner, framePassCounter % 3 === 2);
+              let detectedFormatName = activeMode === 'gci' ? 'QR_CODE' : 'CODE_128';
+              const zxingDecodeCanvasFn = async (
+                cropCanvas: HTMLCanvasElement
+              ): Promise<string | null> => {
+                const res = await activeScanner.qrcode.decodeAsync(cropCanvas);
+                const fmtName = String(res?.format?.formatName || '').toUpperCase();
+                const fmtEnum = res?.format?.format;
+                const isQrFormat =
+                  fmtName === 'QR_CODE' ||
+                  fmtName === 'QRCODE' ||
+                  fmtEnum === Html5QrcodeSupportedFormats.QR_CODE ||
+                  fmtName.includes('QR');
+
+                if (currentIsOcr && isQrFormat) {
+                  return null;
+                }
+                if (activeMode === 'gci' && fmtName && !isQrFormat) {
+                  return null;
+                }
+                if (fmtName) {
+                  detectedFormatName = fmtName;
+                }
+                return typeof res?.text === 'string' ? res.text : null;
+              };
+
+              const zxingHits = await decodeSourceWithZxingCanvasCrops(
+                video,
+                video.videoWidth,
+                video.videoHeight,
+                activeMode,
+                zxingDecodeCanvasFn,
+                jsFallbackCanvas,
+                framePassCounter
+              );
+
+              if (
+                zxingHits.length > 0 &&
+                isMountedRef.current &&
+                myRunId === barcodeLoopRunIdRef.current &&
+                activeScanConfirmationRef.current === null
+              ) {
+                const elapsedMs = performance.now() - t0;
+                recordDecodeDiagnostics(elapsedMs, true, methodLabel);
+                handleScannedCode(zxingHits[0], 'camera_barcode_qr', detectedFormatName);
+                return;
+              }
             }
           }
 
@@ -1455,8 +1524,15 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           recordDecodeDiagnostics(elapsedMs, false, methodLabel);
         } finally {
           isNativeDetectingRef.current = false;
+          // Self-scheduled pacing: yield a minimum breather so iOS Safari keeps camera video & UI at 30-60fps
+          const elapsed = performance.now() - t0;
+          const minYieldMs = isIos ? 18 : 12;
+          const nextDelayMs = Math.max(minYieldMs, Math.round(targetCadenceMs - elapsed));
+          scheduleNextTick(nextDelayMs);
         }
-      }, intervalMs);
+      };
+
+      scheduleNextTick(0);
     } catch {
       // Fallback to Html5Qrcode ZXing decoder if custom loop setup fails
       activeDecodeMethodRef.current = 'ZXing Fallback (Html5Qrcode)';
@@ -1657,8 +1733,13 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       setCameraError(null);
 
       try {
+        // Pre-warm local zxing-cpp WebAssembly module in parallel with camera startup
+        prewarmZxingWasm().catch(() => {});
+
         // 1. Clean up prior stream
+        barcodeLoopRunIdRef.current += 1;
         if (nativeDetectorIntervalRef.current) {
+          clearTimeout(nativeDetectorIntervalRef.current);
           clearInterval(nativeDetectorIntervalRef.current);
           nativeDetectorIntervalRef.current = null;
         }
@@ -1746,14 +1827,14 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           Html5QrcodeSupportedFormats.PDF_417,
         ];
 
-        // Use useBarCodeDetectorIfSupported: false so Html5Qrcode always initializes ZXingHtml5QrcodeDecoder
-        // (avoiding Html5Qrcode's unverified BarcodeDetectorDelegate bug on iOS WebKit)
+        // Use useBarCodeDetectorIfSupported: false so Html5Qrcode initializes cleanly without
+        // WebKit's broken experimental BarcodeDetectorDelegate; our WASM loop handles decoding
         const scanner = new Html5Qrcode('camera-scanner-view', {
           formatsToSupport,
           useBarCodeDetectorIfSupported: false,
           verbose: false,
         });
-        enableZxingTryHarderOnScanner(scanner);
+        setZxingTryHarderOnScanner(scanner, false);
         scannerRef.current = scanner;
 
         let lastZxingAttemptTs = performance.now();
@@ -1788,14 +1869,21 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           recordDecodeDiagnostics(elapsed, false, activeDecodeMethodRef.current);
         };
 
+        // Html5Qrcode's internal loop is immediately disabled right after start() because our
+        // WASM / Native loop handles decoding; keeping fps low prevents startup CPU spikes on iOS.
         const baseScanConfig: any = {
-          fps: currentRuleId === 'gci' ? 24 : 18,
+          fps: 2,
           disableFlip: true,
           qrbox: (w: number, h: number) => ({
             width: Math.max(180, Math.floor(w * 0.88)),
             height: Math.max(140, Math.floor(h * 0.72)),
           }),
         };
+
+        // On iOS Safari WebKit, 1280x720 cuts video-to-canvas GPU readback cost by 2.25x compared to 1080p
+        // while keeping razor-sharp bar edges for 1D Code-128/Code-39 & 2D QR codes.
+        const iosIdealWidth = currentRuleId === 'ocr_label' ? profile.idealWidth : 1280;
+        const iosIdealHeight = currentRuleId === 'ocr_label' ? profile.idealHeight : 720;
 
         let started = false;
         let lastErrorMsg = '';
@@ -1810,8 +1898,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                 videoConstraints: isIos
                   ? {
                       facingMode: { ideal: 'environment' },
-                      width: { ideal: profile.idealWidth },
-                      height: { ideal: profile.idealHeight },
+                      width: { ideal: iosIdealWidth },
+                      height: { ideal: iosIdealHeight },
                     }
                   : ({
                       facingMode: { ideal: 'environment' },
@@ -1844,8 +1932,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                   videoConstraints: isIos
                     ? {
                         deviceId: { exact: camId },
-                        width: { ideal: profile.idealWidth },
-                        height: { ideal: profile.idealHeight },
+                        width: { ideal: iosIdealWidth },
+                        height: { ideal: iosIdealHeight },
                       }
                     : ({
                         deviceId: { exact: camId },
@@ -1919,6 +2007,15 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           return;
         }
 
+        // Immediately disable Html5Qrcode's internal foreverScan loop before configuring track
+        // so it never burns main-thread CPU during iOS camera startup
+        if (scannerRef.current) {
+          (scannerRef.current as any).shouldScan = false;
+          if ((scannerRef.current as any).foreverScanTimeout) {
+            clearTimeout((scannerRef.current as any).foreverScanTimeout);
+          }
+        }
+
         // Camera successfully started! Refresh camera device list now that iOS Safari permission is granted
         enumerateAllVideoInputs().catch(() => {});
 
@@ -1960,7 +2057,9 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
    * Stop scanner safely
    */
   const stopScanner = useCallback(async () => {
+    barcodeLoopRunIdRef.current += 1;
     if (nativeDetectorIntervalRef.current) {
+      clearTimeout(nativeDetectorIntervalRef.current);
       clearInterval(nativeDetectorIntervalRef.current);
       nativeDetectorIntervalRef.current = null;
     }

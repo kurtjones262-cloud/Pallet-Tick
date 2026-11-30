@@ -1,15 +1,11 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import {
-  ClipboardList,
-  FolderKanban,
-  BarChart3,
   Settings,
   Clock,
   PackageCheck,
   Truck,
   ScanBarcode,
   ShieldCheck,
-  ChevronRight,
 } from 'lucide-react';
 import { Delivery, UserAccount } from '../types/delivery';
 import { getStoredDeliveries, reconnectAndSyncWithCentralDb } from '../utils/storage';
@@ -74,9 +70,6 @@ const TONE_TEXT_CLASS: Record<StatusTone, string> = {
 
 export const DeliveryDashboard: React.FC<DeliveryDashboardProps> = ({
   deliveries: propDeliveries,
-  onNavigateToOrders,
-  onNavigateToGroups,
-  onNavigateToReports,
   onOpenSettings,
   currentUser,
 }) => {
@@ -338,37 +331,6 @@ export const DeliveryDashboard: React.FC<DeliveryDashboardProps> = ({
 
   const userName = currentUser?.employeeName?.trim() || 'Operator';
 
-  const quickAccessItems = [
-    {
-      id: 'deliveries',
-      title: 'Deliveries',
-      description: 'Manage deliveries',
-      icon: ClipboardList,
-      onClick: () => onNavigateToOrders?.(),
-    },
-    {
-      id: 'groups',
-      title: 'Docket Groups',
-      description: 'Manage docket groups',
-      icon: FolderKanban,
-      onClick: () => onNavigateToGroups?.(),
-    },
-    {
-      id: 'reports',
-      title: 'Reports & Exports',
-      description: 'View performance and reports',
-      icon: BarChart3,
-      onClick: () => onNavigateToReports?.(),
-    },
-    {
-      id: 'settings',
-      title: 'Settings',
-      description: 'Manage application settings',
-      icon: Settings,
-      onClick: () => onOpenSettings?.(),
-    },
-  ];
-
   return (
     <div className="flex-1 w-full bg-[#0C0F12] text-[#F3F4F6] flex flex-col pb-22 overflow-x-hidden">
       {/* =====================================================================
@@ -508,12 +470,12 @@ export const DeliveryDashboard: React.FC<DeliveryDashboardProps> = ({
           </div>
         </section>
 
-        {/* Desktop 2-column pairing for Scanning Time + Quick Access */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        {/* Desktop 2-column pairing for Scanning Time + System Status */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
           {/* 3. SCANNING TIME ANALYTICS */}
           <section
             aria-labelledby="dashboard-scanning-time-heading"
-            className="lg:col-span-6 space-y-2.5"
+            className="lg:col-span-7 flex flex-col space-y-2.5"
           >
             <h2
               id="dashboard-scanning-time-heading"
@@ -522,7 +484,7 @@ export const DeliveryDashboard: React.FC<DeliveryDashboardProps> = ({
               Scanning time
             </h2>
 
-            <div className="p-4 rounded-2xl bg-[#15191E] border border-white/[0.07] space-y-4">
+            <div className="flex-1 p-4 rounded-2xl bg-[#15191E] border border-white/[0.07] flex flex-col justify-between space-y-4">
               {/* Four-option segmented control */}
               <div
                 role="tablist"
@@ -574,79 +536,40 @@ export const DeliveryDashboard: React.FC<DeliveryDashboardProps> = ({
             </div>
           </section>
 
-          {/* 4. QUICK ACCESS NAVIGATION (2x2 Grid) */}
+          {/* 4. COMPACT SYSTEM STATUS */}
           <section
-            aria-labelledby="dashboard-quick-access-heading"
-            className="lg:col-span-6 space-y-2.5"
+            aria-labelledby="dashboard-system-status-heading"
+            className="lg:col-span-5 flex flex-col space-y-2.5"
           >
             <h2
-              id="dashboard-quick-access-heading"
+              id="dashboard-system-status-heading"
               className="text-xs font-medium tracking-wide text-[#9CA3AF]"
             >
-              Quick access
+              System status
             </h2>
 
-            <div className="grid grid-cols-2 gap-2.5 sm:gap-3">
-              {quickAccessItems.map((item) => {
-                const Icon = item.icon;
-                return (
-                  <button
+            <div className="flex-1 p-4 rounded-2xl bg-[#15191E] border border-white/[0.06] flex items-center">
+              <div className="w-full grid grid-cols-2 gap-x-4 gap-y-3.5">
+                {systemHealthItems.map((item) => (
+                  <div
                     key={item.id}
-                    type="button"
-                    onClick={item.onClick}
-                    className="group p-3.5 sm:p-4 rounded-xl bg-[#15191E] hover:bg-[#1B2026] active:scale-[0.985] border border-white/[0.06] text-left transition-all cursor-pointer flex flex-col justify-between gap-3 min-h-[96px]"
+                    className="flex flex-col items-start gap-1 min-w-0"
                   >
-                    <div className="flex items-center justify-between w-full">
-                      <div className="w-9 h-9 rounded-lg bg-[#1C2229] text-[#00D979] flex items-center justify-center shrink-0">
-                        <Icon className="w-[18px] h-[18px]" />
-                      </div>
-                      <ChevronRight className="w-4 h-4 text-[#525866] group-hover:text-[#9CA3AF] transition-colors shrink-0" />
+                    <span className="text-xs text-[#9CA3AF] truncate">{item.label}</span>
+                    <div className="inline-flex items-center gap-1.5 shrink-0">
+                      <span
+                        className={`w-2 h-2 rounded-full shrink-0 ${TONE_DOT_CLASS[item.tone]}`}
+                      />
+                      <span className={`text-xs font-medium ${TONE_TEXT_CLASS[item.tone]}`}>
+                        {item.statusText}
+                      </span>
                     </div>
-                    <div className="min-w-0">
-                      <div className="text-sm font-semibold text-[#F3F4F6] leading-tight truncate">
-                        {item.title}
-                      </div>
-                      <div className="text-xs text-[#9CA3AF] mt-0.5 leading-snug line-clamp-2">
-                        {item.description}
-                      </div>
-                    </div>
-                  </button>
-                );
-              })}
+                  </div>
+                ))}
+              </div>
             </div>
           </section>
         </div>
-
-        {/* 5. COMPACT SYSTEM STATUS */}
-        <section aria-labelledby="dashboard-system-status-heading" className="space-y-2.5">
-          <h2
-            id="dashboard-system-status-heading"
-            className="text-xs font-medium tracking-wide text-[#9CA3AF]"
-          >
-            System status
-          </h2>
-
-          <div className="p-3.5 sm:p-4 rounded-xl bg-[#15191E] border border-white/[0.06]">
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-x-4 gap-y-3">
-              {systemHealthItems.map((item) => (
-                <div
-                  key={item.id}
-                  className="flex items-center justify-between sm:flex-col sm:items-start gap-1 min-w-0"
-                >
-                  <span className="text-xs text-[#9CA3AF] truncate">{item.label}</span>
-                  <div className="inline-flex items-center gap-1.5 shrink-0">
-                    <span
-                      className={`w-2 h-2 rounded-full shrink-0 ${TONE_DOT_CLASS[item.tone]}`}
-                    />
-                    <span className={`text-xs font-medium ${TONE_TEXT_CLASS[item.tone]}`}>
-                      {item.statusText}
-                    </span>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        </section>
       </div>
     </div>
   );

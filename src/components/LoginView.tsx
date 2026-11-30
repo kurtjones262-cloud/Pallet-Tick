@@ -7,11 +7,12 @@ import {
   ShieldAlert,
   Server,
   Loader2,
-  User,
   KeyRound,
   RotateCcw,
   ChevronDown,
   RefreshCw,
+  Check,
+  X,
 } from 'lucide-react';
 import {
   apiLogin,
@@ -34,7 +35,10 @@ export const LoginView: React.FC<LoginViewProps> = ({
   onOpenSetupAdmin,
   hasAdmin,
 }) => {
-  const [employeeCode, setEmployeeCode] = useState<string>('');
+  // Visible text in the combobox (either chosen user's name or typed name/ID such as Super Admin)
+  const [nameInput, setNameInput] = useState<string>('');
+  // Resolved employeeCode when user explicitly picks from the per-business dropdown
+  const [selectedCode, setSelectedCode] = useState<string>('');
   const [pin, setPin] = useState<string>('');
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -46,10 +50,10 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const [businessName, setBusinessName] = useState<string | null>(null);
   const [isLoadingDirectory, setIsLoadingDirectory] = useState<boolean>(true);
   const [directoryLoadError, setDirectoryLoadError] = useState<boolean>(false);
-  const [useManualCode, setUseManualCode] = useState<boolean>(false);
+  const [isDropdownOpen, setIsDropdownOpen] = useState<boolean>(false);
 
-  const codeInputRef = useRef<HTMLInputElement>(null);
-  const selectRef = useRef<HTMLSelectElement>(null);
+  const nameInputRef = useRef<HTMLInputElement>(null);
+  const comboboxRef = useRef<HTMLDivElement>(null);
 
   const loadLoginDirectory = useCallback(async () => {
     setIsLoadingDirectory(true);
@@ -59,31 +63,20 @@ export const LoginView: React.FC<LoginViewProps> = ({
       setDirectoryUsers(data.users);
       setBusinessName(data.businessName);
 
-      if (data.users.length === 0) {
-        setUseManualCode(true);
-      } else {
-        setEmployeeCode((currentCode) => {
-          if (currentCode && data.users.some((u) => u.employeeCode === currentCode)) {
-            return currentCode;
+      if (data.users.length > 0) {
+        const lastUser = getStoredUser();
+        if (lastUser && lastUser.role !== 'super_admin' && lastUser.employeeCode) {
+          const match = data.users.find(
+            (u) => u.employeeCode === lastUser.employeeCode.toUpperCase()
+          );
+          if (match) {
+            setNameInput((prev) => (prev.trim() ? prev : match.employeeName));
+            setSelectedCode((prev) => (prev ? prev : match.employeeCode));
           }
-          const lastUser = getStoredUser();
-          if (lastUser && lastUser.role !== 'super_admin' && lastUser.employeeCode) {
-            const match = data.users.find(
-              (u) => u.employeeCode === lastUser.employeeCode.toUpperCase()
-            );
-            if (match) return match.employeeCode;
-          }
-          return '';
-        });
+        }
       }
     } catch {
       setDirectoryLoadError(true);
-      setDirectoryUsers((prev) => {
-        if (prev.length === 0) {
-          setUseManualCode(true);
-        }
-        return prev;
-      });
     } finally {
       setIsLoadingDirectory(false);
     }
@@ -93,7 +86,22 @@ export const LoginView: React.FC<LoginViewProps> = ({
     loadLoginDirectory();
   }, [loadLoginDirectory, hasAdmin]);
 
-  // Detect duplicate display names within the business so each option stays unambiguous
+  // Close dropdown when clicking/tapping outside the combobox
+  useEffect(() => {
+    const handlePointerDown = (e: MouseEvent | TouchEvent) => {
+      if (comboboxRef.current && !comboboxRef.current.contains(e.target as Node)) {
+        setIsDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('touchstart', handlePointerDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('touchstart', handlePointerDown);
+    };
+  }, []);
+
+  // Detect duplicate display names within the business so each dropdown item stays unambiguous
   const duplicateNames = useMemo(() => {
     const counts = new Map<string, number>();
     for (const u of directoryUsers) {
@@ -107,11 +115,24 @@ export const LoginView: React.FC<LoginViewProps> = ({
     );
   }, [directoryUsers]);
 
-  useEffect(() => {
-    if (useManualCode && !employeeCode) {
-      codeInputRef.current?.focus();
+  // Filter dropdown options live as user types; if a user is already selected, show full list when opened
+  const filteredDirectoryUsers = useMemo(() => {
+    const query = nameInput.trim().toLowerCase();
+    if (!query || selectedCode) {
+      return directoryUsers;
     }
-  }, [useManualCode, employeeCode]);
+    return directoryUsers.filter(
+      (u) =>
+        u.employeeName.toLowerCase().includes(query) ||
+        u.employeeCode.toLowerCase().includes(query)
+    );
+  }, [directoryUsers, nameInput, selectedCode]);
+
+  // Active login identifier: selected dropdown user's code, or whatever name/ID the user typed
+  const activeIdentifier = useMemo(
+    () => (selectedCode || nameInput).trim(),
+    [selectedCode, nameInput]
+  );
 
   useEffect(() => {
     if (!isLocked || lockoutRemainingSeconds <= 0) return;
@@ -129,19 +150,15 @@ export const LoginView: React.FC<LoginViewProps> = ({
   }, [isLocked, lockoutRemainingSeconds]);
 
   const handleLogin = useCallback(
-    async (codeToUse?: string, pinToUse?: string) => {
-      const code = (codeToUse !== undefined ? codeToUse : employeeCode).trim().toUpperCase();
+    async (identifierToUse?: string, pinToUse?: string) => {
+      const identifier = (
+        identifierToUse !== undefined ? identifierToUse : activeIdentifier
+      ).trim();
       const currentPin = pinToUse !== undefined ? pinToUse : pin;
 
-      if (!code) {
-        setErrorMessage(
-          useManualCode ? 'Please enter your Employee Identifier' : 'Please select your name'
-        );
-        if (useManualCode) {
-          codeInputRef.current?.focus();
-        } else {
-          selectRef.current?.focus();
-        }
+      if (!identifier) {
+        setErrorMessage('Please select or type your name');
+        nameInputRef.current?.focus();
         return;
       }
 
@@ -155,13 +172,14 @@ export const LoginView: React.FC<LoginViewProps> = ({
       }
 
       setIsLoading(true);
+      setIsDropdownOpen(false);
       setErrorMessage(null);
 
       try {
-        const response = await apiLogin(code, currentPin);
+        const response = await apiLogin(identifier, currentPin);
         onLoginSuccess(response.user);
       } catch (err: any) {
-        const msg = err?.message || 'Invalid employee identifier or PIN';
+        const msg = err?.message || 'Invalid name, identifier, or PIN';
         setPin('');
 
         if (err.code === 'ACCOUNT_LOCKED' || msg.includes('locked')) {
@@ -175,17 +193,27 @@ export const LoginView: React.FC<LoginViewProps> = ({
         setIsLoading(false);
       }
     },
-    [employeeCode, pin, isLocked, useManualCode, onLoginSuccess]
+    [activeIdentifier, pin, isLocked, onLoginSuccess]
   );
+
+  const handleSelectDirectoryUser = (u: LoginDirectoryUser) => {
+    setNameInput(u.employeeName);
+    setSelectedCode(u.employeeCode);
+    setPin('');
+    setErrorMessage(null);
+    setIsDropdownOpen(false);
+    nameInputRef.current?.blur();
+  };
 
   const handleDigitPress = (digit: string) => {
     if (isLoading || isLocked) return;
+    setIsDropdownOpen(false);
     if (pin.length < 4) {
       const nextPin = pin + digit;
       setPin(nextPin);
       setErrorMessage(null);
-      if (nextPin.length === 4 && employeeCode.trim()) {
-        handleLogin(employeeCode, nextPin);
+      if (nextPin.length === 4 && activeIdentifier) {
+        handleLogin(activeIdentifier, nextPin);
       }
     }
   };
@@ -202,33 +230,17 @@ export const LoginView: React.FC<LoginViewProps> = ({
     setErrorMessage(null);
   };
 
-  const handleToggleManualMode = () => {
-    setErrorMessage(null);
-    setPin('');
-    setUseManualCode((prev) => {
-      const next = !prev;
-      if (next) {
-        // Clear dropdown-selected code when switching to manual ID entry
-        setEmployeeCode('');
-      } else {
-        // Reset to empty or matching user when returning to dropdown
-        setEmployeeCode((current) =>
-          directoryUsers.some((u) => u.employeeCode === current) ? current : ''
-        );
-      }
-      return next;
-    });
-  };
-
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (
-        document.activeElement === codeInputRef.current ||
-        document.activeElement === selectRef.current
-      ) {
-        if (e.key === 'Enter' && document.activeElement === codeInputRef.current) {
+      if (document.activeElement === nameInputRef.current) {
+        if (e.key === 'Enter') {
           e.preventDefault();
-          codeInputRef.current?.blur();
+          setIsDropdownOpen(false);
+          nameInputRef.current?.blur();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          setIsDropdownOpen(false);
+          nameInputRef.current?.blur();
         }
         return;
       }
@@ -241,6 +253,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
         handleBackspace();
       } else if (e.key === 'Escape') {
         e.preventDefault();
+        setIsDropdownOpen(false);
         handleClearPin();
       } else if (e.key === 'Enter') {
         e.preventDefault();
@@ -252,7 +265,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [pin, employeeCode, isLoading, isLocked, handleLogin]);
+  }, [pin, activeIdentifier, isLoading, isLocked, handleLogin]);
 
   const formatLockoutTime = (seconds: number) => {
     const mins = Math.floor(seconds / 60);
@@ -312,109 +325,147 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
         {/* Credentials Form Box */}
         <div className="bg-[var(--pt-card,#15182A)] border border-[var(--pt-border,#29243D)] rounded-2xl p-5 shadow-2xl">
-          {/* Business User Selector / Manual ID Input */}
-          <div className="mb-4">
+          {/* Typeable Name Input + Per-Business Dropdown (Excludes Super Admin) */}
+          <div className="mb-4" ref={comboboxRef}>
             <div className="flex items-center justify-between gap-2 mb-1.5">
               <label
-                htmlFor={useManualCode ? 'login-employee-code' : 'login-user-select'}
+                htmlFor="login-name-combobox"
                 className="text-[11px] font-mono uppercase tracking-wider text-[var(--pt-text-secondary,#A3A8BD)] truncate"
               >
-                {useManualCode
-                  ? 'Employee Identifier'
-                  : businessName
-                  ? `${businessName} · Name`
-                  : 'Select Name'}
+                {businessName ? `${businessName} · Name` : 'Name'}
               </label>
 
-              <div className="flex items-center gap-2 shrink-0">
-                {!useManualCode && directoryLoadError && (
-                  <button
-                    type="button"
-                    onClick={loadLoginDirectory}
-                    disabled={isLoadingDirectory}
-                    className="text-[10px] font-mono text-[var(--pt-text-secondary,#A3A8BD)] hover:text-white flex items-center gap-1 cursor-pointer"
-                    title="Refresh user list"
-                  >
-                    <RefreshCw className={`w-3 h-3 ${isLoadingDirectory ? 'animate-spin' : ''}`} />
-                  </button>
-                )}
-
-                {(directoryUsers.length > 0 || !useManualCode) && (
-                  <button
-                    type="button"
-                    onClick={handleToggleManualMode}
-                    disabled={isLoading || isLocked}
-                    className="text-[10px] font-mono text-[var(--pt-primary-light,#C084FC)] hover:underline cursor-pointer disabled:opacity-40"
-                  >
-                    {useManualCode ? 'Select Name' : 'Manual ID'}
-                  </button>
-                )}
-              </div>
+              {directoryLoadError && (
+                <button
+                  type="button"
+                  onClick={loadLoginDirectory}
+                  disabled={isLoadingDirectory}
+                  className="text-[10px] font-mono text-[var(--pt-text-secondary,#A3A8BD)] hover:text-white flex items-center gap-1 cursor-pointer shrink-0"
+                  title="Refresh user list"
+                >
+                  <RefreshCw className={`w-3 h-3 ${isLoadingDirectory ? 'animate-spin' : ''}`} />
+                  <span>Retry</span>
+                </button>
+              )}
             </div>
 
-            {!useManualCode ? (
-              <div className="relative">
-                <select
-                  id="login-user-select"
-                  ref={selectRef}
-                  value={employeeCode}
-                  onChange={(e) => {
-                    setEmployeeCode(e.target.value);
-                    setPin('');
-                    setErrorMessage(null);
-                    e.target.blur();
+            <div className="relative">
+              <input
+                id="login-name-combobox"
+                ref={nameInputRef}
+                type="text"
+                role="combobox"
+                aria-expanded={isDropdownOpen && filteredDirectoryUsers.length > 0}
+                aria-controls="login-name-listbox"
+                aria-autocomplete="list"
+                autoComplete="off"
+                value={nameInput}
+                onFocus={() => {
+                  if (directoryUsers.length > 0) {
+                    setIsDropdownOpen(true);
+                  }
+                }}
+                onChange={(e) => {
+                  setNameInput(e.target.value);
+                  setSelectedCode('');
+                  setErrorMessage(null);
+                  if (directoryUsers.length > 0) {
+                    setIsDropdownOpen(true);
+                  }
+                }}
+                disabled={isLoading || isLocked}
+                placeholder={
+                  isLoadingDirectory
+                    ? 'Loading names...'
+                    : 'Select or type your name...'
+                }
+                className="w-full pl-3.5 pr-16 py-2.5 bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] rounded-xl text-[#F9FAFB] text-sm font-medium focus:outline-none focus:border-[var(--pt-primary,#A020F0)] transition-all placeholder:text-[var(--pt-text-muted,#737B94)] disabled:opacity-50"
+              />
+
+              {/* Clear button + Dropdown chevron toggle */}
+              <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-0.5">
+                {nameInput && !isLoading && !isLocked && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNameInput('');
+                      setSelectedCode('');
+                      setPin('');
+                      setErrorMessage(null);
+                      if (directoryUsers.length > 0) {
+                        setIsDropdownOpen(true);
+                      }
+                      nameInputRef.current?.focus();
+                    }}
+                    className="w-7 h-7 rounded-lg inline-flex items-center justify-center text-[var(--pt-text-muted,#737B94)] hover:text-white hover:bg-white/5 transition-colors cursor-pointer"
+                    aria-label="Clear name"
+                    title="Clear name"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isLoading || isLocked) return;
+                    if (directoryUsers.length > 0) {
+                      setIsDropdownOpen((prev) => !prev);
+                    }
                   }}
-                  disabled={isLoading || isLocked || isLoadingDirectory}
-                  className="w-full appearance-none pl-3.5 pr-10 py-2.5 bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] rounded-xl text-[#F9FAFB] text-sm font-medium focus:outline-none focus:border-[var(--pt-primary,#A020F0)] transition-all disabled:opacity-50 cursor-pointer"
+                  disabled={isLoading || isLocked || isLoadingDirectory || directoryUsers.length === 0}
+                  className="w-7 h-7 rounded-lg inline-flex items-center justify-center text-[var(--pt-text-secondary,#A3A8BD)] hover:text-white hover:bg-white/5 transition-colors cursor-pointer disabled:opacity-40"
+                  aria-label="Toggle name dropdown"
+                  title="Choose from list"
                 >
-                  <option value="" className="bg-[#0B0F17] text-[#9CA3AF]">
-                    {isLoadingDirectory
-                      ? 'Loading names...'
-                      : directoryUsers.length > 0
-                      ? 'Select your name...'
-                      : 'No names available'}
-                  </option>
-                  {directoryUsers.map((u) => {
+                  {isLoadingDirectory ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <ChevronDown
+                      className={`w-4 h-4 transition-transform ${
+                        isDropdownOpen ? 'rotate-180' : ''
+                      }`}
+                    />
+                  )}
+                </button>
+              </div>
+
+              {/* Per-business names dropdown panel (strictly excludes Super Admin) */}
+              {isDropdownOpen && filteredDirectoryUsers.length > 0 && (
+                <ul
+                  id="login-name-listbox"
+                  role="listbox"
+                  className="absolute left-0 right-0 top-full mt-1.5 z-50 max-h-52 overflow-y-auto rounded-xl bg-[#0D111A] border border-[var(--pt-border,#29243D)] shadow-2xl py-1"
+                >
+                  {filteredDirectoryUsers.map((u) => {
+                    const isSelected = selectedCode === u.employeeCode;
                     const isDuplicate = duplicateNames.has(u.employeeName.trim().toLowerCase());
                     const label = isDuplicate
                       ? `${u.employeeName} (${u.employeeCode})`
                       : u.employeeName;
                     return (
-                      <option
-                        key={u.id}
-                        value={u.employeeCode}
-                        className="bg-[#0B0F17] text-[#F9FAFB]"
-                      >
-                        {label}
-                      </option>
+                      <li key={u.id} role="option" aria-selected={isSelected}>
+                        <button
+                          type="button"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => handleSelectDirectoryUser(u)}
+                          className={`w-full px-3.5 py-2.5 text-left text-sm flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                            isSelected
+                              ? 'bg-[var(--pt-primary,#A020F0)]/20 text-[#F9FAFB] font-medium'
+                              : 'text-[#E5E7EB] hover:bg-white/[0.06]'
+                          }`}
+                        >
+                          <span className="truncate">{label}</span>
+                          {isSelected && (
+                            <Check className="w-4 h-4 shrink-0 text-[var(--pt-primary-light,#C084FC)]" />
+                          )}
+                        </button>
+                      </li>
                     );
                   })}
-                </select>
-                {isLoadingDirectory ? (
-                  <Loader2 className="absolute right-3 top-3 w-4 h-4 text-[var(--pt-text-muted,#737B94)] animate-spin pointer-events-none" />
-                ) : (
-                  <ChevronDown className="absolute right-3 top-3 w-4 h-4 text-[var(--pt-text-muted,#737B94)] pointer-events-none" />
-                )}
-              </div>
-            ) : (
-              <div className="relative">
-                <input
-                  id="login-employee-code"
-                  ref={codeInputRef}
-                  type="text"
-                  value={employeeCode}
-                  onChange={(e) => {
-                    setEmployeeCode(e.target.value.toUpperCase());
-                    setErrorMessage(null);
-                  }}
-                  disabled={isLoading || isLocked}
-                  placeholder="Enter Employee ID"
-                  autoComplete="username"
-                  className="w-full px-3.5 py-2.5 bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] rounded-xl text-[#F9FAFB] font-mono text-sm tracking-wider uppercase focus:outline-none focus:border-[var(--pt-primary,#A020F0)] transition-all placeholder:text-[var(--pt-text-muted,#737B94)] disabled:opacity-50"
-                />
-                <User className="absolute right-3 top-3 w-4 h-4 text-[var(--pt-text-muted,#737B94)] pointer-events-none" />
-              </div>
-            )}
+                </ul>
+              )}
+            </div>
           </div>
 
           {/* 4-Digit PIN Status Display */}
@@ -523,7 +574,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
           <button
             type="button"
             onClick={() => handleLogin()}
-            disabled={isLoading || isLocked || !employeeCode.trim() || pin.length !== 4}
+            disabled={isLoading || isLocked || !activeIdentifier || pin.length !== 4}
             className="w-full py-3 rounded-xl pt-btn-primary text-white font-bold font-mono text-sm uppercase tracking-wider transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:shadow-none flex items-center justify-center gap-2"
           >
             {isLoading ? (

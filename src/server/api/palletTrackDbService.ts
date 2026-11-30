@@ -3257,23 +3257,54 @@ export class PalletTrackDbService {
   ) {
     await this.ensureSchemaReady();
 
-    const code = (employeeCode || '').trim().toUpperCase();
+    const rawIdentifier = (employeeCode || '').trim();
+    const upperIdentifier = rawIdentifier.toUpperCase();
+    const lowerIdentifier = rawIdentifier.toLowerCase();
     const cleanPin = (pin || '').trim();
     const cleanBusinessId = (businessId || '').trim();
 
-    if (!code || !/^\d{4}$/.test(cleanPin)) {
-      throw new Error('Invalid employee identifier or PIN');
+    if (!rawIdentifier || !/^\d{4}$/.test(cleanPin)) {
+      throw new Error('Invalid name, identifier, or PIN');
     }
 
-    const user = await this.db
-      .prepare('SELECT * FROM users WHERE UPPER(employee_code) = ?')
-      .bind(code)
+    // 1. Try exact case-insensitive match by employee_code
+    let user = await this.db
+      .prepare('SELECT * FROM users WHERE UPPER(TRIM(employee_code)) = ? AND id != ?')
+      .bind(upperIdentifier, PalletTrackDbService.SETUP_GUARD_ID)
       .first<UserRow>();
+
+    // 2. Fallback: exact case-insensitive match by employee_name (enables typing name for Super Admin or staff)
+    if (!user) {
+      const nameMatchesRes = await this.db
+        .prepare(
+          'SELECT * FROM users WHERE LOWER(TRIM(employee_name)) = ? AND pin_hash IS NOT NULL AND id != ?'
+        )
+        .bind(lowerIdentifier, PalletTrackDbService.SETUP_GUARD_ID)
+        .all<UserRow>();
+
+      const scopedMatches = (nameMatchesRes.results || []).filter((candidate) => {
+        if (!cleanBusinessId) return true;
+        const candidateRole = this.normalizeRole(candidate.role);
+        return (
+          candidateRole === 'super_admin' ||
+          (candidate.business_id || '').trim() === cleanBusinessId
+        );
+      });
+
+      if (scopedMatches.length === 1) {
+        user = scopedMatches[0];
+      } else if (scopedMatches.length > 1) {
+        await hashPin('0000', '00'.repeat(16));
+        throw new Error(
+          'Multiple accounts share this name. Please pick your name from the dropdown or enter your Employee ID.'
+        );
+      }
+    }
 
     if (!user) {
       // Run dummy hash to prevent timing attacks
       await hashPin('0000', '00'.repeat(16));
-      throw new Error('Invalid employee identifier or PIN');
+      throw new Error('Invalid name, identifier, or PIN');
     }
 
     // Enforce per-business isolation for non-super-admin accounts when BUSINESS_ID is configured
@@ -3284,7 +3315,7 @@ export class PalletTrackDbService {
       (user.business_id || '').trim() !== cleanBusinessId
     ) {
       await hashPin('0000', '00'.repeat(16));
-      throw new Error('Invalid employee identifier or PIN');
+      throw new Error('Invalid name, identifier, or PIN');
     }
 
     // Check deactivated status

@@ -1286,6 +1286,35 @@ export async function handlePalletTrackApiRequest(
       }
     }
 
+    // -------------------------------------------------------------------------
+    // 8. Dashboard Active Scanning Time Sessions (Authenticated Sync & Query)
+    // -------------------------------------------------------------------------
+    if (path.startsWith('/api/scanning-sessions')) {
+      const authResult = await authenticateSession();
+      if (authResult instanceof Response) return authResult;
+      const currentUser = authResult;
+
+      if (path === '/api/scanning-sessions' && method === 'GET') {
+        const limitParam = Number(url.searchParams.get('limit')) || 1000;
+        const sessions = await service.listScanningSessions(limitParam);
+        return jsonResponse({
+          sessions,
+          serverTimestamp: new Date().toISOString(),
+        });
+      }
+
+      if (path === '/api/scanning-sessions/sync' && method === 'POST') {
+        const body: any = await request.json().catch(() => ({}));
+        const incoming = Array.isArray(body?.sessions) ? body.sessions : [];
+        const result = await service.syncScanningSessions(incoming, currentUser);
+        return jsonResponse({
+          success: true,
+          syncedIds: result.syncedIds,
+          serverTimestamp: result.serverTimestamp,
+        });
+      }
+    }
+
     return null;
   } catch (err: any) {
     console.error('PartTrack API Error:', err);

@@ -90,8 +90,9 @@ export const Navbar: React.FC<NavbarProps> = ({
   return (
     <>
       {/* =========================================================================
-       * TOP BAR: PartTrack Industrial Header with Active Docket & RBAC Identity
+       * TOP BAR: Shown on operational views (Dashboard renders its own compact header)
        * ========================================================================= */}
+      {activeTab !== 'dashboard' && (
       <header className="sticky top-0 z-30 bg-[var(--pt-bg,#080B12)]/95 backdrop-blur-md border-b border-[var(--pt-border,#29243D)] pt-safe">
         <div className="max-w-6xl mx-auto px-3 sm:px-6 h-13 flex items-center justify-between gap-2 sm:gap-3">
           {/* Left: PartTrack Brand + Active Docket Selector */}
@@ -134,11 +135,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             <button
               type="button"
               onClick={() => setActiveTab('dashboard')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-mono font-bold uppercase tracking-wider inline-flex items-center gap-1.5 transition-all cursor-pointer ${
-                activeTab === 'dashboard'
-                  ? 'pt-btn-primary text-white'
-                  : 'text-[var(--pt-text-secondary,#A3A8BD)] hover:text-white'
-              }`}
+              className="px-3 py-1.5 rounded-lg text-xs font-mono font-bold uppercase tracking-wider inline-flex items-center gap-1.5 transition-all cursor-pointer text-[var(--pt-text-secondary,#A3A8BD)] hover:text-white"
             >
               <LayoutGrid className="w-3.5 h-3.5" />
               <span>Dashboard</span>
@@ -268,6 +265,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           </div>
         </div>
       </header>
+      )}
 
       {/* =========================================================================
        * BOTTOM NAVIGATION: 5-Tab Mobile & Tablet Bar (No standalone Scan button)

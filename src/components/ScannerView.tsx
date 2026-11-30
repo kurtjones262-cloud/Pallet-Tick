@@ -43,8 +43,14 @@ import {
   findMatchingPartsInGroup,
   commitScanPartAuthoritative,
 } from '../utils/storage';
-import { apiScanGroupPart, isBackendOnline } from '../services/palletTrackApi';
+import {
+  apiScanGroupPart,
+  isBackendOnline,
+  getStoredUser,
+  syncScanningSessionsWithCentralDb,
+} from '../services/palletTrackApi';
 import { realtimeClient } from '../services/realtimeSync';
+import { scanningTimeController } from '../utils/scanningTimeTracker';
 
 import {
   recognizePalletLabelWithGemini,
@@ -206,6 +212,107 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       }
     };
   }, [delivery?.id, scanScope?.mode, groupDeliveries]);
+
+  // Active Scanning Time Tracking (Dashboard Productivity Analytics)
+  // Tracks genuine active scanning time only: starts when camera scanner is active,
+  // pauses on camera stop / app backgrounding / idle timeout, and syncs cleanly on end.
+  useEffect(() => {
+    scanningTimeController.setSyncHandler(async (records) => {
+      await syncScanningSessionsWithCentralDb(records);
+    });
+  }, []);
+
+  useEffect(() => {
+    const scopeDeliveryId =
+      scanScope?.mode === 'group' ? null : delivery?.id || scanScope?.deliveryId || null;
+    const scopeGroupId = scanScope?.mode === 'group' ? group?.id || scanScope.groupId : null;
+    const scopeDeliveryIds =
+      scanScope?.mode === 'group'
+        ? groupDeliveries.map((d) => d.id)
+        : scopeDeliveryId
+        ? [scopeDeliveryId]
+        : [];
+    const currentUser = getStoredUser();
+
+    if (isScanning) {
+      const existing = scanningTimeController.getCurrentSession();
+      const sameScope =
+        existing &&
+        existing.deliveryId === scopeDeliveryId &&
+        existing.groupId === scopeGroupId;
+
+      if (!sameScope) {
+        scanningTimeController.startSession({
+          deliveryId: scopeDeliveryId,
+          deliveryIds: scopeDeliveryIds,
+          groupId: scopeGroupId,
+          userId: currentUser?.id || null,
+          employeeName: currentUser?.employeeName || null,
+        });
+      } else if (document.visibilityState === 'visible') {
+        scanningTimeController.resumeSession();
+      }
+    } else if (scanningTimeController.getCurrentSession()) {
+      scanningTimeController.pauseSession('manual');
+    }
+  }, [isScanning, delivery?.id, group?.id, scanScope, groupDeliveries]);
+
+  // Backgrounding, foregrounding, operator activity, and abrupt closure handlers
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        scanningTimeController.pauseSession('background');
+      } else if (document.visibilityState === 'visible' && isScanning) {
+        scanningTimeController.resumeSession();
+      }
+    };
+
+    const handlePageHide = () => {
+      scanningTimeController.endSession('interrupted');
+    };
+
+    const handleUserActivity = () => {
+      if (isScanning && document.visibilityState === 'visible') {
+        scanningTimeController.recordActivity(delivery?.id || null);
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('beforeunload', handlePageHide);
+    window.addEventListener('pointerdown', handleUserActivity, { passive: true });
+    window.addEventListener('keydown', handleUserActivity, { passive: true });
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('beforeunload', handlePageHide);
+      window.removeEventListener('pointerdown', handleUserActivity);
+      window.removeEventListener('keydown', handleUserActivity);
+    };
+  }, [isScanning, delivery?.id]);
+
+  // Record explicit scan activity when codes are detected, confirmed, or resolved
+  useEffect(() => {
+    if (activeScanConfirmation) {
+      scanningTimeController.recordActivity(
+        activeScanConfirmation.targetDeliveryId || delivery?.id || null
+      );
+    }
+  }, [activeScanConfirmation, delivery?.id]);
+
+  useEffect(() => {
+    if (activeDuplicateWarning || groupConflictModal) {
+      scanningTimeController.recordActivity(delivery?.id || null);
+    }
+  }, [activeDuplicateWarning, groupConflictModal, delivery?.id]);
+
+  // Finalize and sync the active scanning session when leaving ScannerView
+  useEffect(() => {
+    return () => {
+      scanningTimeController.endSession('completed');
+    };
+  }, []);
 
   // App Settings (sound, vibration, speech)
   const [appSettings] = useState(() => getStoredSettings());

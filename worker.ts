@@ -399,7 +399,8 @@ export default {
       url.pathname.startsWith('/api/deliveries') ||
       url.pathname.startsWith('/api/groups') ||
       url.pathname.startsWith('/api/users') ||
-      url.pathname.startsWith('/api/realtime')
+      url.pathname.startsWith('/api/realtime') ||
+      url.pathname.startsWith('/api/scanning-sessions')
     ) {
       if (!env.DB) {
         return new Response(

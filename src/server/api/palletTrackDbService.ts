@@ -3752,6 +3752,325 @@ export class PalletTrackDbService {
 
     return { success: true, message: 'User deleted successfully while preserving scan audit history.' };
   }
+
+  // =========================================================================
+  // DASHBOARD SCANNING TIME ANALYTICS (STRICTLY ADDITIVE TABLE & SYNC)
+  // =========================================================================
+
+  private static scanningSessionsReadyDbs = new WeakSet<D1Database>();
+
+  private async ensureScanningSessionsTable(): Promise<void> {
+    if (PalletTrackDbService.scanningSessionsReadyDbs.has(this.db)) return;
+    await this.db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS scanning_sessions (
+          id TEXT PRIMARY KEY,
+          delivery_id TEXT,
+          delivery_ids_json TEXT,
+          group_id TEXT,
+          user_id TEXT,
+          employee_name TEXT,
+          started_at TEXT NOT NULL,
+          ended_at TEXT,
+          last_heartbeat_at TEXT NOT NULL,
+          active_duration_ms INTEGER NOT NULL DEFAULT 0,
+          intervals_json TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'completed',
+          client_clock_offset_ms INTEGER DEFAULT 0,
+          server_received_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )`
+      )
+      .run();
+    await this.db
+      .prepare(
+        'CREATE INDEX IF NOT EXISTS idx_scanning_sessions_updated ON scanning_sessions(updated_at DESC)'
+      )
+      .run();
+    PalletTrackDbService.scanningSessionsReadyDbs.add(this.db);
+  }
+
+  async listScanningSessions(limit = 1000): Promise<
+    Array<{
+      id: string;
+      deliveryId: string | null;
+      deliveryIds: string[];
+      groupId: string | null;
+      userId: string | null;
+      employeeName: string | null;
+      startedAt: string;
+      endedAt: string | null;
+      lastHeartbeatAt: string;
+      activeDurationMs: number;
+      intervals: Array<{ startMs: number; endMs: number }>;
+      status: 'active' | 'paused' | 'completed' | 'interrupted';
+      syncStatus: 'synced';
+      clientClockOffsetMs: number;
+      serverReceivedAt: string;
+      updatedAt: string;
+    }>
+  > {
+    await this.ensureScanningSessionsTable();
+    const safeLimit = Math.max(1, Math.min(2000, Math.floor(limit) || 1000));
+    const { results } = await this.db
+      .prepare(
+        `SELECT id, delivery_id, delivery_ids_json, group_id, user_id, employee_name,
+                started_at, ended_at, last_heartbeat_at, active_duration_ms, intervals_json,
+                status, client_clock_offset_ms, server_received_at, updated_at
+         FROM scanning_sessions
+         ORDER BY updated_at DESC
+         LIMIT ?`
+      )
+      .bind(safeLimit)
+      .all<Record<string, unknown>>();
+
+    return (results || []).map((row) => {
+      let intervals: Array<{ startMs: number; endMs: number }> = [];
+      let deliveryIds: string[] = [];
+      try {
+        const parsed = JSON.parse(String(row.intervals_json || '[]'));
+        if (Array.isArray(parsed)) {
+          intervals = parsed.filter(
+            (iv: any) =>
+              iv &&
+              typeof iv.startMs === 'number' &&
+              typeof iv.endMs === 'number' &&
+              iv.endMs > iv.startMs
+          );
+        }
+      } catch {
+        intervals = [];
+      }
+      try {
+        const parsedIds = JSON.parse(String(row.delivery_ids_json || '[]'));
+        if (Array.isArray(parsedIds)) {
+          deliveryIds = parsedIds.filter((id: unknown) => typeof id === 'string');
+        }
+      } catch {
+        deliveryIds = [];
+      }
+      const deliveryId = typeof row.delivery_id === 'string' ? row.delivery_id : null;
+      if (deliveryId && !deliveryIds.includes(deliveryId)) {
+        deliveryIds.unshift(deliveryId);
+      }
+
+      const rawStatus = String(row.status || 'completed');
+      const status =
+        rawStatus === 'active' ||
+        rawStatus === 'paused' ||
+        rawStatus === 'completed' ||
+        rawStatus === 'interrupted'
+          ? rawStatus
+          : 'completed';
+
+      return {
+        id: String(row.id),
+        deliveryId,
+        deliveryIds,
+        groupId: typeof row.group_id === 'string' ? row.group_id : null,
+        userId: typeof row.user_id === 'string' ? row.user_id : null,
+        employeeName: typeof row.employee_name === 'string' ? row.employee_name : null,
+        startedAt: String(row.started_at),
+        endedAt: typeof row.ended_at === 'string' ? row.ended_at : null,
+        lastHeartbeatAt: String(row.last_heartbeat_at || row.updated_at || row.started_at),
+        activeDurationMs: Math.max(0, Number(row.active_duration_ms) || 0),
+        intervals,
+        status,
+        syncStatus: 'synced' as const,
+        clientClockOffsetMs: Number(row.client_clock_offset_ms) || 0,
+        serverReceivedAt: String(row.server_received_at || row.updated_at),
+        updatedAt: String(row.updated_at),
+      };
+    });
+  }
+
+  async syncScanningSessions(
+    rawSessions: unknown[],
+    actor: AuthenticatedUser
+  ): Promise<{ syncedIds: string[]; serverTimestamp: string }> {
+    await this.ensureScanningSessionsTable();
+    const serverTimestamp = new Date().toISOString();
+    const syncedIds: string[] = [];
+
+    const batch = Array.isArray(rawSessions) ? rawSessions.slice(0, 100) : [];
+    const allowedStatuses = new Set(['active', 'paused', 'completed', 'interrupted']);
+
+    for (const item of batch) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const id = typeof rec.id === 'string' ? rec.id.trim().slice(0, 120) : '';
+      if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) continue;
+
+      const rawIntervals = Array.isArray(rec.intervals) ? rec.intervals.slice(0, 500) : [];
+      const cleanedIntervals: Array<{ startMs: number; endMs: number }> = [];
+      for (const iv of rawIntervals) {
+        if (!iv || typeof iv !== 'object') continue;
+        const startMs = Math.floor(Number((iv as any).startMs));
+        const endMs = Math.floor(Number((iv as any).endMs));
+        if (
+          Number.isFinite(startMs) &&
+          Number.isFinite(endMs) &&
+          startMs > 0 &&
+          endMs > startMs &&
+          endMs - startMs <= 24 * 60 * 60 * 1000
+        ) {
+          cleanedIntervals.push({ startMs, endMs });
+        }
+      }
+      if (cleanedIntervals.length === 0) continue;
+
+      // Sort & merge overlapping intervals server-side as well
+      cleanedIntervals.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+      const mergedIntervals: Array<{ startMs: number; endMs: number }> = [cleanedIntervals[0]];
+      for (let i = 1; i < cleanedIntervals.length; i++) {
+        const next = cleanedIntervals[i];
+        const prev = mergedIntervals[mergedIntervals.length - 1];
+        if (next.startMs <= prev.endMs) {
+          prev.endMs = Math.max(prev.endMs, next.endMs);
+        } else {
+          mergedIntervals.push(next);
+        }
+      }
+
+      const activeDurationMs = mergedIntervals.reduce((acc, iv) => acc + (iv.endMs - iv.startMs), 0);
+      const deliveryId =
+        typeof rec.deliveryId === 'string' && rec.deliveryId.trim()
+          ? rec.deliveryId.trim().slice(0, 120)
+          : null;
+      const deliveryIdsSet = new Set<string>();
+      if (deliveryId) deliveryIdsSet.add(deliveryId);
+      if (Array.isArray(rec.deliveryIds)) {
+        for (const dId of rec.deliveryIds.slice(0, 50)) {
+          if (typeof dId === 'string' && dId.trim()) {
+            deliveryIdsSet.add(dId.trim().slice(0, 120));
+          }
+        }
+      }
+      const groupId =
+        typeof rec.groupId === 'string' && rec.groupId.trim()
+          ? rec.groupId.trim().slice(0, 120)
+          : null;
+
+      const startedAt =
+        typeof rec.startedAt === 'string' && Number.isFinite(Date.parse(rec.startedAt))
+          ? rec.startedAt
+          : new Date(mergedIntervals[0].startMs).toISOString();
+      const endedAt =
+        typeof rec.endedAt === 'string' && Number.isFinite(Date.parse(rec.endedAt))
+          ? rec.endedAt
+          : null;
+      const lastHeartbeatAt =
+        typeof rec.lastHeartbeatAt === 'string' && Number.isFinite(Date.parse(rec.lastHeartbeatAt))
+          ? rec.lastHeartbeatAt
+          : serverTimestamp;
+      const updatedAt =
+        typeof rec.updatedAt === 'string' && Number.isFinite(Date.parse(rec.updatedAt))
+          ? rec.updatedAt
+          : serverTimestamp;
+      const status =
+        typeof rec.status === 'string' && allowedStatuses.has(rec.status)
+          ? rec.status
+          : 'completed';
+      const clientClockOffsetMs = Number.isFinite(Number(rec.clientClockOffsetMs))
+        ? Math.round(Number(rec.clientClockOffsetMs))
+        : 0;
+
+      // Merge with existing record if already synced previously so intervals are never lost
+      const existing = await this.db
+        .prepare('SELECT intervals_json, delivery_ids_json FROM scanning_sessions WHERE id = ?')
+        .bind(id)
+        .first<{ intervals_json?: string; delivery_ids_json?: string }>();
+
+      let finalIntervals = mergedIntervals;
+      if (existing?.intervals_json) {
+        try {
+          const prevParsed = JSON.parse(existing.intervals_json);
+          if (Array.isArray(prevParsed) && prevParsed.length > 0) {
+            const combined = [...prevParsed, ...mergedIntervals]
+              .filter(
+                (iv: any) =>
+                  iv &&
+                  typeof iv.startMs === 'number' &&
+                  typeof iv.endMs === 'number' &&
+                  iv.endMs > iv.startMs
+              )
+              .sort((a: any, b: any) => a.startMs - b.startMs || a.endMs - b.endMs);
+            const union: Array<{ startMs: number; endMs: number }> = [];
+            for (const iv of combined) {
+              if (union.length === 0 || iv.startMs > union[union.length - 1].endMs) {
+                union.push({ startMs: iv.startMs, endMs: iv.endMs });
+              } else {
+                union[union.length - 1].endMs = Math.max(union[union.length - 1].endMs, iv.endMs);
+              }
+            }
+            if (union.length > 0) {
+              finalIntervals = union;
+            }
+          }
+        } catch {
+          // Keep mergedIntervals
+        }
+      }
+
+      if (existing?.delivery_ids_json) {
+        try {
+          const prevIds = JSON.parse(existing.delivery_ids_json);
+          if (Array.isArray(prevIds)) {
+            for (const pid of prevIds) {
+              if (typeof pid === 'string' && pid.trim()) deliveryIdsSet.add(pid.trim());
+            }
+          }
+        } catch {
+          // Ignore
+        }
+      }
+
+      const finalDurationMs = finalIntervals.reduce((acc, iv) => acc + (iv.endMs - iv.startMs), 0);
+
+      await this.db
+        .prepare(
+          `INSERT INTO scanning_sessions (
+            id, delivery_id, delivery_ids_json, group_id, user_id, employee_name,
+            started_at, ended_at, last_heartbeat_at, active_duration_ms, intervals_json,
+            status, client_clock_offset_ms, server_received_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            delivery_id = COALESCE(excluded.delivery_id, scanning_sessions.delivery_id),
+            delivery_ids_json = excluded.delivery_ids_json,
+            group_id = COALESCE(excluded.group_id, scanning_sessions.group_id),
+            ended_at = COALESCE(excluded.ended_at, scanning_sessions.ended_at),
+            last_heartbeat_at = excluded.last_heartbeat_at,
+            active_duration_ms = excluded.active_duration_ms,
+            intervals_json = excluded.intervals_json,
+            status = excluded.status,
+            server_received_at = excluded.server_received_at,
+            updated_at = excluded.updated_at`
+        )
+        .bind(
+          id,
+          deliveryId,
+          JSON.stringify(Array.from(deliveryIdsSet)),
+          groupId,
+          actor.id,
+          actor.employeeName,
+          startedAt,
+          endedAt,
+          lastHeartbeatAt,
+          finalDurationMs,
+          JSON.stringify(finalIntervals),
+          status,
+          clientClockOffsetMs,
+          serverTimestamp,
+          updatedAt
+        )
+        .run();
+
+      syncedIds.push(id);
+    }
+
+    return { syncedIds, serverTimestamp };
+  }
 }
+
 
 

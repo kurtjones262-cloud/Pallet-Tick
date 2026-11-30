@@ -63,6 +63,7 @@ app.use(async (req, res, next) => {
     req.path.startsWith('/api/users') ||
     req.path.startsWith('/api/auth') ||
     req.path.startsWith('/api/realtime') ||
+    req.path.startsWith('/api/scanning-sessions') ||
     req.path === '/api/health'
   ) {
     try {

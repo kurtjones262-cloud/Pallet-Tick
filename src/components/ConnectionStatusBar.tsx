@@ -30,7 +30,11 @@ interface LiveActivityNotice {
   timestamp: string;
 }
 
-export const ConnectionStatusBar: React.FC = () => {
+interface ConnectionStatusBarProps {
+  hidden?: boolean;
+}
+
+export const ConnectionStatusBar: React.FC<ConnectionStatusBarProps> = ({ hidden = false }) => {
   const [health, setHealth] = useState<BackendHealth>({ connected: true });
   const [isChecking, setIsChecking] = useState(false);
   const [retryDiagnostic, setRetryDiagnostic] = useState<string | null>(null);
@@ -179,6 +183,10 @@ export const ConnectionStatusBar: React.FC = () => {
       setIsChecking(false);
     }
   };
+
+  if (hidden) {
+    return null;
+  }
 
   if (!health.connected) {
     const diagnosticDetail = retryDiagnostic || health.error;

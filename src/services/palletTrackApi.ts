@@ -8,6 +8,13 @@ import {
   UserAccount,
   UserRole,
 } from '../types/delivery.ts';
+import {
+  ScanningSessionRecord,
+  getStoredScanningSessions,
+  saveStoredScanningSessions,
+  mergeServerScanningSessions,
+  updateServerClockOffset,
+} from '../utils/scanningTimeTracker.ts';
 
 export interface BackendHealth {
   connected: boolean;
@@ -190,6 +197,9 @@ export async function checkBackendConnection(maxAttempts = 2): Promise<BackendHe
             ? 'API endpoint returned HTML instead of JSON. Check Cloudflare Worker /api/* routing.'
             : 'Invalid JSON response from /api/health.';
         } else {
+          if (typeof data.timestamp === 'string') {
+            updateServerClockOffset(data.timestamp);
+          }
           const isConnected = Boolean(data.dbConnected !== false && data.status !== 'degraded');
           if (isConnected) {
             inMemoryLastSyncedAt = nowIso;
@@ -1192,6 +1202,120 @@ export async function apiScanGroupPart(
     message: body.message || 'Group scan committed.',
   };
 }
+
+// ==========================================
+// SCANNING TIME SESSIONS API (DASHBOARD ONLY)
+// ==========================================
+
+export async function apiFetchScanningSessions(): Promise<{
+  sessions: ScanningSessionRecord[];
+  serverTimestamp?: string;
+}> {
+  const url = resolveApiUrl('/api/scanning-sessions');
+  const res = await fetch(url, {
+    method: 'GET',
+    cache: 'no-store',
+    headers: getAuthHeaders({ Accept: 'application/json' }),
+  });
+
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(body?.error || `Failed to load scanning sessions (HTTP ${res.status})`);
+  }
+  if (typeof body?.serverTimestamp === 'string') {
+    updateServerClockOffset(body.serverTimestamp);
+  }
+  return {
+    sessions: Array.isArray(body?.sessions) ? body.sessions : [],
+    serverTimestamp: body?.serverTimestamp,
+  };
+}
+
+export async function apiSyncScanningSessions(
+  sessions: ScanningSessionRecord[]
+): Promise<{ syncedIds: string[]; serverTimestamp?: string }> {
+  if (!sessions || sessions.length === 0) {
+    return { syncedIds: [] };
+  }
+  const url = resolveApiUrl('/api/scanning-sessions/sync');
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: getAuthHeaders({
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    }),
+    body: JSON.stringify({ sessions }),
+  });
+
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(body?.error || `Failed to sync scanning sessions (HTTP ${res.status})`);
+  }
+  if (typeof body?.serverTimestamp === 'string') {
+    updateServerClockOffset(body.serverTimestamp);
+  }
+  return {
+    syncedIds: Array.isArray(body?.syncedIds) ? body.syncedIds : [],
+    serverTimestamp: body?.serverTimestamp,
+  };
+}
+
+let isSyncingScanningSessions = false;
+
+/**
+ * Bidirectional offline-safe sync of active scanning time sessions with central DB.
+ * Uploads pending offline sessions first, marks them synced, then pulls server sessions
+ * and merges without ever dropping unclosed or pending local sessions.
+ */
+export async function syncScanningSessionsWithCentralDb(
+  specificPending?: ScanningSessionRecord[]
+): Promise<ScanningSessionRecord[]> {
+  if (isSyncingScanningSessions || !getAuthToken()) {
+    return getStoredScanningSessions();
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return getStoredScanningSessions();
+  }
+  isSyncingScanningSessions = true;
+  try {
+    const localSessions = getStoredScanningSessions();
+    const pendingToUpload =
+      specificPending && specificPending.length > 0
+        ? specificPending.filter((s) => s.activeDurationMs > 0)
+        : localSessions.filter((s) => s.syncStatus !== 'synced' && s.activeDurationMs > 0);
+
+    if (pendingToUpload.length > 0) {
+      try {
+        const res = await apiSyncScanningSessions(pendingToUpload);
+        if (res.syncedIds.length > 0) {
+          const syncedSet = new Set(res.syncedIds);
+          const refreshed = getStoredScanningSessions().map((s) =>
+            syncedSet.has(s.id) && s.status !== 'active'
+              ? {
+                  ...s,
+                  syncStatus: 'synced' as const,
+                  serverReceivedAt: res.serverTimestamp || s.serverReceivedAt || new Date().toISOString(),
+                }
+              : s
+          );
+          saveStoredScanningSessions(refreshed);
+        }
+      } catch {
+        // Keep pending locally for retry on next reconnect
+      }
+    }
+
+    try {
+      const fetched = await apiFetchScanningSessions();
+      return mergeServerScanningSessions(fetched.sessions);
+    } catch {
+      return getStoredScanningSessions();
+    }
+  } finally {
+    isSyncingScanningSessions = false;
+  }
+}
+
 
 
 

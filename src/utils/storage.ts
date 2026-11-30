@@ -33,6 +33,7 @@ import {
   getStoredUser,
   checkBackendConnection,
   isBackendOnline,
+  syncScanningSessionsWithCentralDb,
 } from '../services/palletTrackApi';
 import { realtimeClient, ClientRealtimeEvent } from '../services/realtimeSync';
 import { isIgnoredNonPartQrPayload } from './ignoredQrCodes';
@@ -447,6 +448,12 @@ export async function reconnectAndSyncWithCentralDb(): Promise<{
     await processPendingDocketUploads();
   } catch (e) {
     console.warn('Offline docket upload queue sync notice:', e);
+  }
+
+  try {
+    await syncScanningSessionsWithCentralDb();
+  } catch (e) {
+    console.warn('Scanning session sync notice:', e);
   }
 
   return {

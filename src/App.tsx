@@ -49,8 +49,10 @@ import {
   getAuthToken,
   setAuthToken,
   setStoredUser,
+  syncScanningSessionsWithCentralDb,
 } from './services/palletTrackApi';
 import { realtimeClient } from './services/realtimeSync';
+import { recoverInterruptedSessions } from './utils/scanningTimeTracker';
 import {
   getStoredTheme,
   getStoredThemeMode,
@@ -212,12 +214,14 @@ export function App() {
 
   useEffect(() => {
     initAppWorkspace();
+    recoverInterruptedSessions();
 
     if (currentUser) {
       // Background sync with central Cloudflare D1 database
       syncDeliveriesFromCentralDatabase()
         .then(() => reloadDelivery())
         .catch(console.warn);
+      syncScanningSessionsWithCentralDb().catch(() => {});
       refreshGroups().catch(() => {});
 
       // Start live multi-user WebSocket synchronisation
@@ -478,8 +482,8 @@ export function App() {
         />
       )}
 
-      {/* Database Connection Warning Status Bar */}
-      <ConnectionStatusBar />
+      {/* Database Connection Warning Status Bar (hidden on Dashboard to avoid duplicate indicators) */}
+      <ConnectionStatusBar hidden={activeTab === 'dashboard'} />
 
       {/* Top Bar & Fixed Bottom Navigation (hidden when confirming scan) */}
       {!isConfirmingScan && (
@@ -502,23 +506,11 @@ export function App() {
       <main className="flex-1 min-h-0 flex flex-col">
         {activeTab === 'dashboard' && (
           <DeliveryDashboard
-            delivery={activeDelivery}
-            onUpdateDelivery={handleUpdateDelivery}
-            onOpenUnexpectedModal={() => setIsUnexpectedOpen(true)}
-            onOpenTestSheet={() => setIsTestSheetOpen(true)}
-            onNavigateToChecklist={(pallet) => {
-              setChecklistPalletFilter(pallet || 'all');
-              setActiveTab('checklist');
-            }}
+            deliveries={deliveries}
             onNavigateToOrders={() => setActiveTab('orders')}
             onNavigateToGroups={() => setActiveTab('groups')}
             onNavigateToReports={() => setActiveTab('reports')}
-            groupsCount={groups.length}
-            onOpenNewDelivery={() => setIsNewDeliveryOpen(true)}
-            onOpenDeliveriesList={() => setIsDeliveriesListOpen(true)}
             onOpenSettings={() => setIsSettingsOpen(true)}
-            onOpenUserManagement={() => setIsUserManagementOpen(true)}
-            onLogout={handleLogout}
             currentUser={currentUser}
           />
         )}

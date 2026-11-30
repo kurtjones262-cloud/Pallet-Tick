@@ -511,6 +511,7 @@ export function App() {
             onNavigateToGroups={() => setActiveTab('groups')}
             onNavigateToReports={() => setActiveTab('reports')}
             onOpenSettings={() => setIsSettingsOpen(true)}
+            onLogout={handleLogout}
             currentUser={currentUser}
           />
         )}

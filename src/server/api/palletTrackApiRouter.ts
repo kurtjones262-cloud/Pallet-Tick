@@ -127,6 +127,21 @@ export async function handlePalletTrackApiRequest(
       ? String(process.env.INITIAL_SETUP_SECRET).trim()
       : '');
 
+  // Server-controlled per-business scope (never accepted from untrusted client query parameters)
+  const configuredBusinessId =
+    (env && typeof env === 'object' && 'BUSINESS_ID' in env
+      ? String(env.BUSINESS_ID ?? '').trim()
+      : typeof process !== 'undefined' && process.env?.BUSINESS_ID
+      ? String(process.env.BUSINESS_ID).trim()
+      : '');
+
+  const configuredBusinessName =
+    (env && typeof env === 'object' && 'BUSINESS_NAME' in env
+      ? String(env.BUSINESS_NAME ?? '').trim()
+      : typeof process !== 'undefined' && process.env?.BUSINESS_NAME
+      ? String(process.env.BUSINESS_NAME).trim()
+      : '');
+
   try {
     // Ensure D1 schema and migrations are ready before any API query
     await service.ensureSchemaReady();
@@ -178,6 +193,19 @@ export async function handlePalletTrackApiRequest(
     if (path === '/api/auth/provision-status' && method === 'GET') {
       const status = await service.getProvisionStatus();
       return jsonResponse(status);
+    }
+
+    // GET /api/auth/login-directory (Active non-super-admin names scoped strictly to this business)
+    if (path === '/api/auth/login-directory' && method === 'GET') {
+      const users = await service.listLoginDirectory(configuredBusinessId || null);
+      return jsonResponse(
+        {
+          users,
+          businessName: configuredBusinessName || null,
+        },
+        200,
+        { 'Cache-Control': 'no-store' }
+      );
     }
 
     // POST /api/auth/setup-admin (One-time initial Super Admin provisioning)
@@ -239,7 +267,13 @@ export async function handlePalletTrackApiRequest(
       }
 
       try {
-        const result = await service.loginWithPin(employeeCode, pin, userAgent, ipAddress);
+        const result = await service.loginWithPin(
+          employeeCode,
+          pin,
+          userAgent,
+          ipAddress,
+          configuredBusinessId || null
+        );
         return jsonResponse(
           {
             success: true,
@@ -349,7 +383,7 @@ export async function handlePalletTrackApiRequest(
 
       // GET /api/users - List all users
       if (path === '/api/users' && method === 'GET') {
-        const users = await service.listUsers();
+        const users = await service.listUsers(configuredBusinessId || null);
         return jsonResponse(users);
       }
 
@@ -357,7 +391,7 @@ export async function handlePalletTrackApiRequest(
       if (path === '/api/users' && method === 'POST') {
         const body: any = await request.json().catch(() => ({}));
         try {
-          const created = await service.createUser(body, currentUser);
+          const created = await service.createUser(body, currentUser, configuredBusinessId || null);
           return jsonResponse(created, 201);
         } catch (err: any) {
           const isForbidden = String(err?.message || '').startsWith('Forbidden:');

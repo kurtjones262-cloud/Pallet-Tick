@@ -2736,7 +2736,7 @@ export class PalletTrackDbService {
       await this.db
         .prepare(
           `SELECT
-            (SELECT COUNT(*) FROM (SELECT id, employee_code, role, active FROM users LIMIT 1)) +
+            (SELECT COUNT(*) FROM (SELECT id, employee_code, role, active, business_id FROM users LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT id FROM sessions LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT id, revision, manually_edited, original_ocr_values, last_edited_by, last_edited_at, version, last_scanned_by_id, last_scanned_by_name FROM delivery_parts LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT id, version, needs_review, review_reason FROM deliveries LIMIT 1)) +
@@ -2770,6 +2770,7 @@ export class PalletTrackDbService {
         failed_login_attempts INTEGER NOT NULL DEFAULT 0,
         locked_until TEXT,
         last_login_at TEXT,
+        business_id TEXT,
         created_by TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -2947,6 +2948,7 @@ export class PalletTrackDbService {
         { table: 'users', col: 'last_login_at', sql: 'ALTER TABLE users ADD COLUMN last_login_at TEXT' },
         { table: 'users', col: 'failed_login_attempts', sql: 'ALTER TABLE users ADD COLUMN failed_login_attempts INTEGER NOT NULL DEFAULT 0' },
         { table: 'users', col: 'locked_until', sql: 'ALTER TABLE users ADD COLUMN locked_until TEXT' },
+        { table: 'users', col: 'business_id', sql: 'ALTER TABLE users ADD COLUMN business_id TEXT' },
         { table: 'users', col: 'created_by', sql: 'ALTER TABLE users ADD COLUMN created_by TEXT' },
         { table: 'scan_events', col: 'employee_name', sql: 'ALTER TABLE scan_events ADD COLUMN employee_name TEXT' },
         { table: 'scan_events', col: 'employee_role', sql: 'ALTER TABLE scan_events ADD COLUMN employee_role TEXT' },
@@ -3250,12 +3252,14 @@ export class PalletTrackDbService {
     employeeCode: string,
     pin: string,
     userAgent?: string,
-    ipAddress?: string
+    ipAddress?: string,
+    businessId?: string | null
   ) {
     await this.ensureSchemaReady();
 
     const code = (employeeCode || '').trim().toUpperCase();
     const cleanPin = (pin || '').trim();
+    const cleanBusinessId = (businessId || '').trim();
 
     if (!code || !/^\d{4}$/.test(cleanPin)) {
       throw new Error('Invalid employee identifier or PIN');
@@ -3268,6 +3272,17 @@ export class PalletTrackDbService {
 
     if (!user) {
       // Run dummy hash to prevent timing attacks
+      await hashPin('0000', '00'.repeat(16));
+      throw new Error('Invalid employee identifier or PIN');
+    }
+
+    // Enforce per-business isolation for non-super-admin accounts when BUSINESS_ID is configured
+    const normalizedUserRole = this.normalizeRole(user.role);
+    if (
+      cleanBusinessId &&
+      normalizedUserRole !== 'super_admin' &&
+      (user.business_id || '').trim() !== cleanBusinessId
+    ) {
       await hashPin('0000', '00'.repeat(16));
       throw new Error('Invalid employee identifier or PIN');
     }
@@ -3429,10 +3444,11 @@ export class PalletTrackDbService {
   /**
    * List all users (excluding hashes and salts) with activity stats
    */
-  async listUsers() {
+  async listUsers(businessId?: string | null) {
     await this.ensureSchemaReady();
 
-    const query = `
+    const cleanBusinessId = (businessId || '').trim();
+    const baseQuery = `
       SELECT u.id, u.employee_name, u.employee_code, u.role, u.active,
              u.failed_login_attempts, u.locked_until, u.last_login_at,
              u.created_by, u.created_at, u.updated_at,
@@ -3440,7 +3456,8 @@ export class PalletTrackDbService {
              MAX(s.timestamp) as last_scan_at
       FROM users u
       LEFT JOIN scan_events s ON u.id = s.user_id
-      WHERE u.employee_code IS NOT NULL OR u.pin_hash IS NOT NULL
+      WHERE (u.employee_code IS NOT NULL OR u.pin_hash IS NOT NULL)
+        ${cleanBusinessId ? "AND (LOWER(COALESCE(u.role, 'employee')) = 'super_admin' OR u.business_id = ?)" : ''}
       GROUP BY u.id
       ORDER BY
         CASE u.role
@@ -3451,7 +3468,10 @@ export class PalletTrackDbService {
         END ASC,
         u.employee_name ASC
     `;
-    const res = await this.db.prepare(query).all<any>();
+    const stmt = this.db.prepare(baseQuery);
+    const res = cleanBusinessId
+      ? await stmt.bind(cleanBusinessId).all<any>()
+      : await stmt.all<any>();
 
     return (res.results || []).map((u) => ({
       id: u.id,
@@ -3471,6 +3491,61 @@ export class PalletTrackDbService {
   }
 
   /**
+   * Public login dropdown directory for the current business.
+   * Returns ONLY active, provisioned user names belonging to this business,
+   * strictly excluding all super_admin accounts and any sensitive credential fields.
+   */
+  async listLoginDirectory(businessId?: string | null): Promise<
+    Array<{
+      id: string;
+      employeeName: string;
+      employeeCode: string;
+    }>
+  > {
+    await this.ensureSchemaReady();
+
+    const cleanBusinessId = (businessId || '').trim();
+    const baseWhere = `
+      active = 1
+      AND pin_hash IS NOT NULL
+      AND employee_code IS NOT NULL
+      AND TRIM(employee_code) != ''
+      AND id != ?
+      AND LOWER(COALESCE(role, 'employee')) != 'super_admin'
+    `;
+
+    const res = cleanBusinessId
+      ? await this.db
+          .prepare(
+            `SELECT id, employee_name, employee_code
+             FROM users
+             WHERE ${baseWhere}
+               AND business_id = ?
+             ORDER BY employee_name COLLATE NOCASE ASC, employee_code ASC`
+          )
+          .bind(PalletTrackDbService.SETUP_GUARD_ID, cleanBusinessId)
+          .all<{ id: string; employee_name: string; employee_code: string }>()
+      : await this.db
+          .prepare(
+            `SELECT id, employee_name, employee_code
+             FROM users
+             WHERE ${baseWhere}
+               AND (business_id IS NULL OR TRIM(business_id) = '')
+             ORDER BY employee_name COLLATE NOCASE ASC, employee_code ASC`
+          )
+          .bind(PalletTrackDbService.SETUP_GUARD_ID)
+          .all<{ id: string; employee_name: string; employee_code: string }>();
+
+    return (res.results || [])
+      .filter((row) => Boolean(row.employee_name && row.employee_code))
+      .map((row) => ({
+        id: row.id,
+        employeeName: String(row.employee_name).trim(),
+        employeeCode: String(row.employee_code).trim().toUpperCase(),
+      }));
+  }
+
+  /**
    * Create a new user account (Super Admin or Admin).
    * Supports creating unlimited Admin, Supervisor, and Employee accounts.
    * Only a Super Admin can create another Super Admin.
@@ -3482,7 +3557,8 @@ export class PalletTrackDbService {
       role: UserRole;
       pin: string;
     },
-    actor?: AuthenticatedUser
+    actor?: AuthenticatedUser,
+    businessId?: string | null
   ) {
     await this.ensureSchemaReady();
 
@@ -3530,15 +3606,17 @@ export class PalletTrackDbService {
     const now = new Date().toISOString();
     const userId = `usr_${role}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const createdBy = actor ? `${actor.employeeName} (${actor.employeeCode})` : 'SYSTEM';
+    const cleanBusinessId = (businessId || '').trim();
+    const assignedBusinessId = role === 'super_admin' ? null : cleanBusinessId || null;
 
     await this.db
       .prepare(
         `INSERT INTO users (
           id, employee_name, employee_code, pin_hash, pin_salt, role, active,
-          failed_login_attempts, locked_until, created_by, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 1, 0, null, ?, ?, ?)`
+          failed_login_attempts, locked_until, business_id, created_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 1, 0, null, ?, ?, ?, ?)`
       )
-      .bind(userId, name, code, hash, salt, role, createdBy, now, now)
+      .bind(userId, name, code, hash, salt, role, assignedBusinessId, createdBy, now, now)
       .run();
 
     return {

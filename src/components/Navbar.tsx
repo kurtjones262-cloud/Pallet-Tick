@@ -9,12 +9,8 @@ import {
   ChevronDown,
   Users,
   LogOut,
-  ShieldAlert,
-  Shield,
-  UserCheck,
-  HardHat,
 } from 'lucide-react';
-import { Delivery, UserAccount, UserRole } from '../types/delivery';
+import { Delivery, UserAccount } from '../types/delivery';
 import { BRANDING } from '../config/branding';
 import { PartTrackLogo } from './PartTrackLogo';
 
@@ -51,41 +47,6 @@ export const Navbar: React.FC<NavbarProps> = ({
   const received =
     (activeDelivery as any)?.stats?.receivedParts ??
     parts.filter((p) => p.status === 'received').length;
-
-  const renderRoleBadge = (role?: UserRole) => {
-    switch (role) {
-      case 'super_admin':
-        return (
-          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-mono font-bold uppercase bg-amber-950/90 border border-[#F59E0B]/40 text-[#F59E0B]">
-            <ShieldAlert className="w-2.5 h-2.5 text-[#F59E0B]" />
-            SUPER ADMIN
-          </span>
-        );
-      case 'admin':
-        return (
-          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-mono font-bold uppercase bg-purple-950/90 border border-[#A020F0]/50 text-[#C084FC]">
-            <Shield className="w-2.5 h-2.5 text-[#C084FC]" />
-            ADMIN
-          </span>
-        );
-      case 'supervisor':
-        return (
-          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-mono font-bold uppercase bg-sky-950/90 border border-[#078BFF]/40 text-[#38BDF8]">
-            <UserCheck className="w-2.5 h-2.5 text-[#078BFF]" />
-            SUPERVISOR
-          </span>
-        );
-      case 'employee':
-      case 'operator':
-      default:
-        return (
-          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-mono font-bold uppercase bg-emerald-950/90 border border-[#00D979]/40 text-[#00D979]">
-            <HardHat className="w-2.5 h-2.5 text-[#00D979]" />
-            OPERATOR
-          </span>
-        );
-    }
-  };
 
   return (
     <>
@@ -210,21 +171,23 @@ export const Navbar: React.FC<NavbarProps> = ({
               </button>
             )}
 
-            {/* Logged in Employee Info */}
+            {/* Logged-in User Name (Click to Log Out) */}
             {currentUser && (
-              <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)]">
-                <div className="flex flex-col text-left">
-                  <div className="flex items-center gap-1.5 leading-none">
-                    <span className="text-xs font-mono font-bold text-white truncate max-w-[85px] sm:max-w-[130px]">
-                      {currentUser.employeeName}
-                    </span>
-                    {renderRoleBadge(currentUser.role)}
-                  </div>
-                  <span className="text-[9px] font-mono text-[var(--pt-primary-light,#C084FC)] tracking-wider mt-0.5">
-                    {currentUser.employeeCode} · WH-01
-                  </span>
-                </div>
-              </div>
+              <button
+                type="button"
+                onClick={onLogout}
+                disabled={!onLogout}
+                className="h-9 px-2.5 sm:px-3 inline-flex items-center gap-1.5 rounded-xl bg-[var(--pt-bg-secondary,#101321)] hover:bg-red-950/40 active:bg-red-950/60 border border-[var(--pt-border,#29243D)] hover:border-[#EF4444]/40 text-white hover:text-[#FCA5A5] transition-colors cursor-pointer disabled:cursor-default max-w-[130px] sm:max-w-[180px] group"
+                aria-label={`Log out ${currentUser.employeeName}`}
+                title="Click to log out"
+              >
+                <span className="text-xs font-medium truncate">
+                  {currentUser.employeeName}
+                </span>
+                {onLogout && (
+                  <LogOut className="w-3.5 h-3.5 shrink-0 text-[var(--pt-text-secondary,#A3A8BD)] group-hover:text-[#EF4444] transition-colors" />
+                )}
+              </button>
             )}
 
             {/* Super Admin & Admin User Management Button */}
@@ -250,18 +213,6 @@ export const Navbar: React.FC<NavbarProps> = ({
             >
               <Settings className="w-4 h-4 stroke-[1.9]" />
             </button>
-
-            {/* Sign Out Button */}
-            {onLogout && (
-              <button
-                onClick={onLogout}
-                className="w-9 h-9 inline-flex items-center justify-center text-[var(--pt-text-secondary,#A3A8BD)] hover:text-[#EF4444] bg-[var(--pt-bg-secondary,#101321)] hover:bg-red-950/40 rounded-xl transition-colors cursor-pointer border border-[var(--pt-border,#29243D)] hover:border-[#EF4444]/40"
-                aria-label="Sign Out"
-                title="Sign Out Terminal"
-              >
-                <LogOut className="w-4 h-4 stroke-[1.9]" />
-              </button>
-            )}
           </div>
         </div>
       </header>

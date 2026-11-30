@@ -6,6 +6,7 @@ import {
   Truck,
   ScanBarcode,
   ShieldCheck,
+  LogOut,
 } from 'lucide-react';
 import { Delivery, UserAccount } from '../types/delivery';
 import { getStoredDeliveries, reconnectAndSyncWithCentralDb } from '../utils/storage';
@@ -37,6 +38,7 @@ interface DeliveryDashboardProps {
   onNavigateToGroups?: () => void;
   onNavigateToReports?: () => void;
   onOpenSettings?: () => void;
+  onLogout?: () => void;
   currentUser?: UserAccount | null;
 }
 
@@ -71,6 +73,7 @@ const TONE_TEXT_CLASS: Record<StatusTone, string> = {
 export const DeliveryDashboard: React.FC<DeliveryDashboardProps> = ({
   deliveries: propDeliveries,
   onOpenSettings,
+  onLogout,
   currentUser,
 }) => {
   const [storedDeliveries, setStoredDeliveries] = useState<Delivery[]>(() =>
@@ -337,11 +340,11 @@ export const DeliveryDashboard: React.FC<DeliveryDashboardProps> = ({
        * 1. COMPACT INDUSTRIAL HEADER
        * ===================================================================== */}
       <header className="sticky top-0 z-30 bg-[#0C0F12]/95 backdrop-blur-md border-b border-white/[0.06] pt-safe">
-        <div className="w-full max-w-5xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
-          {/* Brand Logo + Name + User Welcome */}
-          <div className="flex items-center gap-2.5 min-w-0">
+        <div className="w-full max-w-5xl mx-auto px-3.5 sm:px-6 h-14 flex items-center justify-between gap-2 sm:gap-3">
+          {/* Brand Logo + Name */}
+          <div className="flex items-center gap-2.5 min-w-0 shrink-0">
             <div
-              className="w-9 h-9 rounded-xl bg-[#15191E] border border-white/[0.08] flex items-center justify-center p-1.5 shrink-0"
+              className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-[#15191E] border border-white/[0.08] flex items-center justify-center p-1.5 shrink-0"
               style={
                 {
                   '--pt-primary': '#16A34A',
@@ -353,29 +356,42 @@ export const DeliveryDashboard: React.FC<DeliveryDashboardProps> = ({
             >
               <PartTrackGeometricIcon className="w-full h-full" />
             </div>
-            <div className="min-w-0">
-              <div className="text-[15px] font-bold tracking-tight text-[#F9FAFB] leading-tight">
-                Part<span className="text-[#00D979]">Track</span>
-              </div>
-              <p className="text-xs text-[#9CA3AF] truncate leading-tight mt-0.5">
-                Welcome, {userName}
-              </p>
+            <div className="text-[15px] font-bold tracking-tight text-[#F9FAFB] leading-tight">
+              Part<span className="text-[#00D979]">Track</span>
             </div>
           </div>
 
-          {/* Connection Indicator + Settings Shortcut */}
-          <div className="flex items-center gap-2.5 shrink-0">
+          {/* Connection Indicator + Clickable User Name (Log Out) + Settings Shortcut */}
+          <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
             <div
-              className="inline-flex items-center gap-1.5 text-xs font-medium pr-1"
+              className="inline-flex items-center gap-1.5 text-xs font-medium shrink-0"
               aria-label={`Connection status: ${headerConnection.label}`}
+              title={`Connection status: ${headerConnection.label}`}
             >
               <span
                 className={`w-2 h-2 rounded-full ${TONE_DOT_CLASS[headerConnection.tone]}`}
               />
-              <span className={TONE_TEXT_CLASS[headerConnection.tone]}>
+              <span className={`hidden sm:inline ${TONE_TEXT_CLASS[headerConnection.tone]}`}>
                 {headerConnection.label}
               </span>
             </div>
+
+            {onLogout ? (
+              <button
+                type="button"
+                onClick={onLogout}
+                className="h-9 px-2.5 sm:px-3 rounded-xl bg-[#15191E] hover:bg-red-950/40 active:bg-red-950/60 border border-white/[0.08] hover:border-[#EF4444]/40 text-[#F3F4F6] hover:text-[#FCA5A5] inline-flex items-center gap-1.5 transition-colors cursor-pointer min-w-0 max-w-[145px] sm:max-w-[200px] group"
+                aria-label={`Log out ${userName}`}
+                title="Click to log out"
+              >
+                <span className="text-xs font-medium truncate">{userName}</span>
+                <LogOut className="w-3.5 h-3.5 shrink-0 text-[#9CA3AF] group-hover:text-[#EF4444] transition-colors" />
+              </button>
+            ) : (
+              <span className="text-xs font-medium text-[#9CA3AF] truncate max-w-[140px]">
+                {userName}
+              </span>
+            )}
 
             {onOpenSettings && (
               <button

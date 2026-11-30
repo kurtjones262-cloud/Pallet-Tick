@@ -90,6 +90,7 @@ export class NodeSqliteD1Adapter implements D1Database {
       safeAddCol('users', 'last_login_at TEXT');
       safeAddCol('users', 'failed_login_attempts INTEGER NOT NULL DEFAULT 0');
       safeAddCol('users', 'locked_until TEXT');
+      safeAddCol('users', 'business_id TEXT');
       safeAddCol('users', 'created_by TEXT');
 
       safeAddCol('scan_events', 'employee_name TEXT');

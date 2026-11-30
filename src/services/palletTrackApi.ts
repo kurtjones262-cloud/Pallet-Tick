@@ -282,6 +282,92 @@ export async function apiCheckProvisionStatus(): Promise<{
   return data;
 }
 
+export interface LoginDirectoryUser {
+  id: string;
+  employeeName: string;
+  employeeCode: string;
+}
+
+export interface LoginDirectoryResponse {
+  users: LoginDirectoryUser[];
+  businessName: string | null;
+}
+
+function getLoginDirectoryCacheKey(): string {
+  const endpoint = resolveApiUrl('/api/auth/login-directory');
+  try {
+    const base = typeof window !== 'undefined' ? window.location.origin : 'http://localhost';
+    const parsed = new URL(endpoint, base);
+    return `parttrack_login_directory:${parsed.origin}`;
+  } catch {
+    return 'parttrack_login_directory:local';
+  }
+}
+
+export async function apiGetLoginDirectory(): Promise<LoginDirectoryResponse> {
+  const url = resolveApiUrl('/api/auth/login-directory');
+  const cacheKey = getLoginDirectoryCacheKey();
+
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      cache: 'no-store',
+      headers: { Accept: 'application/json' },
+    });
+
+    if (!res.ok) {
+      throw new Error(`Failed to fetch login directory (HTTP ${res.status})`);
+    }
+
+    const body = await res.json();
+    const rawUsers: unknown[] = Array.isArray(body?.users) ? body.users : [];
+    const users: LoginDirectoryUser[] = rawUsers
+      .filter(
+        (u: any): u is LoginDirectoryUser =>
+          Boolean(u && typeof u.employeeName === 'string' && typeof u.employeeCode === 'string')
+      )
+      .map((u) => ({
+        id: String(u.id || u.employeeCode),
+        employeeName: u.employeeName.trim(),
+        employeeCode: u.employeeCode.trim().toUpperCase(),
+      }))
+      .filter((u) => u.employeeName.length > 0 && u.employeeCode.length > 0);
+
+    const payload: LoginDirectoryResponse = {
+      users,
+      businessName: typeof body?.businessName === 'string' && body.businessName.trim()
+        ? body.businessName.trim()
+        : null,
+    };
+
+    try {
+      localStorage.setItem(cacheKey, JSON.stringify(payload));
+    } catch {
+      // ignore storage quota errors
+    }
+
+    markBackendSynced();
+    return payload;
+  } catch (err) {
+    // Offline fallback scoped strictly to this business's API origin
+    try {
+      const cached = localStorage.getItem(cacheKey);
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (parsed && Array.isArray(parsed.users)) {
+          return {
+            users: parsed.users,
+            businessName: typeof parsed.businessName === 'string' ? parsed.businessName : null,
+          };
+        }
+      }
+    } catch {
+      // ignore cache parse errors
+    }
+    throw err;
+  }
+}
+
 export async function apiSetupAdmin(data: {
   employeeName: string;
   employeeCode: string;

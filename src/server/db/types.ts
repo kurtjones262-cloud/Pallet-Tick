@@ -42,6 +42,7 @@ export interface UserRow {
   failed_login_attempts: number;
   locked_until: string | null;
   last_login_at: string | null;
+  business_id?: string | null;
   created_by?: string | null;
   created_at: string;
   updated_at: string;

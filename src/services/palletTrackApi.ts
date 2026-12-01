@@ -372,10 +372,24 @@ function getLoginDirectoryCacheKey(businessId?: string | null): string {
   }
 }
 
+function getRequestedBusinessFromUrl(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const val = (params.get('business') || params.get('businessId') || '').trim();
+    return val || null;
+  } catch {
+    return null;
+  }
+}
+
 export async function apiGetLoginDirectory(
   businessId?: string | null
 ): Promise<LoginDirectoryResponse> {
-  const targetBusinessId = businessId !== undefined ? businessId : getLastBusinessId();
+  const targetBusinessId =
+    businessId !== undefined
+      ? businessId
+      : getRequestedBusinessFromUrl() || getLastBusinessId();
   const query = targetBusinessId
     ? `?businessId=${encodeURIComponent(targetBusinessId)}`
     : '';
@@ -407,12 +421,22 @@ export async function apiGetLoginDirectory(
       }))
       .filter((u) => u.employeeName.length > 0 && u.employeeCode.length > 0);
 
+    const resolvedBizId =
+      typeof body?.businessId === 'string' && body.businessId.trim()
+        ? body.businessId.trim()
+        : targetBusinessId || null;
+
+    if (resolvedBizId) {
+      try {
+        localStorage.setItem(LAST_BUSINESS_KEY, resolvedBizId);
+      } catch {
+        // ignore
+      }
+    }
+
     const payload: LoginDirectoryResponse = {
       users,
-      businessId:
-        typeof body?.businessId === 'string' && body.businessId.trim()
-          ? body.businessId.trim()
-          : targetBusinessId || null,
+      businessId: resolvedBizId,
       businessName:
         typeof body?.businessName === 'string' && body.businessName.trim()
           ? body.businessName.trim()

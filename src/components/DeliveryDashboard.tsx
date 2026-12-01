@@ -10,11 +10,11 @@ import {
   Building2,
   ChevronDown,
   Check,
-  Users,
 } from 'lucide-react';
 import { Delivery, UserAccount } from '../types/delivery';
 import { getStoredDeliveries, reconnectAndSyncWithCentralDb } from '../utils/storage';
 import { PartTrackGeometricIcon } from './PartTrackLogo';
+import { BusinessAdminMenu } from './BusinessAdminMenu';
 import { realtimeClient, RealtimeClientState } from '../services/realtimeSync';
 import {
   subscribeToBackendHealth,
@@ -42,7 +42,9 @@ interface DeliveryDashboardProps {
   onNavigateToGroups?: () => void;
   onNavigateToReports?: () => void;
   onOpenSettings?: () => void;
-  onOpenUserManagement?: () => void;
+  onOpenUserManagement?: (initialTab?: 'employees' | 'invites') => void;
+  onOpenBusinessDetails?: () => void;
+  onOpenCreateBusiness?: () => void;
   onSwitchBusiness?: (businessId: string) => void | Promise<void>;
   onLogout?: () => void;
   currentUser?: UserAccount | null;
@@ -80,6 +82,8 @@ export const DeliveryDashboard: React.FC<DeliveryDashboardProps> = ({
   deliveries: propDeliveries,
   onOpenSettings,
   onOpenUserManagement,
+  onOpenBusinessDetails,
+  onOpenCreateBusiness,
   onSwitchBusiness,
   onLogout,
   currentUser,
@@ -361,11 +365,6 @@ export const DeliveryDashboard: React.FC<DeliveryDashboardProps> = ({
   const activeBusinessName = currentUser?.activeBusinessName?.trim() || null;
   const userBusinesses = currentUser?.businesses || [];
   const canSwitchBusinesses = userBusinesses.length > 1 && Boolean(onSwitchBusiness);
-  const canManageStaff =
-    currentUser?.role === 'super_admin' ||
-    currentUser?.role === 'business_owner' ||
-    currentUser?.role === 'admin' ||
-    currentUser?.role === 'supervisor';
 
   return (
     <div className="flex-1 w-full bg-[#0C0F12] text-[#F3F4F6] flex flex-col pb-22 overflow-x-hidden">
@@ -482,23 +481,16 @@ export const DeliveryDashboard: React.FC<DeliveryDashboardProps> = ({
               </span>
             )}
 
-            {canManageStaff && onOpenUserManagement && (
-              <button
-                type="button"
-                onClick={onOpenUserManagement}
-                aria-label="Manage staff, roles, PINs and lockouts"
-                title={
-                  currentUser?.role === 'supervisor'
-                    ? 'Staff Directory & PIN Lockouts'
-                    : 'Manage Employees, Roles, PINs & Lockouts'
-                }
-                className="min-h-[44px] h-11 px-2.5 sm:px-3 rounded-xl bg-[#15191E] hover:bg-[#10241A] active:scale-[0.97] border border-[#00D979]/30 hover:border-[#00D979]/60 text-[#00D979] inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer shrink-0"
-              >
-                <Users className="w-4 h-4 shrink-0" />
-                <span className="text-xs font-semibold hidden sm:inline">
-                  {currentUser?.role === 'supervisor' ? 'Staff' : 'Team'}
-                </span>
-              </button>
+            {onOpenUserManagement && onOpenBusinessDetails && (
+              <BusinessAdminMenu
+                currentUser={currentUser}
+                onOpenUserManagement={onOpenUserManagement}
+                onOpenBusinessDetails={onOpenBusinessDetails}
+                onOpenCreateBusiness={onOpenCreateBusiness}
+                onOpenSettings={onOpenSettings}
+                onSwitchBusiness={onSwitchBusiness}
+                variant="dashboard"
+              />
             )}
 
             {onOpenSettings && (

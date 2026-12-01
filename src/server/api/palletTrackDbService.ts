@@ -3767,10 +3767,51 @@ export class PalletTrackDbService {
       throw new Error(`Business not found: ${bizId}`);
     }
 
-    const countRow = await this.db
-      .prepare('SELECT COUNT(*) as count FROM business_memberships WHERE business_id = ? AND active = 1')
-      .bind(bizId)
-      .first<{ count: number }>();
+    const nowIso = new Date().toISOString();
+    const [countRow, deliveryRow, lockedRow, pendingInvitesRow] = await Promise.all([
+      this.db
+        .prepare('SELECT COUNT(*) as count FROM business_memberships WHERE business_id = ? AND active = 1')
+        .bind(bizId)
+        .first<{ count: number }>(),
+      this.db
+        .prepare('SELECT COUNT(*) as count FROM deliveries WHERE business_id = ?')
+        .bind(bizId)
+        .first<{ count: number }>(),
+      this.db
+        .prepare(
+          `SELECT COUNT(*) as count
+           FROM business_memberships bm
+           JOIN users u ON bm.user_id = u.id
+           WHERE bm.business_id = ? AND bm.active = 1 AND u.locked_until IS NOT NULL AND u.locked_until > ?`
+        )
+        .bind(bizId, nowIso)
+        .first<{ count: number }>(),
+      this.db
+        .prepare("SELECT COUNT(*) as count FROM business_invites WHERE business_id = ? AND status = 'pending'")
+        .bind(bizId)
+        .first<{ count: number }>(),
+    ]);
+
+    let ownerRow: { employee_name: string; employee_code: string } | null = null;
+    if (biz.owner_user_id) {
+      ownerRow = await this.db
+        .prepare('SELECT employee_name, employee_code FROM users WHERE id = ?')
+        .bind(biz.owner_user_id)
+        .first<{ employee_name: string; employee_code: string }>();
+    }
+    if (!ownerRow) {
+      ownerRow = await this.db
+        .prepare(
+          `SELECT u.employee_name, u.employee_code
+           FROM business_memberships bm
+           JOIN users u ON bm.user_id = u.id
+           WHERE bm.business_id = ? AND bm.role = 'business_owner' AND bm.active = 1
+           ORDER BY bm.joined_at ASC
+           LIMIT 1`
+        )
+        .bind(bizId)
+        .first<{ employee_name: string; employee_code: string }>();
+    }
 
     const parsedSettings = this.parseBusinessSettings(biz.settings_json);
     return {
@@ -3786,8 +3827,13 @@ export class PalletTrackDbService {
       siteCode: parsedSettings.siteCode || null,
       settings: parsedSettings,
       ownerUserId: biz.owner_user_id || null,
+      ownerName: ownerRow?.employee_name || null,
+      ownerEmployeeCode: ownerRow?.employee_code || null,
       active: Boolean(biz.active),
       memberCount: Number(countRow?.count || 0),
+      deliveryCount: Number(deliveryRow?.count || 0),
+      lockedMembersCount: Number(lockedRow?.count || 0),
+      pendingInvitesCount: Number(pendingInvitesRow?.count || 0),
       createdAt: biz.created_at,
       updatedAt: biz.updated_at,
     };
@@ -4822,8 +4868,8 @@ export class PalletTrackDbService {
     }
 
     const biz = await this.db
-      .prepare('SELECT id, name FROM businesses WHERE id = ? AND active = 1')
-      .bind(targetBusinessId)
+      .prepare('SELECT id, name FROM businesses WHERE (id = ? OR LOWER(slug) = LOWER(?)) AND active = 1')
+      .bind(targetBusinessId, targetBusinessId)
       .first<{ id: string; name: string }>();
 
     if (!biz) {

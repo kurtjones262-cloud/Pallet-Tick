@@ -204,9 +204,13 @@ export async function handlePalletTrackApiRequest(
       return jsonResponse(status);
     }
 
-    // GET /api/auth/login-directory?businessId=...
+    // GET /api/auth/login-directory?businessId=... or ?business=...
     if (path === '/api/auth/login-directory' && method === 'GET') {
-      const requestedBizId = (url.searchParams.get('businessId') || '').trim();
+      const requestedBizId = (
+        url.searchParams.get('businessId') ||
+        url.searchParams.get('business') ||
+        ''
+      ).trim();
       const targetBizId = requestedBizId || configuredBusinessId || null;
       const directory = await service.listLoginDirectory(targetBizId);
       return jsonResponse(

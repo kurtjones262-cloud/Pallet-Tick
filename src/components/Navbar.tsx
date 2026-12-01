@@ -7,7 +7,6 @@ import {
   BarChart3,
   Settings,
   ChevronDown,
-  Users,
   LogOut,
   Building2,
   Check,
@@ -15,6 +14,7 @@ import {
 import { Delivery, UserAccount } from '../types/delivery';
 import { BRANDING } from '../config/branding';
 import { PartTrackLogo } from './PartTrackLogo';
+import { BusinessAdminMenu } from './BusinessAdminMenu';
 
 export type NavTabId = 'dashboard' | 'orders' | 'groups' | 'reports' | 'checklist' | 'scanner';
 
@@ -28,7 +28,9 @@ interface NavbarProps {
   onOpenTestSheet?: () => void;
   onOpenSettings: () => void;
   currentUser?: UserAccount | null;
-  onOpenUserManagement?: () => void;
+  onOpenUserManagement?: (initialTab?: 'employees' | 'invites') => void;
+  onOpenBusinessDetails?: () => void;
+  onOpenCreateBusiness?: () => void;
   onSwitchBusiness?: (businessId: string) => void | Promise<void>;
   onLogout?: () => void;
 }
@@ -42,6 +44,8 @@ export const Navbar: React.FC<NavbarProps> = ({
   onOpenSettings,
   currentUser,
   onOpenUserManagement,
+  onOpenBusinessDetails,
+  onOpenCreateBusiness,
   onSwitchBusiness,
   onLogout,
 }) => {
@@ -64,11 +68,6 @@ export const Navbar: React.FC<NavbarProps> = ({
 
   const businesses = currentUser?.businesses || [];
   const canSwitchBusinesses = businesses.length > 1 && Boolean(onSwitchBusiness);
-  const canOpenUsers =
-    currentUser?.role === 'super_admin' ||
-    currentUser?.role === 'business_owner' ||
-    currentUser?.role === 'admin' ||
-    currentUser?.role === 'supervisor';
   const parts = activeDelivery?.parts || [];
 
   const total = (activeDelivery as any)?.stats?.totalParts ?? parts.length;
@@ -276,24 +275,18 @@ export const Navbar: React.FC<NavbarProps> = ({
               </button>
             )}
 
-            {/* Super Admin, Business Owner, Admin & Supervisor User / Lockout Management Button */}
-            {canOpenUsers && onOpenUserManagement && (
-                <button
-                  onClick={onOpenUserManagement}
-                  className="h-9 px-2.5 inline-flex items-center gap-1.5 text-[var(--pt-primary-light,#C084FC)] hover:text-white bg-[var(--pt-bg-secondary,#101321)] hover:bg-[var(--pt-card,#15182A)] border border-[var(--pt-border,#29243D)] rounded-xl transition-colors cursor-pointer text-xs font-mono font-bold"
-                  aria-label="User Management"
-                  title={
-                    currentUser?.role === 'supervisor'
-                      ? 'Staff Directory & PIN Lockout Removal'
-                      : 'Employee & Admin Accounts (RBAC)'
-                  }
-                >
-                  <Users className="w-3.5 h-3.5 text-[var(--pt-primary-light,#C084FC)]" />
-                  <span className="hidden sm:inline">
-                    {currentUser?.role === 'supervisor' ? 'Staff' : 'Users'}
-                  </span>
-                </button>
-              )}
+            {/* Business Owner / Admin / Super Admin Menu (and Supervisor Staff button) */}
+            {onOpenUserManagement && onOpenBusinessDetails && (
+              <BusinessAdminMenu
+                currentUser={currentUser}
+                onOpenUserManagement={onOpenUserManagement}
+                onOpenBusinessDetails={onOpenBusinessDetails}
+                onOpenCreateBusiness={onOpenCreateBusiness}
+                onOpenSettings={onOpenSettings}
+                onSwitchBusiness={onSwitchBusiness}
+                variant="navbar"
+              />
+            )}
 
             {/* Settings Button */}
             <button

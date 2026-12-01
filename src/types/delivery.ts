@@ -267,6 +267,8 @@ export interface BusinessProfile {
   siteName?: string | null;
   siteCode?: string | null;
   ownerUserId?: string | null;
+  ownerName?: string | null;
+  ownerEmployeeCode?: string | null;
   settings: BusinessSettings;
   active: boolean;
   createdBy?: string | null;
@@ -274,6 +276,8 @@ export interface BusinessProfile {
   updatedAt: string;
   memberCount?: number;
   deliveryCount?: number;
+  lockedMembersCount?: number;
+  pendingInvitesCount?: number;
 }
 
 export interface BusinessInvite {

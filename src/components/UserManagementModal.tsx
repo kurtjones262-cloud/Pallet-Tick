@@ -49,6 +49,8 @@ interface UserManagementModalProps {
   isOpen: boolean;
   onClose: () => void;
   currentUser: UserAccount;
+  initialTab?: 'employees' | 'invites';
+  onOpenBusinessDetails?: () => void;
 }
 
 function getLockoutRemainingMinutes(lockedUntil?: string | null): number {
@@ -73,8 +75,10 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
   isOpen,
   onClose,
   currentUser,
+  initialTab = 'employees',
+  onOpenBusinessDetails,
 }) => {
-  const [activeSubTab, setActiveSubTab] = useState<'employees' | 'invites'>('employees');
+  const [activeSubTab, setActiveSubTab] = useState<'employees' | 'invites'>(initialTab);
   const [users, setUsers] = useState<UserAccount[]>([]);
   const [invites, setInvites] = useState<BusinessInvite[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
@@ -144,10 +148,10 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
 
   useEffect(() => {
     if (isOpen) {
-      setActiveSubTab('employees');
+      setActiveSubTab(canManageAccounts ? initialTab : 'employees');
       loadData();
     }
-  }, [isOpen, loadData]);
+  }, [isOpen, initialTab, canManageAccounts, loadData]);
 
   const lockedUsers = useMemo(
     () => users.filter((u) => getLockoutRemainingMinutes(u.lockedUntil) > 0),
@@ -565,32 +569,48 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
           </div>
         )}
 
-        {/* Sub-Tabs for Managers (Employees vs Invites) */}
+        {/* Sub-Tabs for Managers (Employees vs Invites + Business & Login Details shortcut) */}
         {canManageAccounts && (
-          <div className="px-4 sm:px-5 pt-3 border-b border-[var(--pt-border)] flex items-center gap-2 bg-[var(--pt-card)]/40 shrink-0">
-            <button
-              type="button"
-              onClick={() => setActiveSubTab('employees')}
-              className={`px-3.5 py-2 text-xs font-mono font-bold uppercase tracking-wider border-b-2 transition-colors cursor-pointer ${
-                activeSubTab === 'employees'
-                  ? 'border-[var(--pt-accent-bright)] text-white'
-                  : 'border-transparent text-[#9E97B8] hover:text-white'
-              }`}
-            >
-              Employees ({users.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveSubTab('invites')}
-              className={`px-3.5 py-2 text-xs font-mono font-bold uppercase tracking-wider border-b-2 transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
-                activeSubTab === 'invites'
-                  ? 'border-[#00D979] text-white'
-                  : 'border-transparent text-[#9E97B8] hover:text-white'
-              }`}
-            >
-              <Ticket className="w-3.5 h-3.5" />
-              <span>Invites ({pendingInvitesCount})</span>
-            </button>
+          <div className="px-4 sm:px-5 pt-3 border-b border-[var(--pt-border)] flex items-center justify-between gap-2 bg-[var(--pt-card)]/40 shrink-0">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setActiveSubTab('employees')}
+                className={`px-3.5 py-2 text-xs font-mono font-bold uppercase tracking-wider border-b-2 transition-colors cursor-pointer ${
+                  activeSubTab === 'employees'
+                    ? 'border-[var(--pt-accent-bright)] text-white'
+                    : 'border-transparent text-[#9E97B8] hover:text-white'
+                }`}
+              >
+                Employees ({users.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveSubTab('invites')}
+                className={`px-3.5 py-2 text-xs font-mono font-bold uppercase tracking-wider border-b-2 transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
+                  activeSubTab === 'invites'
+                    ? 'border-[#00D979] text-white'
+                    : 'border-transparent text-[#9E97B8] hover:text-white'
+                }`}
+              >
+                <Ticket className="w-3.5 h-3.5" />
+                <span>Invites ({pendingInvitesCount})</span>
+              </button>
+            </div>
+            {onOpenBusinessDetails && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenBusinessDetails();
+                }}
+                className="mb-1.5 px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-[var(--pt-border)] text-[#38BDF8] hover:text-white text-[11px] font-mono font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap"
+              >
+                <Building2 className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Business &amp; Login Details</span>
+                <span className="sm:hidden">Login Info</span>
+              </button>
+            )}
           </div>
         )}
 

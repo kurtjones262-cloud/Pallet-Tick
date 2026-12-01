@@ -40,6 +40,7 @@ import { DataMigrationModal } from './components/DataMigrationModal';
 import { LoginView } from './components/LoginView';
 import { FirstTimeAdminSetupModal } from './components/FirstTimeAdminSetupModal';
 import { UserManagementModal } from './components/UserManagementModal';
+import { BusinessDetailsModal } from './components/BusinessDetailsModal';
 import { PdfExportFallbackModal } from './components/PdfExportFallbackModal';
 import { CreateBusinessModal } from './components/CreateBusinessModal';
 import { AcceptInviteModal } from './components/AcceptInviteModal';
@@ -81,9 +82,16 @@ export function App() {
   const [hasAdmin, setHasAdmin] = useState(true);
   const [isFirstTimeSetupOpen, setIsFirstTimeSetupOpen] = useState(false);
   const [isUserManagementOpen, setIsUserManagementOpen] = useState(false);
+  const [userManagementInitialTab, setUserManagementInitialTab] = useState<'employees' | 'invites'>('employees');
+  const [isBusinessDetailsOpen, setIsBusinessDetailsOpen] = useState(false);
   const [isCreateBusinessOpen, setIsCreateBusinessOpen] = useState(false);
   const [isAcceptInviteOpen, setIsAcceptInviteOpen] = useState(false);
   const authActionVersionRef = useRef(0);
+
+  const openUserManagement = useCallback((initialTab: 'employees' | 'invites' = 'employees') => {
+    setUserManagementInitialTab(initialTab);
+    setIsUserManagementOpen(true);
+  }, []);
 
   // Application views & state
   const [activeTab, setActiveTab] = useState<NavTabId>('dashboard');
@@ -381,6 +389,7 @@ export function App() {
       setIsNewDeliveryOpen(false);
       setIsDeliveriesListOpen(false);
       setIsUserManagementOpen(false);
+      setIsBusinessDetailsOpen(false);
       setIsSettingsOpen(false);
       setCurrentUser(updatedUser);
       setRequiresBusinessSelection(false);
@@ -482,6 +491,7 @@ export function App() {
     setIsUnexpectedOpen(false);
     setIsSettingsOpen(false);
     setIsUserManagementOpen(false);
+    setIsBusinessDetailsOpen(false);
     setIsCreateBusinessOpen(false);
     setIsAcceptInviteOpen(false);
     setIsMigrationModalOpen(false);
@@ -676,7 +686,9 @@ export function App() {
           onOpenTestSheet={() => setIsTestSheetOpen(true)}
           onOpenSettings={() => setIsSettingsOpen(true)}
           currentUser={currentUser}
-          onOpenUserManagement={() => setIsUserManagementOpen(true)}
+          onOpenUserManagement={openUserManagement}
+          onOpenBusinessDetails={() => setIsBusinessDetailsOpen(true)}
+          onOpenCreateBusiness={() => setIsCreateBusinessOpen(true)}
           onSwitchBusiness={handleSwitchBusiness}
           onLogout={handleLogout}
         />
@@ -691,7 +703,9 @@ export function App() {
             onNavigateToGroups={() => setActiveTab('groups')}
             onNavigateToReports={() => setActiveTab('reports')}
             onOpenSettings={() => setIsSettingsOpen(true)}
-            onOpenUserManagement={() => setIsUserManagementOpen(true)}
+            onOpenUserManagement={openUserManagement}
+            onOpenBusinessDetails={() => setIsBusinessDetailsOpen(true)}
+            onOpenCreateBusiness={() => setIsCreateBusinessOpen(true)}
             onSwitchBusiness={handleSwitchBusiness}
             onLogout={handleLogout}
             currentUser={currentUser}
@@ -950,6 +964,26 @@ export function App() {
             isOpen={isUserManagementOpen}
             onClose={() => setIsUserManagementOpen(false)}
             currentUser={currentUser}
+            initialTab={userManagementInitialTab}
+            onOpenBusinessDetails={
+              currentUser.role !== 'supervisor'
+                ? () => setIsBusinessDetailsOpen(true)
+                : undefined
+            }
+          />
+        )}
+
+      {/* Business & Login Details Modal (Business Owners, Admins & Super Admins) */}
+      {isBusinessDetailsOpen &&
+        (currentUser?.role === 'super_admin' ||
+          currentUser?.role === 'business_owner' ||
+          currentUser?.role === 'admin') && (
+          <BusinessDetailsModal
+            isOpen={isBusinessDetailsOpen}
+            onClose={() => setIsBusinessDetailsOpen(false)}
+            currentUser={currentUser}
+            onBusinessProfileUpdated={handleBusinessProfileUpdated}
+            onOpenUserManagement={openUserManagement}
           />
         )}
 

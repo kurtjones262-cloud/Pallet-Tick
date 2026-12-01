@@ -594,11 +594,21 @@ export async function apiRegisterBusiness(data: {
   requiresBusinessSelection: boolean;
 }> {
   const url = resolveApiUrl('/api/businesses/register');
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify(data),
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        ...data,
+        ownerCode: data.ownerEmployeeCode,
+      }),
+    });
+  } catch (err: any) {
+    throw new Error(
+      'Unable to reach the server to create your business workspace. Please check your connection and try again.'
+    );
+  }
 
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -706,7 +716,7 @@ export async function apiListBusinessInvites(): Promise<BusinessInvite[]> {
   if (!res.ok) {
     throw new Error(body.error || `Failed to load invites (HTTP ${res.status})`);
   }
-  return Array.isArray(body?.invites) ? body.invites : [];
+  return Array.isArray(body) ? body : Array.isArray(body?.invites) ? body.invites : [];
 }
 
 export async function apiCreateBusinessInvite(data: {
@@ -759,11 +769,21 @@ export async function apiAcceptBusinessInvite(data: {
   requiresBusinessSelection: boolean;
 }> {
   const url = resolveApiUrl('/api/businesses/invites/accept');
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify(data),
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        ...data,
+        existingAccount: data.mode === 'existing',
+      }),
+    });
+  } catch {
+    throw new Error(
+      'Unable to reach the server to accept your invite. Please check your connection and try again.'
+    );
+  }
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(body.error || `Failed to accept business invite (HTTP ${res.status})`);

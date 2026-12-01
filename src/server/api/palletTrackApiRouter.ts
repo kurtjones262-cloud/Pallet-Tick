@@ -5,8 +5,7 @@ import { realtimeBroker } from '../realtime/realtimeHub.ts';
 const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, Cookie',
-  'Access-Control-Allow-Credentials': 'true',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
 };
 
 function jsonResponse(data: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
@@ -235,7 +234,7 @@ export async function handlePalletTrackApiRequest(
           siteName: body.siteName,
           siteCode: body.siteCode,
           ownerName: body.ownerName,
-          ownerCode: body.ownerCode,
+          ownerCode: body.ownerCode ?? body.ownerEmployeeCode,
           ownerPin: body.ownerPin,
           userAgent,
           ipAddress,
@@ -268,7 +267,7 @@ export async function handlePalletTrackApiRequest(
           employeeName: body.employeeName,
           employeeCode: body.employeeCode,
           pin: body.pin,
-          existingAccount: Boolean(body.existingAccount),
+          existingAccount: Boolean(body.existingAccount) || body.mode === 'existing',
           userAgent,
           ipAddress,
         });

@@ -31,6 +31,7 @@ interface LoginViewProps {
   onOpenSetupAdmin?: () => void;
   onOpenCreateBusiness?: () => void;
   onOpenAcceptInvite?: () => void;
+  isModalOpen?: boolean;
   hasAdmin: boolean;
 }
 
@@ -39,6 +40,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
   onOpenSetupAdmin,
   onOpenCreateBusiness,
   onOpenAcceptInvite,
+  isModalOpen = false,
   hasAdmin,
 }) => {
   // Visible text in the combobox (either chosen user's name or typed name/ID such as Super Admin)
@@ -238,7 +240,15 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (document.activeElement === nameInputRef.current) {
+      // Never intercept keyboard input while a modal dialog (Create Business, Join via Invite, Setup) is open
+      if (isModalOpen || document.querySelector('[role="dialog"]')) {
+        return;
+      }
+
+      const activeEl = document.activeElement as HTMLElement | null;
+      const targetEl = e.target as HTMLElement | null;
+
+      if (activeEl === nameInputRef.current) {
         if (e.key === 'Enter') {
           e.preventDefault();
           setIsDropdownOpen(false);
@@ -248,6 +258,21 @@ export const LoginView: React.FC<LoginViewProps> = ({
           setIsDropdownOpen(false);
           nameInputRef.current?.blur();
         }
+        return;
+      }
+
+      // Never hijack typing/backspace/enter in any other form field
+      const isEditableEl = (el: HTMLElement | null) => {
+        if (!el) return false;
+        const tag = el.tagName;
+        return (
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT' ||
+          el.isContentEditable
+        );
+      };
+      if (isEditableEl(activeEl) || isEditableEl(targetEl)) {
         return;
       }
 
@@ -271,7 +296,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [pin, activeIdentifier, isLoading, isLocked, handleLogin]);
+  }, [pin, activeIdentifier, isLoading, isLocked, isModalOpen, handleLogin]);
 
   const formatLockoutTime = (seconds: number) => {
     const mins = Math.floor(seconds / 60);

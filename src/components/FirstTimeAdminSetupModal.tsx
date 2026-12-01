@@ -80,7 +80,12 @@ export const FirstTimeAdminSetupModal: React.FC<FirstTimeAdminSetupModalProps> =
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Initial Setup: Provision Super Admin"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in"
+    >
       <div className="w-full max-w-md bg-[var(--pt-card,#15182A)] border border-[var(--pt-border,#29243D)] rounded-2xl shadow-2xl overflow-hidden flex flex-col text-[var(--pt-text,#FFFFFF)]">
         {/* Header */}
         <div className="p-4 sm:p-5 bg-[var(--pt-bg-secondary,#101321)] border-b border-[var(--pt-border,#29243D)] flex items-center justify-between">

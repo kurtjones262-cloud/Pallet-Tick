@@ -569,6 +569,7 @@ export function App() {
           onOpenSetupAdmin={() => setIsFirstTimeSetupOpen(true)}
           onOpenCreateBusiness={() => setIsCreateBusinessOpen(true)}
           onOpenAcceptInvite={() => setIsAcceptInviteOpen(true)}
+          isModalOpen={isCreateBusinessOpen || isAcceptInviteOpen || isFirstTimeSetupOpen}
           hasAdmin={hasAdmin}
         />
         <FirstTimeAdminSetupModal

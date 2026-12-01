@@ -74,6 +74,9 @@ export const AcceptInviteModal: React.FC<AcceptInviteModalProps> = ({
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Join Business via Invite"
       className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/80 backdrop-blur-sm"
       onClick={onClose}
     >

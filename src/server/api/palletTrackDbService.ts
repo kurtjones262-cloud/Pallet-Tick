@@ -3910,6 +3910,7 @@ export class PalletTrackDbService {
       role?: BusinessMemberRole;
       employeeNameHint?: string;
       expiresInDays?: number;
+      expiresInHours?: number;
     },
     actor: AuthenticatedUser
   ) {
@@ -3928,9 +3929,12 @@ export class PalletTrackDbService {
       throw err;
     }
 
-    const days = Math.max(1, Math.min(30, Math.floor(Number(input.expiresInDays) || 7)));
+    const expiryMs =
+      input.expiresInHours !== undefined && Number(input.expiresInHours) > 0
+        ? Math.max(1, Math.min(30 * 24, Math.floor(Number(input.expiresInHours)))) * 3600 * 1000
+        : Math.max(1, Math.min(30, Math.floor(Number(input.expiresInDays) || 7))) * 24 * 3600 * 1000;
     const now = new Date().toISOString();
-    const expiresAt = new Date(Date.now() + days * 24 * 3600 * 1000).toISOString();
+    const expiresAt = new Date(Date.now() + expiryMs).toISOString();
     const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
     let randomPart = '';
     for (let i = 0; i < 8; i++) {

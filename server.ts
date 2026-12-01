@@ -68,17 +68,31 @@ app.use(async (req, res, next) => {
     req.path === '/api/health'
   ) {
     try {
-      const url = `${req.protocol}://${req.get('host') || 'localhost:3000'}${req.originalUrl}`;
+      const url = `http://127.0.0.1:${PORT}${req.originalUrl}`;
       const headers = new Headers();
+      const skipHeaders = new Set([
+        'host',
+        'connection',
+        'keep-alive',
+        'transfer-encoding',
+        'content-length',
+        'upgrade',
+      ]);
       for (const [k, v] of Object.entries(req.headers)) {
-        if (typeof v === 'string') headers.set(k, v);
-        else if (Array.isArray(v)) v.forEach((val) => headers.append(k, val));
+        if (!k || k.startsWith(':') || skipHeaders.has(k.toLowerCase())) continue;
+        try {
+          if (typeof v === 'string') headers.set(k, v);
+          else if (Array.isArray(v)) v.forEach((val) => headers.append(k, val));
+        } catch {
+          // Ignore invalid proxy headers
+        }
       }
 
-      const body =
-        req.method !== 'GET' && req.method !== 'HEAD' && req.body
-          ? JSON.stringify(req.body)
-          : undefined;
+      const hasBody = req.method !== 'GET' && req.method !== 'HEAD';
+      const body = hasBody && req.body !== undefined ? JSON.stringify(req.body) : undefined;
+      if (body !== undefined && !headers.has('content-type')) {
+        headers.set('content-type', 'application/json');
+      }
 
       const webReq = new Request(url, {
         method: req.method,
@@ -90,7 +104,11 @@ app.use(async (req, res, next) => {
       if (webRes) {
         res.status(webRes.status);
         webRes.headers.forEach((val, key) => {
-          res.setHeader(key, val);
+          if (key.toLowerCase() === 'set-cookie') {
+            res.append(key, val);
+          } else {
+            res.setHeader(key, val);
+          }
         });
         const responseText = await webRes.text();
         return res.send(responseText);

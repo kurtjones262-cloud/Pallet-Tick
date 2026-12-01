@@ -71,7 +71,10 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   userRole,
 }) => {
   const canManageDeletion =
-    userRole === 'super_admin' || userRole === 'admin' || userRole === 'supervisor';
+    userRole === 'super_admin' ||
+    userRole === 'business_owner' ||
+    userRole === 'admin' ||
+    userRole === 'supervisor';
   const handleBackToOrders = onBackToOrders || onNavigateToOrders;
   const [activeSubTab, setActiveSubTab] = useState<OrderDetailsTab>('parts');
   const [searchQuery, setSearchQuery] = useState('');

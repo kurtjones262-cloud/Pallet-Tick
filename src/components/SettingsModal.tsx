@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   X,
   Trash2,
@@ -18,8 +18,11 @@ import {
   Moon,
   Sun,
   AlertTriangle,
+  Save,
+  Plus,
+  ArrowLeftRight,
 } from 'lucide-react';
-import { AppSettings, SupplierRuleId, UserAccount } from '../types/delivery';
+import { AppSettings, BusinessProfile, SupplierRuleId, UserAccount } from '../types/delivery';
 import {
   getStoredSettings,
   saveStoredSettings,
@@ -43,7 +46,11 @@ import {
 import { BRANDING } from '../config/branding';
 import { PartTrackLogo } from './PartTrackLogo';
 import { realtimeClient } from '../services/realtimeSync';
-import { checkBackendConnection } from '../services/palletTrackApi';
+import {
+  checkBackendConnection,
+  apiGetCurrentBusiness,
+  apiUpdateCurrentBusiness,
+} from '../services/palletTrackApi';
 
 interface SettingsModalProps {
   onClose: () => void;
@@ -51,6 +58,9 @@ interface SettingsModalProps {
   onAllDocketsCleared?: () => void;
   onOpenMigration?: () => void;
   onOpenUserManagement?: () => void;
+  onSwitchBusiness?: (businessId: string) => void | Promise<void>;
+  onBusinessProfileUpdated?: (business: BusinessProfile) => void;
+  onOpenCreateBusiness?: () => void;
   currentUser?: UserAccount | null;
 }
 
@@ -60,12 +70,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onAllDocketsCleared,
   onOpenMigration,
   onOpenUserManagement,
+  onSwitchBusiness,
+  onBusinessProfileUpdated,
+  onOpenCreateBusiness,
   currentUser,
 }) => {
   const canManageDeletion =
     currentUser?.role === 'super_admin' ||
+    currentUser?.role === 'business_owner' ||
     currentUser?.role === 'admin' ||
     currentUser?.role === 'supervisor';
+  const canEditBusiness =
+    currentUser?.role === 'super_admin' ||
+    currentUser?.role === 'business_owner' ||
+    currentUser?.role === 'admin';
+  const canOpenUsersModal =
+    currentUser?.role === 'super_admin' ||
+    currentUser?.role === 'business_owner' ||
+    currentUser?.role === 'admin' ||
+    currentUser?.role === 'supervisor';
+
   const userKey = currentUser?.id || currentUser?.employeeCode || null;
   const extraUserKey =
     currentUser?.id && currentUser?.employeeCode && currentUser.id !== currentUser.employeeCode
@@ -83,6 +107,77 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [confirmClearAllDockets, setConfirmClearAllDockets] = useState(false);
   const [isClearingAllDockets, setIsClearingAllDockets] = useState(false);
   const [clearError, setClearError] = useState<string | null>(null);
+
+  // Business Management state
+  const [businessProfile, setBusinessProfile] = useState<BusinessProfile | null>(null);
+  const [isLoadingBusiness, setIsLoadingBusiness] = useState(false);
+  const [isEditingBusiness, setIsEditingBusiness] = useState(false);
+  const [isSavingBusiness, setIsSavingBusiness] = useState(false);
+  const [businessError, setBusinessError] = useState<string | null>(null);
+  const [businessSavedMsg, setBusinessSavedMsg] = useState<string | null>(null);
+  const [bizName, setBizName] = useState(currentUser?.activeBusinessName || '');
+  const [bizSiteName, setBizSiteName] = useState('');
+  const [bizSiteCode, setBizSiteCode] = useState('');
+  const [bizIndustry, setBizIndustry] = useState('');
+  const [bizAbn, setBizAbn] = useState('');
+  const [bizEmail, setBizEmail] = useState('');
+  const [bizPhone, setBizPhone] = useState('');
+  const [bizAddress, setBizAddress] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    setIsLoadingBusiness(true);
+    apiGetCurrentBusiness()
+      .then((profile) => {
+        if (!active) return;
+        setBusinessProfile(profile);
+        setBizName(profile.name || '');
+        setBizSiteName(profile.siteName || '');
+        setBizSiteCode(profile.siteCode || '');
+        setBizIndustry(profile.industry || '');
+        setBizAbn(profile.abn || '');
+        setBizEmail(profile.contactEmail || '');
+        setBizPhone(profile.contactPhone || '');
+        setBizAddress(profile.address || '');
+      })
+      .catch(() => {
+        // Fallback to cached activeBusinessName when offline
+      })
+      .finally(() => {
+        if (active) setIsLoadingBusiness(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [currentUser?.activeBusinessId]);
+
+  const handleSaveBusinessProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canEditBusiness) return;
+    setBusinessError(null);
+    setBusinessSavedMsg(null);
+    setIsSavingBusiness(true);
+    try {
+      const updated = await apiUpdateCurrentBusiness({
+        name: bizName.trim(),
+        siteName: bizSiteName.trim() || null,
+        siteCode: bizSiteCode.trim().toUpperCase() || null,
+        industry: bizIndustry.trim() || null,
+        abn: bizAbn.trim() || null,
+        contactEmail: bizEmail.trim() || null,
+        contactPhone: bizPhone.trim() || null,
+        address: bizAddress.trim() || null,
+      });
+      setBusinessProfile(updated);
+      setIsEditingBusiness(false);
+      setBusinessSavedMsg('Business settings saved.');
+      onBusinessProfileUpdated?.(updated);
+    } catch (err: any) {
+      setBusinessError(err?.message || 'Could not update business details.');
+    } finally {
+      setIsSavingBusiness(false);
+    }
+  };
 
   const handleToggle = (field: keyof AppSettings) => {
     const next = { ...settings, [field]: !settings[field] };
@@ -356,31 +451,243 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </section>
 
           {/* =================================================================
-           * SECTION 2: COMPANY & SITES
+           * SECTION 2: BUSINESS MANAGEMENT & WORKSPACES
            * ================================================================= */}
-          <section className="p-4 rounded-2xl bg-[var(--pt-card,#15182A)] border border-[var(--pt-border,#29243D)] space-y-2.5">
-            <div className="flex items-center gap-2 font-mono font-bold uppercase tracking-wider text-white">
-              <Building2 className="w-4 h-4 text-[var(--pt-primary-light,#C084FC)]" />
-              <span>2. Company &amp; Sites</span>
+          <section className="p-4 rounded-2xl bg-[var(--pt-card,#15182A)] border border-[var(--pt-border,#29243D)] space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-mono font-bold uppercase tracking-wider text-white">
+                <Building2 className="w-4 h-4 text-[var(--pt-primary-light,#C084FC)]" />
+                <span>2. Business &amp; Sites</span>
+              </div>
+              <div className="flex items-center gap-2">
+                {canEditBusiness && !isEditingBusiness && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsEditingBusiness(true);
+                      setBusinessSavedMsg(null);
+                      setBusinessError(null);
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-[var(--pt-bg,#080B12)] hover:bg-white/5 border border-[var(--pt-border,#29243D)] text-[10px] font-mono font-bold uppercase text-[var(--pt-primary-light,#C084FC)] cursor-pointer"
+                  >
+                    Edit Business
+                  </button>
+                )}
+                {onOpenCreateBusiness && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenCreateBusiness();
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-[var(--pt-bg,#080B12)] hover:bg-white/5 border border-[var(--pt-border,#29243D)] text-[10px] font-mono font-bold uppercase text-[#00D979] inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>New Business</span>
+                  </button>
+                )}
+              </div>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 font-mono">
-              <div className="p-3 rounded-xl bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)]">
-                <div className="text-[10px] text-[var(--pt-text-muted,#737B94)] uppercase">
-                  Active Facility / Site
+
+            {businessError && (
+              <div className="p-2.5 rounded-lg bg-[#EF4444]/15 border border-[#EF4444]/40 text-red-200 text-[11px]">
+                {businessError}
+              </div>
+            )}
+            {businessSavedMsg && (
+              <div className="p-2.5 rounded-lg bg-[#00D979]/15 border border-[#00D979]/40 text-[#00D979] text-[11px]">
+                {businessSavedMsg}
+              </div>
+            )}
+
+            {isEditingBusiness && canEditBusiness ? (
+              <form onSubmit={handleSaveBusinessProfile} className="space-y-2.5 p-3 rounded-xl bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)]">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-[10px] font-mono uppercase text-[var(--pt-text-muted,#737B94)] mb-1">
+                      Business Name *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={bizName}
+                      onChange={(e) => setBizName(e.target.value)}
+                      className="w-full px-3 py-1.5 rounded-lg bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)] text-white text-xs focus:outline-none focus:border-[var(--pt-primary)]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-mono uppercase text-[var(--pt-text-muted,#737B94)] mb-1">
+                      Industry
+                    </label>
+                    <input
+                      type="text"
+                      value={bizIndustry}
+                      onChange={(e) => setBizIndustry(e.target.value)}
+                      className="w-full px-3 py-1.5 rounded-lg bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)] text-white text-xs focus:outline-none focus:border-[var(--pt-primary)]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-mono uppercase text-[var(--pt-text-muted,#737B94)] mb-1">
+                      Primary Site Name
+                    </label>
+                    <input
+                      type="text"
+                      value={bizSiteName}
+                      onChange={(e) => setBizSiteName(e.target.value)}
+                      className="w-full px-3 py-1.5 rounded-lg bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)] text-white text-xs focus:outline-none focus:border-[var(--pt-primary)]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-mono uppercase text-[var(--pt-text-muted,#737B94)] mb-1">
+                      Site Code
+                    </label>
+                    <input
+                      type="text"
+                      value={bizSiteCode}
+                      onChange={(e) => setBizSiteCode(e.target.value.toUpperCase())}
+                      className="w-full px-3 py-1.5 rounded-lg bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)] text-white font-mono uppercase text-xs focus:outline-none focus:border-[var(--pt-primary)]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-mono uppercase text-[var(--pt-text-muted,#737B94)] mb-1">
+                      ABN / Registration
+                    </label>
+                    <input
+                      type="text"
+                      value={bizAbn}
+                      onChange={(e) => setBizAbn(e.target.value)}
+                      className="w-full px-3 py-1.5 rounded-lg bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)] text-white font-mono text-xs focus:outline-none focus:border-[var(--pt-primary)]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-mono uppercase text-[var(--pt-text-muted,#737B94)] mb-1">
+                      Contact Email
+                    </label>
+                    <input
+                      type="email"
+                      value={bizEmail}
+                      onChange={(e) => setBizEmail(e.target.value)}
+                      className="w-full px-3 py-1.5 rounded-lg bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)] text-white text-xs focus:outline-none focus:border-[var(--pt-primary)]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-mono uppercase text-[var(--pt-text-muted,#737B94)] mb-1">
+                      Contact Phone
+                    </label>
+                    <input
+                      type="tel"
+                      value={bizPhone}
+                      onChange={(e) => setBizPhone(e.target.value)}
+                      className="w-full px-3 py-1.5 rounded-lg bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)] text-white text-xs focus:outline-none focus:border-[var(--pt-primary)]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-mono uppercase text-[var(--pt-text-muted,#737B94)] mb-1">
+                      Address
+                    </label>
+                    <input
+                      type="text"
+                      value={bizAddress}
+                      onChange={(e) => setBizAddress(e.target.value)}
+                      className="w-full px-3 py-1.5 rounded-lg bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)] text-white text-xs focus:outline-none focus:border-[var(--pt-primary)]"
+                    />
+                  </div>
                 </div>
-                <div className="text-xs font-bold text-white mt-0.5">
-                  Main Manufacturing Facility · WH-01
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setIsEditingBusiness(false)}
+                    className="h-8 px-3 rounded-lg border border-[var(--pt-border,#29243D)] text-[var(--pt-text-secondary,#A3A8BD)] font-mono text-[11px] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSavingBusiness || bizName.trim().length < 2}
+                    className="h-8 px-3.5 rounded-lg pt-btn-primary text-white font-mono font-bold text-[11px] uppercase inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+                  >
+                    {isSavingBusiness ? <Loader2 className="w-3 h-3 animate-spin" /> : <Save className="w-3 h-3" />}
+                    <span>Save Business</span>
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 font-mono">
+                <div className="p-3 rounded-xl bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)]">
+                  <div className="text-[10px] text-[var(--pt-text-muted,#737B94)] uppercase">
+                    Active Business
+                  </div>
+                  <div className="text-xs font-bold text-white mt-0.5 truncate">
+                    {isLoadingBusiness
+                      ? 'Loading...'
+                      : businessProfile?.name || currentUser?.activeBusinessName || 'Default Business'}
+                  </div>
+                  {businessProfile?.abn && (
+                    <div className="text-[10px] text-[var(--pt-text-secondary,#A3A8BD)] mt-0.5">
+                      ABN: {businessProfile.abn}
+                    </div>
+                  )}
+                </div>
+                <div className="p-3 rounded-xl bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)]">
+                  <div className="text-[10px] text-[var(--pt-text-muted,#737B94)] uppercase">
+                    Primary Facility / Site
+                  </div>
+                  <div className="text-xs font-bold text-[#00D979] mt-0.5 truncate">
+                    {[businessProfile?.siteName || 'Main Facility', businessProfile?.siteCode || 'WH-01']
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </div>
+                  {businessProfile?.industry && (
+                    <div className="text-[10px] text-[var(--pt-text-secondary,#A3A8BD)] mt-0.5 truncate">
+                      {businessProfile.industry}
+                    </div>
+                  )}
                 </div>
               </div>
-              <div className="p-3 rounded-xl bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)]">
-                <div className="text-[10px] text-[var(--pt-text-muted,#737B94)] uppercase">
-                  Terminal Mode
+            )}
+
+            {/* Business Switcher inside Settings when user belongs to multiple businesses */}
+            {currentUser?.businesses && currentUser.businesses.length > 1 && onSwitchBusiness && (
+              <div className="pt-2 border-t border-[var(--pt-border,#29243D)] space-y-2">
+                <div className="flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-wider text-[var(--pt-text-secondary,#A3A8BD)]">
+                  <ArrowLeftRight className="w-3 h-3 text-[#00D979]" />
+                  <span>Switch Business Workspace ({currentUser.businesses.length})</span>
                 </div>
-                <div className="text-xs font-bold text-[#00D979] mt-0.5">
-                  Multi-Worker Receiving Bay
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {currentUser.businesses.map((biz) => {
+                    const isActiveBiz = biz.id === currentUser.activeBusinessId;
+                    return (
+                      <button
+                        key={biz.id}
+                        type="button"
+                        disabled={isActiveBiz}
+                        onClick={() => {
+                          onSwitchBusiness(biz.id);
+                          onClose();
+                        }}
+                        className={`p-2.5 rounded-xl border text-left transition-all flex items-center justify-between gap-2 ${
+                          isActiveBiz
+                            ? 'bg-[#00D979]/10 border-[#00D979]/40 text-white cursor-default'
+                            : 'bg-[var(--pt-bg,#080B12)] border-[var(--pt-border,#29243D)] hover:border-[var(--pt-primary)]/60 text-[#E5E7EB] cursor-pointer'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold truncate">{biz.name}</div>
+                          <div className="text-[10px] font-mono uppercase text-[var(--pt-text-muted,#737B94)]">
+                            {biz.role.replace('_', ' ')}
+                          </div>
+                        </div>
+                        {isActiveBiz && (
+                          <span className="px-1.5 py-0.5 rounded bg-[#00D979]/20 text-[#00D979] font-mono text-[9px] font-bold uppercase shrink-0">
+                            Active
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
-            </div>
+            )}
           </section>
 
           {/* =================================================================
@@ -405,23 +712,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   {currentUser ? currentUser.employeeName : 'Active Operator'}
                 </div>
                 <div className="text-[11px] font-mono text-[var(--pt-text-secondary,#A3A8BD)]">
-                  ID: {currentUser?.employeeCode || 'TERMINAL'} · 4-Tier Role-Based Access Control
+                  ID: {currentUser?.employeeCode || 'TERMINAL'} · 5-Tier Multi-Business RBAC
                 </div>
               </div>
-              {(currentUser?.role === 'super_admin' || currentUser?.role === 'admin') &&
-                onOpenUserManagement && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onClose();
-                      onOpenUserManagement();
-                    }}
-                    className="h-9 px-3.5 rounded-xl pt-btn-primary font-mono font-bold text-xs uppercase tracking-wider inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
-                  >
-                    <Users className="w-3.5 h-3.5" />
-                    <span>Manage Users &amp; Roles</span>
-                  </button>
-                )}
+              {canOpenUsersModal && onOpenUserManagement && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenUserManagement();
+                  }}
+                  className="h-9 px-3.5 rounded-xl pt-btn-primary font-mono font-bold text-xs uppercase tracking-wider inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+                >
+                  <Users className="w-3.5 h-3.5" />
+                  <span>
+                    {currentUser?.role === 'supervisor'
+                      ? 'Staff & Lockouts'
+                      : 'Manage Staff & Invites'}
+                  </span>
+                </button>
+              )}
             </div>
           </section>
 

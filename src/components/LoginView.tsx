@@ -13,6 +13,8 @@ import {
   RefreshCw,
   Check,
   X,
+  Building2,
+  Ticket,
 } from 'lucide-react';
 import {
   apiLogin,
@@ -25,14 +27,18 @@ import { BRANDING } from '../config/branding';
 import { PartTrackLogo } from './PartTrackLogo';
 
 interface LoginViewProps {
-  onLoginSuccess: (user: UserAccount) => void;
+  onLoginSuccess: (user: UserAccount, requiresBusinessSelection?: boolean) => void;
   onOpenSetupAdmin?: () => void;
+  onOpenCreateBusiness?: () => void;
+  onOpenAcceptInvite?: () => void;
   hasAdmin: boolean;
 }
 
 export const LoginView: React.FC<LoginViewProps> = ({
   onLoginSuccess,
   onOpenSetupAdmin,
+  onOpenCreateBusiness,
+  onOpenAcceptInvite,
   hasAdmin,
 }) => {
   // Visible text in the combobox (either chosen user's name or typed name/ID such as Super Admin)
@@ -177,7 +183,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
       try {
         const response = await apiLogin(identifier, currentPin);
-        onLoginSuccess(response.user);
+        onLoginSuccess(response.user, Boolean(response.requiresBusinessSelection));
       } catch (err: any) {
         const msg = err?.message || 'Invalid name, identifier, or PIN';
         setPin('');
@@ -595,8 +601,34 @@ export const LoginView: React.FC<LoginViewProps> = ({
           </button>
         </div>
 
+        {/* Business Registration & Invite Links (Below Login Card - Zero Keypad Impact) */}
+        {(onOpenCreateBusiness || onOpenAcceptInvite) && (
+          <div className="mt-3.5 grid grid-cols-2 gap-2">
+            {onOpenCreateBusiness && (
+              <button
+                type="button"
+                onClick={onOpenCreateBusiness}
+                className="h-10 px-3 rounded-xl bg-[var(--pt-card,#15182A)] hover:bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)] hover:border-[var(--pt-primary,#A020F0)]/50 text-xs font-mono font-bold text-[#E5E7EB] hover:text-white inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <Building2 className="w-3.5 h-3.5 text-[#00D979]" />
+                <span>Create Business</span>
+              </button>
+            )}
+            {onOpenAcceptInvite && (
+              <button
+                type="button"
+                onClick={onOpenAcceptInvite}
+                className="h-10 px-3 rounded-xl bg-[var(--pt-card,#15182A)] hover:bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)] hover:border-[var(--pt-primary,#A020F0)]/50 text-xs font-mono font-bold text-[#E5E7EB] hover:text-white inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <Ticket className="w-3.5 h-3.5 text-[var(--pt-primary-light,#C084FC)]" />
+                <span>Join via Invite</span>
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Roles information help */}
-        <div className="mt-4 text-center">
+        <div className="mt-3 text-center">
           <p className="text-[11px] text-[var(--pt-text-muted,#737B94)] font-mono">
             {BRANDING.tagline}
           </p>

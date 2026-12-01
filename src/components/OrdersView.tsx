@@ -63,7 +63,10 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   userRole,
 }) => {
   const canManageDeletion =
-    userRole === 'super_admin' || userRole === 'admin' || userRole === 'supervisor';
+    userRole === 'super_admin' ||
+    userRole === 'business_owner' ||
+    userRole === 'admin' ||
+    userRole === 'supervisor';
 
   const [deliveries, setDeliveries] = useState<Delivery[]>(() => getStoredDeliveries());
   const [filterTab, setFilterTab] = useState<OrderFilterTab>('all');

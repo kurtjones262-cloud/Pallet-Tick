@@ -62,6 +62,7 @@ app.use(async (req, res, next) => {
     req.path.startsWith('/api/groups') ||
     req.path.startsWith('/api/users') ||
     req.path.startsWith('/api/auth') ||
+    req.path.startsWith('/api/businesses') ||
     req.path.startsWith('/api/realtime') ||
     req.path.startsWith('/api/scanning-sessions') ||
     req.path === '/api/health'
@@ -383,15 +384,17 @@ async function startServer() {
           }
 
           const user = await dbService.validateSession(token);
-          if (!user || !user.active) {
+          if (!user || !user.active || !user.activeBusinessId) {
             ws.send(
               JSON.stringify({
                 type: 'auth_error',
-                code: 'SESSION_INVALID',
-                error: 'Invalid, expired, or deactivated session.',
+                code: !user?.activeBusinessId ? 'BUSINESS_SELECTION_REQUIRED' : 'SESSION_INVALID',
+                error: !user?.activeBusinessId
+                  ? 'Select an active business workspace before connecting to real-time sync.'
+                  : 'Invalid, expired, or deactivated session.',
               })
             );
-            ws.close(4001, 'Unauthorized: Invalid or expired session');
+            ws.close(4001, 'Unauthorized: Invalid session or missing business');
             return;
           }
 
@@ -401,6 +404,7 @@ async function startServer() {
             ws as any,
             user,
             token,
+            user.activeBusinessId,
             initialDeliveryId,
             lastSeq,
             localDb

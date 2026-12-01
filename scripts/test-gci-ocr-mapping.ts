@@ -757,9 +757,9 @@ async function runTests() {
         quantity: 8,
       },
     ],
-  });
+  }, 'biz_default');
   assert(saved, 'Saved GCI delivery must not be null');
-  const reloadedById = await dbService.getDeliveryById(saved.id);
+  const reloadedById = await dbService.getDeliveryById(saved.id, 'biz_default');
   assert(reloadedById, 'Saved GCI delivery must reload cleanly from D1');
   assert.equal(reloadedById.docketNumber, '194322');
   assert.equal(reloadedById.orderNumber, '72018');
@@ -769,7 +769,7 @@ async function runTests() {
   assert.equal(reloadedById.parts[0].partNumber, 'J-4410-BRK');
   assert.equal(reloadedById.parts[0].quantity, 8);
 
-  const listResult: any = await dbService.listDeliveries();
+  const listResult: any = await dbService.listDeliveries('biz_default');
   const listArray = Array.isArray(listResult) ? listResult : listResult.deliveries || [];
   const listed = listArray.find((d: any) => d.id === saved.id);
   assert(listed, 'Saved GCI delivery must appear in listDeliveries()');

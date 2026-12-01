@@ -3,6 +3,18 @@ import { Delivery, DeliveryPart, DocketGroup, ScanEvent } from '../types/deliver
 import { getPartVerificationState, getDeliverySupplierRule } from './storage';
 import { PARTTRACK_LOGO_BASE64 } from './logoBase64';
 import { BRANDING } from '../config/branding';
+import { getStoredUser } from '../services/palletTrackApi';
+
+function getActiveBusinessLabel(): string {
+  const user = getStoredUser();
+  return (user?.activeBusinessName || '').trim();
+}
+
+function getSafeBusinessFilenameSlug(): string {
+  const biz = getActiveBusinessLabel();
+  if (!biz) return '';
+  return biz.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 28);
+}
 
 export function formatPartScannersSummary(part: DeliveryPart, fallbackHistory?: ScanEvent[]): string {
   if (Array.isArray(part.scannedByUsers) && part.scannedByUsers.length > 0) {
@@ -109,12 +121,13 @@ function renderSingleDeliveryContent(
 
   let y = 47;
   if (!options?.isSectionStartOnCurrentPage) {
+    const bizName = getActiveBusinessLabel();
     renderBannerHeader(
       doc,
       options?.sectionIndexLabel
         ? `${BRANDING.appName} • ${options.sectionIndexLabel}`
         : BRANDING.appName,
-      BRANDING.reportSubtitle,
+      bizName ? `${bizName} • ${BRANDING.reportSubtitle}` : BRANDING.reportSubtitle,
       verifiedGreenCount === totalParts && totalParts > 0
         ? '100% VERIFIED'
         : `${percentage}% VERIFIED`,
@@ -438,6 +451,7 @@ export function createDeliveryPdfDoc(delivery: Delivery): jsPDF {
 
   renderSingleDeliveryContent(doc, delivery);
 
+  const bizName = getActiveBusinessLabel();
   const pageCount = (doc as any).internal.getNumberOfPages();
   for (let p = 1; p <= pageCount; p++) {
     doc.setPage(p);
@@ -445,7 +459,7 @@ export function createDeliveryPdfDoc(delivery: Delivery): jsPDF {
     doc.setFont('helvetica', 'normal');
     doc.setTextColor(156, 163, 175);
     doc.text(
-      `${BRANDING.appName} Verification Report • Docket ${delivery.docketNumber} (${delivery.supplier}) • Generated ${new Date().toLocaleString()} • Page ${p} of ${pageCount}`,
+      `${bizName ? `${bizName} • ` : ''}${BRANDING.appName} Verification Report • Docket ${delivery.docketNumber} (${delivery.supplier}) • Generated ${new Date().toLocaleString()} • Page ${p} of ${pageCount}`,
       105,
       290,
       { align: 'center' }
@@ -487,10 +501,11 @@ export function createGroupPdfDoc(group: DocketGroup, memberDeliveries: Delivery
       ? [245, 158, 11]
       : [100, 116, 139];
 
+  const bizName = getActiveBusinessLabel();
   renderBannerHeader(
     doc,
     `GROUP: ${group.name.slice(0, 28)}`,
-    `${BRANDING.appName} Docket Group Report • ${orderedDeliveries.length} Delivery Dockets`,
+    `${bizName ? `${bizName} • ` : ''}${BRANDING.appName} Docket Group Report • ${orderedDeliveries.length} Delivery Dockets`,
     `${overallPct}% VERIFIED`,
     badgeColor
   );
@@ -594,7 +609,7 @@ export function createGroupPdfDoc(group: DocketGroup, memberDeliveries: Delivery
     doc.setFont('helvetica', 'normal');
     doc.setTextColor(156, 163, 175);
     doc.text(
-      `${BRANDING.appName} Group Report • ${group.name} (${orderedDeliveries.length} Dockets) • Generated ${new Date().toLocaleString()} • Page ${p} of ${pageCount}`,
+      `${bizName ? `${bizName} • ` : ''}${BRANDING.appName} Group Report • ${group.name} (${orderedDeliveries.length} Dockets) • Generated ${new Date().toLocaleString()} • Page ${p} of ${pageCount}`,
       105,
       290,
       { align: 'center' }
@@ -764,14 +779,18 @@ function saveOrPrintPdfDocument(doc: jsPDF, filename: string): void {
 export function exportDeliveryPdf(delivery: Delivery): void {
   const doc = createDeliveryPdfDoc(delivery);
   const safeDocket = String(delivery.docketNumber || 'Docket').replace(/[^a-zA-Z0-9_-]+/g, '_');
-  const filename = `${BRANDING.exportFilePrefix}_Report_${safeDocket}_${new Date().toISOString().slice(0, 10)}.pdf`;
+  const bizSlug = getSafeBusinessFilenameSlug();
+  const prefix = bizSlug ? `${BRANDING.exportFilePrefix}_${bizSlug}` : BRANDING.exportFilePrefix;
+  const filename = `${prefix}_Report_${safeDocket}_${new Date().toISOString().slice(0, 10)}.pdf`;
   saveOrPrintPdfDocument(doc, filename);
 }
 
 export function exportGroupPdf(group: DocketGroup, memberDeliveries: Delivery[]): void {
   const doc = createGroupPdfDoc(group, memberDeliveries);
   const safeName = group.name.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 40) || 'Group';
-  const filename = `${BRANDING.exportFilePrefix}_GroupReport_${safeName}_${new Date().toISOString().slice(0, 10)}.pdf`;
+  const bizSlug = getSafeBusinessFilenameSlug();
+  const prefix = bizSlug ? `${BRANDING.exportFilePrefix}_${bizSlug}` : BRANDING.exportFilePrefix;
+  const filename = `${prefix}_GroupReport_${safeName}_${new Date().toISOString().slice(0, 10)}.pdf`;
   saveOrPrintPdfDocument(doc, filename);
 }
 

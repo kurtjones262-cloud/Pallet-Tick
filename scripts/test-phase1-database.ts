@@ -53,6 +53,7 @@ async function runTests() {
 
   // 2. Test Creating and Retrieving Deliveries
   console.log('Test 2: Creating and Retrieving Deliveries...');
+  const BIZ = 'biz_default';
   const created = await service.createDelivery({
     docketNumber: 'DK-2026-9901',
     supplier: 'Laser Central',
@@ -85,12 +86,12 @@ async function runTests() {
         quantity: 10,
       },
     ],
-  });
+  }, BIZ);
 
   if (!created || !created.id) throw new Error('Failed to create delivery');
   console.log(`  Created delivery ID: ${created.id} with ${created.parts.length} parts`);
 
-  const fetched = await service.getDeliveryById(created.id);
+  const fetched = await service.getDeliveryById(created.id, BIZ);
   if (!fetched || fetched.docketNumber !== 'DK-2026-9901') {
     throw new Error('Retrieved delivery does not match created');
   }
@@ -106,7 +107,7 @@ async function runTests() {
     receivedQuantity: 1,
     scannedVia: 'barcode',
     scannedCode: '482910-1',
-  });
+  }, BIZ);
   if (updateRes1.duplicate) {
     throw new Error('Initial receive was falsely marked duplicate');
   }
@@ -123,7 +124,7 @@ async function runTests() {
     receivedQuantity: 3,
     scannedVia: 'qr',
     scannedCode: 'SS-PLATE-10482',
-  });
+  }, BIZ);
   if (updateRes2.part?.verificationStatus !== 'quantity_mismatch') {
     throw new Error('Partial receive should have verificationStatus quantity_mismatch');
   }
@@ -132,7 +133,7 @@ async function runTests() {
 
   // 4. Test Recording Scan Events (Audit Trail)
   console.log('Test 4: Recording Scan Events & Audit Trail...');
-  const scanHistory = await service.getScanHistory(created.id);
+  const scanHistory = await service.getScanHistory(created.id, BIZ);
   if (scanHistory.length < 2) {
     throw new Error(`Expected at least 2 scan events, got ${scanHistory.length}`);
   }
@@ -145,7 +146,7 @@ async function runTests() {
     receivedQuantity: 1,
     scannedVia: 'barcode',
     scannedCode: '482910-1',
-  });
+  }, BIZ);
 
   if (!duplicateAttempt.duplicate) {
     throw new Error('Server failed to reject duplicate scan!');
@@ -159,7 +160,7 @@ async function runTests() {
   console.log(`  Duplicate rejected with exact message: "${duplicateAttempt.message}"`);
 
   // Verify delivery totals were NOT changed
-  const afterDuplicate = await service.getDeliveryById(created.id);
+  const afterDuplicate = await service.getDeliveryById(created.id, BIZ);
   const part1After = afterDuplicate?.parts.find((p) => p.id === part1.id);
   if (part1After?.receivedQuantity !== 1) {
     throw new Error('Duplicate scan altered part received quantity!');
@@ -173,7 +174,7 @@ async function runTests() {
     await service.updatePartReceivedQuantity(created.id, part2.id, {
       receivedQuantity: -5,
       scannedVia: 'manual',
-    });
+    }, BIZ);
   } catch (err: any) {
     errorCaught = true;
     console.log(`  Negative quantity correctly rejected by server: "${err.message}"`);
@@ -196,13 +197,13 @@ async function runTests() {
       quantityAdded: 0,
       receivedQuantityAfter: 0,
       scanResult: `Concurrent test burst ${i}`,
-    })
+    }, BIZ)
   );
   const burstResults = await Promise.all(promises);
   if (burstResults.length !== 5) {
     throw new Error('Concurrent burst requests failed');
   }
-  const updatedHistory = await service.getScanHistory(created.id);
+  const updatedHistory = await service.getScanHistory(created.id, BIZ);
   console.log(`  Concurrent bursts recorded cleanly. Total scan events: ${updatedHistory.length}`);
   console.log('  ✅ Simultaneous requests test passed.\n');
 

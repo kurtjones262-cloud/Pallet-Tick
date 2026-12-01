@@ -1,5 +1,10 @@
 import { resolveApiUrl } from '../utils/apiConfig.ts';
 import {
+  BusinessInvite,
+  BusinessMemberRole,
+  BusinessProfile,
+  BusinessSettings,
+  BusinessSummary,
   Delivery,
   DeliveryPart,
   DocketGroup,
@@ -31,14 +36,62 @@ export interface BackendHealth {
 const TOKEN_KEY = 'pallettrack_token';
 const USER_KEY = 'pallettrack_user';
 const LAST_SYNCED_KEY = 'parttrack_last_synced_at';
+const ACTIVE_BUSINESS_KEY = 'parttrack_active_business_id';
+const LAST_BUSINESS_KEY = 'parttrack_last_business_id';
 
 let inMemoryToken: string | null = null;
 let inMemoryLastSyncedAt: string | undefined = undefined;
+let inMemoryActiveBusinessId: string | null = null;
 try {
   inMemoryToken = localStorage.getItem(TOKEN_KEY);
   inMemoryLastSyncedAt = localStorage.getItem(LAST_SYNCED_KEY) || undefined;
+  inMemoryActiveBusinessId = localStorage.getItem(ACTIVE_BUSINESS_KEY);
 } catch {
   // fallback for memory-only environments
+}
+
+export function getActiveBusinessId(): string | null {
+  if (!inMemoryActiveBusinessId) {
+    try {
+      inMemoryActiveBusinessId = localStorage.getItem(ACTIVE_BUSINESS_KEY);
+      if (!inMemoryActiveBusinessId) {
+        const storedUser = getStoredUser();
+        if (storedUser?.activeBusinessId) {
+          inMemoryActiveBusinessId = storedUser.activeBusinessId;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return inMemoryActiveBusinessId;
+}
+
+export function setActiveBusinessId(businessId: string | null): void {
+  const normalized = businessId && businessId.trim() ? businessId.trim() : null;
+  inMemoryActiveBusinessId = normalized;
+  try {
+    if (normalized) {
+      localStorage.setItem(ACTIVE_BUSINESS_KEY, normalized);
+      localStorage.setItem(LAST_BUSINESS_KEY, normalized);
+    } else {
+      localStorage.removeItem(ACTIVE_BUSINESS_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getLastBusinessId(): string | null {
+  try {
+    return (
+      localStorage.getItem(ACTIVE_BUSINESS_KEY) ||
+      localStorage.getItem(LAST_BUSINESS_KEY) ||
+      null
+    );
+  } catch {
+    return inMemoryActiveBusinessId;
+  }
 }
 
 export function getAuthToken(): string | null {
@@ -82,8 +135,14 @@ export function setStoredUser(user: UserAccount | null) {
   try {
     if (user) {
       localStorage.setItem(USER_KEY, JSON.stringify(user));
+      if (user.activeBusinessId) {
+        setActiveBusinessId(user.activeBusinessId);
+      } else {
+        setActiveBusinessId(null);
+      }
     } else {
       localStorage.removeItem(USER_KEY);
+      setActiveBusinessId(null);
     }
   } catch {
     // ignore
@@ -290,23 +349,31 @@ export interface LoginDirectoryUser {
 
 export interface LoginDirectoryResponse {
   users: LoginDirectoryUser[];
+  businessId: string | null;
   businessName: string | null;
 }
 
-function getLoginDirectoryCacheKey(): string {
+function getLoginDirectoryCacheKey(businessId?: string | null): string {
   const endpoint = resolveApiUrl('/api/auth/login-directory');
+  const scope = (businessId || 'default').trim();
   try {
     const base = typeof window !== 'undefined' ? window.location.origin : 'http://localhost';
     const parsed = new URL(endpoint, base);
-    return `parttrack_login_directory:${parsed.origin}`;
+    return `parttrack_login_directory:${parsed.origin}:${scope}`;
   } catch {
-    return 'parttrack_login_directory:local';
+    return `parttrack_login_directory:local:${scope}`;
   }
 }
 
-export async function apiGetLoginDirectory(): Promise<LoginDirectoryResponse> {
-  const url = resolveApiUrl('/api/auth/login-directory');
-  const cacheKey = getLoginDirectoryCacheKey();
+export async function apiGetLoginDirectory(
+  businessId?: string | null
+): Promise<LoginDirectoryResponse> {
+  const targetBusinessId = businessId !== undefined ? businessId : getLastBusinessId();
+  const query = targetBusinessId
+    ? `?businessId=${encodeURIComponent(targetBusinessId)}`
+    : '';
+  const url = resolveApiUrl(`/api/auth/login-directory${query}`);
+  const cacheKey = getLoginDirectoryCacheKey(targetBusinessId);
 
   try {
     const res = await fetch(url, {
@@ -335,9 +402,14 @@ export async function apiGetLoginDirectory(): Promise<LoginDirectoryResponse> {
 
     const payload: LoginDirectoryResponse = {
       users,
-      businessName: typeof body?.businessName === 'string' && body.businessName.trim()
-        ? body.businessName.trim()
-        : null,
+      businessId:
+        typeof body?.businessId === 'string' && body.businessId.trim()
+          ? body.businessId.trim()
+          : targetBusinessId || null,
+      businessName:
+        typeof body?.businessName === 'string' && body.businessName.trim()
+          ? body.businessName.trim()
+          : null,
     };
 
     try {
@@ -349,7 +421,7 @@ export async function apiGetLoginDirectory(): Promise<LoginDirectoryResponse> {
     markBackendSynced();
     return payload;
   } catch (err) {
-    // Offline fallback scoped strictly to this business's API origin
+    // Offline fallback scoped strictly to this business + API origin
     try {
       const cached = localStorage.getItem(cacheKey);
       if (cached) {
@@ -357,6 +429,7 @@ export async function apiGetLoginDirectory(): Promise<LoginDirectoryResponse> {
         if (parsed && Array.isArray(parsed.users)) {
           return {
             users: parsed.users,
+            businessId: typeof parsed.businessId === 'string' ? parsed.businessId : targetBusinessId || null,
             businessName: typeof parsed.businessName === 'string' ? parsed.businessName : null,
           };
         }
@@ -373,7 +446,14 @@ export async function apiSetupAdmin(data: {
   employeeCode: string;
   pin: string;
   setupSecret?: string;
-}): Promise<{ success: boolean; user: UserAccount; token: string }> {
+}): Promise<{
+  success: boolean;
+  user: UserAccount;
+  token: string;
+  activeBusiness?: BusinessSummary | null;
+  businesses?: BusinessSummary[];
+  requiresBusinessSelection?: boolean;
+}> {
   const url = resolveApiUrl('/api/auth/setup-admin');
   const res = await fetch(url, {
     method: 'POST',
@@ -394,13 +474,25 @@ export async function apiSetupAdmin(data: {
 
 export async function apiLogin(
   employeeCode: string,
-  pin: string
-): Promise<{ success: boolean; user: UserAccount; token: string }> {
+  pin: string,
+  businessId?: string | null
+): Promise<{
+  success: boolean;
+  user: UserAccount;
+  token: string;
+  activeBusiness?: BusinessSummary | null;
+  businesses?: BusinessSummary[];
+  requiresBusinessSelection?: boolean;
+}> {
   const url = resolveApiUrl('/api/auth/login');
+  const payload: Record<string, string> = { employeeCode, pin };
+  if (businessId && businessId.trim()) {
+    payload.businessId = businessId.trim();
+  }
   const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({ employeeCode, pin }),
+    body: JSON.stringify(payload),
   });
 
   const body = await res.json().catch(() => ({}));
@@ -432,7 +524,13 @@ export async function apiLogout(): Promise<void> {
   }
 }
 
-export async function apiGetSession(): Promise<{ authenticated: boolean; user: UserAccount }> {
+export async function apiGetSession(): Promise<{
+  authenticated: boolean;
+  user: UserAccount;
+  activeBusiness?: BusinessSummary | null;
+  businesses?: BusinessSummary[];
+  requiresBusinessSelection?: boolean;
+}> {
   const token = getAuthToken();
   if (!token) {
     setStoredUser(null);
@@ -466,6 +564,212 @@ export async function apiGetSession(): Promise<{ authenticated: boolean; user: U
   if (body?.user) {
     setStoredUser(body.user);
   }
+  markBackendSynced();
+  return body;
+}
+
+// ==========================================
+// MULTI-BUSINESS WORKSPACE & INVITE API
+// ==========================================
+
+export async function apiRegisterBusiness(data: {
+  businessName: string;
+  industry?: string;
+  abn?: string;
+  siteName?: string;
+  siteCode?: string;
+  contactEmail?: string;
+  contactPhone?: string;
+  address?: string;
+  ownerName: string;
+  ownerEmployeeCode: string;
+  ownerPin: string;
+}): Promise<{
+  success: boolean;
+  user: UserAccount;
+  token: string;
+  business: BusinessProfile;
+  activeBusiness: BusinessSummary;
+  businesses: BusinessSummary[];
+  requiresBusinessSelection: boolean;
+}> {
+  const url = resolveApiUrl('/api/businesses/register');
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(data),
+  });
+
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(body.error || `Failed to create business (HTTP ${res.status})`);
+  }
+
+  setAuthToken(body.token);
+  setStoredUser(body.user);
+  markBackendSynced();
+  return body;
+}
+
+export async function apiListBusinesses(): Promise<BusinessSummary[]> {
+  const url = resolveApiUrl('/api/businesses');
+  const res = await fetch(url, {
+    method: 'GET',
+    cache: 'no-store',
+    headers: getAuthHeaders({ Accept: 'application/json' }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(body.error || `Failed to load businesses (HTTP ${res.status})`);
+  }
+  return Array.isArray(body?.businesses) ? body.businesses : [];
+}
+
+export async function apiSwitchBusiness(businessId: string): Promise<{
+  success: boolean;
+  user: UserAccount;
+  activeBusiness: BusinessSummary;
+  businesses: BusinessSummary[];
+}> {
+  const url = resolveApiUrl('/api/auth/switch-business');
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: getAuthHeaders({
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    }),
+    body: JSON.stringify({ businessId }),
+  });
+
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(body.error || `Failed to switch business (HTTP ${res.status})`);
+  }
+
+  if (body?.user) {
+    setStoredUser(body.user);
+  }
+  markBackendSynced();
+  return body;
+}
+
+export async function apiGetCurrentBusiness(): Promise<BusinessProfile> {
+  const url = resolveApiUrl('/api/businesses/current');
+  const res = await fetch(url, {
+    method: 'GET',
+    cache: 'no-store',
+    headers: getAuthHeaders({ Accept: 'application/json' }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(body.error || `Failed to load business settings (HTTP ${res.status})`);
+  }
+  return body;
+}
+
+export async function apiUpdateCurrentBusiness(updates: {
+  name?: string;
+  industry?: string | null;
+  abn?: string | null;
+  siteName?: string | null;
+  siteCode?: string | null;
+  contactEmail?: string | null;
+  contactPhone?: string | null;
+  address?: string | null;
+  settings?: BusinessSettings;
+}): Promise<BusinessProfile> {
+  const url = resolveApiUrl('/api/businesses/current');
+  const res = await fetch(url, {
+    method: 'PATCH',
+    headers: getAuthHeaders({
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    }),
+    body: JSON.stringify(updates),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(body.error || `Failed to update business settings (HTTP ${res.status})`);
+  }
+  markBackendSynced();
+  return body;
+}
+
+export async function apiListBusinessInvites(): Promise<BusinessInvite[]> {
+  const url = resolveApiUrl('/api/businesses/current/invites');
+  const res = await fetch(url, {
+    method: 'GET',
+    cache: 'no-store',
+    headers: getAuthHeaders({ Accept: 'application/json' }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(body.error || `Failed to load invites (HTTP ${res.status})`);
+  }
+  return Array.isArray(body?.invites) ? body.invites : [];
+}
+
+export async function apiCreateBusinessInvite(data: {
+  role: BusinessMemberRole;
+  employeeNameHint?: string;
+  employeeCodeHint?: string;
+  expiresInHours?: number;
+}): Promise<BusinessInvite> {
+  const url = resolveApiUrl('/api/businesses/current/invites');
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: getAuthHeaders({
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    }),
+    body: JSON.stringify(data),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(body.error || `Failed to create invite (HTTP ${res.status})`);
+  }
+  return body;
+}
+
+export async function apiRevokeBusinessInvite(inviteId: string): Promise<{ success: boolean }> {
+  const url = resolveApiUrl(`/api/businesses/current/invites/${encodeURIComponent(inviteId)}`);
+  const res = await fetch(url, {
+    method: 'DELETE',
+    headers: getAuthHeaders({ Accept: 'application/json' }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(body.error || `Failed to revoke invite (HTTP ${res.status})`);
+  }
+  return body;
+}
+
+export async function apiAcceptBusinessInvite(data: {
+  inviteCode: string;
+  mode: 'new' | 'existing';
+  employeeName?: string;
+  employeeCode: string;
+  pin: string;
+}): Promise<{
+  success: boolean;
+  user: UserAccount;
+  token: string;
+  activeBusiness: BusinessSummary;
+  businesses: BusinessSummary[];
+  requiresBusinessSelection: boolean;
+}> {
+  const url = resolveApiUrl('/api/businesses/invites/accept');
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(data),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(body.error || `Failed to accept business invite (HTTP ${res.status})`);
+  }
+  setAuthToken(body.token);
+  setStoredUser(body.user);
   markBackendSynced();
   return body;
 }
@@ -549,6 +853,26 @@ export async function apiResetUserPin(userId: string, pin: string): Promise<{ su
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(body.error || `Failed to reset PIN (HTTP ${res.status})`);
+  }
+
+  return body;
+}
+
+export async function apiUnlockUser(
+  userId: string
+): Promise<{ success: boolean; message: string; user: UserAccount }> {
+  const url = resolveApiUrl(`/api/users/${encodeURIComponent(userId)}/unlock`);
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: getAuthHeaders({
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    }),
+  });
+
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(body.error || `Failed to unlock employee account (HTTP ${res.status})`);
   }
 
   return body;
@@ -1356,7 +1680,7 @@ let isSyncingScanningSessions = false;
 export async function syncScanningSessionsWithCentralDb(
   specificPending?: ScanningSessionRecord[]
 ): Promise<ScanningSessionRecord[]> {
-  if (isSyncingScanningSessions || !getAuthToken()) {
+  if (isSyncingScanningSessions || !getAuthToken() || !getActiveBusinessId()) {
     return getStoredScanningSessions();
   }
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {

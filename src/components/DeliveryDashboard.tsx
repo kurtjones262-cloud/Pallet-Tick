@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Settings,
   Clock,
@@ -7,6 +7,9 @@ import {
   ScanBarcode,
   ShieldCheck,
   LogOut,
+  Building2,
+  ChevronDown,
+  Check,
 } from 'lucide-react';
 import { Delivery, UserAccount } from '../types/delivery';
 import { getStoredDeliveries, reconnectAndSyncWithCentralDb } from '../utils/storage';
@@ -38,6 +41,7 @@ interface DeliveryDashboardProps {
   onNavigateToGroups?: () => void;
   onNavigateToReports?: () => void;
   onOpenSettings?: () => void;
+  onSwitchBusiness?: (businessId: string) => void | Promise<void>;
   onLogout?: () => void;
   currentUser?: UserAccount | null;
 }
@@ -73,9 +77,27 @@ const TONE_TEXT_CLASS: Record<StatusTone, string> = {
 export const DeliveryDashboard: React.FC<DeliveryDashboardProps> = ({
   deliveries: propDeliveries,
   onOpenSettings,
+  onSwitchBusiness,
   onLogout,
   currentUser,
 }) => {
+  const [isBusinessMenuOpen, setIsBusinessMenuOpen] = useState(false);
+  const businessMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const handleOutside = (e: MouseEvent | TouchEvent) => {
+      if (businessMenuRef.current && !businessMenuRef.current.contains(e.target as Node)) {
+        setIsBusinessMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('touchstart', handleOutside);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('touchstart', handleOutside);
+    };
+  }, []);
+
   const [storedDeliveries, setStoredDeliveries] = useState<Delivery[]>(() =>
     propDeliveries ?? getStoredDeliveries()
   );
@@ -167,7 +189,7 @@ export const DeliveryDashboard: React.FC<DeliveryDashboardProps> = ({
       unsubHealth();
       unsubRt();
     };
-  }, []);
+  }, [currentUser?.activeBusinessId]);
 
   // Probe real scanner / camera availability without activating the camera stream
   useEffect(() => {
@@ -333,6 +355,9 @@ export const DeliveryDashboard: React.FC<DeliveryDashboardProps> = ({
   ]);
 
   const userName = currentUser?.employeeName?.trim() || 'Operator';
+  const activeBusinessName = currentUser?.activeBusinessName?.trim() || null;
+  const userBusinesses = currentUser?.businesses || [];
+  const canSwitchBusinesses = userBusinesses.length > 1 && Boolean(onSwitchBusiness);
 
   return (
     <div className="flex-1 w-full bg-[#0C0F12] text-[#F3F4F6] flex flex-col pb-22 overflow-x-hidden">
@@ -341,8 +366,8 @@ export const DeliveryDashboard: React.FC<DeliveryDashboardProps> = ({
        * ===================================================================== */}
       <header className="sticky top-0 z-30 bg-[#0C0F12]/95 backdrop-blur-md border-b border-white/[0.06] pt-safe">
         <div className="w-full max-w-5xl mx-auto px-3.5 sm:px-6 h-14 flex items-center justify-between gap-2 sm:gap-3">
-          {/* Brand Logo + Name */}
-          <div className="flex items-center gap-2.5 min-w-0 shrink-0">
+          {/* Brand Logo + Name + Active Business Switcher */}
+          <div className="flex items-center gap-2.5 min-w-0">
             <div
               className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-[#15191E] border border-white/[0.08] flex items-center justify-center p-1.5 shrink-0"
               style={
@@ -356,8 +381,64 @@ export const DeliveryDashboard: React.FC<DeliveryDashboardProps> = ({
             >
               <PartTrackGeometricIcon className="w-full h-full" />
             </div>
-            <div className="text-[15px] font-bold tracking-tight text-[#F9FAFB] leading-tight">
-              Part<span className="text-[#00D979]">Track</span>
+            <div className="min-w-0 relative" ref={businessMenuRef}>
+              <div className="text-[15px] font-bold tracking-tight text-[#F9FAFB] leading-tight">
+                Part<span className="text-[#00D979]">Track</span>
+              </div>
+              {activeBusinessName &&
+                (canSwitchBusinesses ? (
+                  <button
+                    type="button"
+                    onClick={() => setIsBusinessMenuOpen((prev) => !prev)}
+                    className="flex items-center gap-1 text-[11px] font-medium text-[#9CA3AF] hover:text-[#00D979] transition-colors cursor-pointer max-w-[155px] sm:max-w-[230px]"
+                    title="Switch business workspace"
+                  >
+                    <Building2 className="w-3 h-3 shrink-0 text-[#00D979]" />
+                    <span className="truncate">{activeBusinessName}</span>
+                    <ChevronDown className="w-3 h-3 shrink-0" />
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-1 text-[11px] font-medium text-[#9CA3AF] max-w-[155px] sm:max-w-[230px]">
+                    <Building2 className="w-3 h-3 shrink-0 text-[#00D979]" />
+                    <span className="truncate">{activeBusinessName}</span>
+                  </div>
+                ))}
+
+              {isBusinessMenuOpen && canSwitchBusinesses && (
+                <div className="absolute left-0 top-full mt-2 z-50 w-64 rounded-xl bg-[#12161B] border border-white/[0.1] shadow-2xl py-1">
+                  <div className="px-3 py-1.5 text-[10px] font-mono uppercase tracking-wider text-[#6B7280] border-b border-white/[0.06]">
+                    Switch Business
+                  </div>
+                  {userBusinesses.map((biz) => {
+                    const isCurrent = biz.id === currentUser?.activeBusinessId;
+                    return (
+                      <button
+                        key={biz.id}
+                        type="button"
+                        onClick={() => {
+                          setIsBusinessMenuOpen(false);
+                          if (!isCurrent) {
+                            onSwitchBusiness?.(biz.id);
+                          }
+                        }}
+                        className={`w-full px-3 py-2 text-left text-xs flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                          isCurrent
+                            ? 'bg-[#00D979]/10 text-[#00D979] font-semibold'
+                            : 'text-[#E5E7EB] hover:bg-white/[0.05]'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate">{biz.name}</div>
+                          <div className="text-[10px] font-mono text-[#6B7280] uppercase">
+                            {biz.role.replace('_', ' ')}
+                          </div>
+                        </div>
+                        {isCurrent && <Check className="w-3.5 h-3.5 shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
 

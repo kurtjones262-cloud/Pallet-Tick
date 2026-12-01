@@ -1,5 +1,6 @@
 import {
   getStoredSessionToken,
+  getActiveBusinessId,
   apiReceivePart,
   apiFetchRealtimeEvents,
   markBackendSynced,
@@ -39,6 +40,7 @@ export interface ClientRealtimeEvent {
     | 'presence:updated'
     | 'worker:scanning_activity';
   sequenceNumber: number;
+  businessId?: string;
   deliveryId?: string;
   partId?: string;
   userId?: string;
@@ -61,6 +63,7 @@ export interface RealtimeClientState {
 
 export interface QueuedOfflineScan {
   idempotencyKey: string;
+  businessId?: string;
   deliveryId: string;
   partId: string;
   partNumber: string;
@@ -75,6 +78,11 @@ export interface QueuedOfflineScan {
 }
 
 const OFFLINE_QUEUE_STORAGE_KEY = 'pallettick_pending_offline_scans_v1';
+
+function getScopedOfflineQueueKey(businessId?: string | null): string {
+  const biz = (businessId || getActiveBusinessId() || 'biz_default').trim();
+  return `${OFFLINE_QUEUE_STORAGE_KEY}::${biz}`;
+}
 
 export class PalletTrackRealtimeClient {
   private ws: WebSocket | null = null;
@@ -137,7 +145,7 @@ export class PalletTrackRealtimeClient {
   constructor() {
     if (typeof window !== 'undefined') {
       window.addEventListener('online', () => {
-        if (!this.manuallyStopped && getStoredSessionToken()) {
+        if (!this.manuallyStopped && getStoredSessionToken() && getActiveBusinessId()) {
           this.reconnectImmediately('network_online');
         }
       });
@@ -150,7 +158,8 @@ export class PalletTrackRealtimeClient {
         if (
           document.visibilityState === 'visible' &&
           !this.manuallyStopped &&
-          getStoredSessionToken()
+          getStoredSessionToken() &&
+          getActiveBusinessId()
         ) {
           if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
             this.reconnectImmediately('visibility_visible');
@@ -164,7 +173,8 @@ export class PalletTrackRealtimeClient {
 
   public start(initialDeliveryId?: string | null) {
     const token = getStoredSessionToken();
-    if (!token) {
+    const businessId = getActiveBusinessId();
+    if (!token || !businessId) {
       this.stop();
       return;
     }
@@ -190,6 +200,30 @@ export class PalletTrackRealtimeClient {
   }
 
   /**
+   * Resets all in-memory realtime cursors, dedup caches, delivery versions, and socket state
+   * when the operator switches to a different business workspace.
+   */
+  public resetForBusinessSwitch(): void {
+    this.stop();
+    this.activeDeliveryId = null;
+    this.workerStatus = 'dashboard';
+    this.lastSequenceNumber = 0;
+    this.processedEventIds.clear();
+    this.deliveryVersions.clear();
+    this.reconnectAttempts = 0;
+    this.lastError = undefined;
+    this.presenceSummary = {
+      deliveryId: null,
+      connectedWorkersCount: 0,
+      connectedDevicesCount: 0,
+      workers: [],
+      allConnectedWorkers: [],
+      timestamp: new Date().toISOString(),
+    };
+    this.notifyStateListeners();
+  }
+
+  /**
    * Forces an immediate WebSocket reconnection, HTTP catch-up sync, and offline scan queue flush.
    */
   public async reconnectNow(deliveryId?: string | null): Promise<void> {
@@ -197,8 +231,9 @@ export class PalletTrackRealtimeClient {
       this.activeDeliveryId = deliveryId;
     }
     const token = getStoredSessionToken();
-    if (!token) {
-      this.lastError = 'Authentication session required for live sync';
+    const businessId = getActiveBusinessId();
+    if (!token || !businessId) {
+      this.lastError = 'Authentication session and active business required for live sync';
       this.setConnectionState('disconnected');
       return;
     }
@@ -375,10 +410,18 @@ export class PalletTrackRealtimeClient {
 
   public getOfflineQueue(): QueuedOfflineScan[] {
     try {
-      const raw = localStorage.getItem(OFFLINE_QUEUE_STORAGE_KEY);
+      const activeBiz = getActiveBusinessId() || 'biz_default';
+      const scopedKey = getScopedOfflineQueueKey(activeBiz);
+      let raw = localStorage.getItem(scopedKey);
+      if (!raw && activeBiz === 'biz_default') {
+        raw = localStorage.getItem(OFFLINE_QUEUE_STORAGE_KEY);
+      }
       if (!raw) return [];
       const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter(
+        (item: QueuedOfflineScan) => !item.businessId || item.businessId === activeBiz
+      );
     } catch {
       return [];
     }
@@ -386,41 +429,51 @@ export class PalletTrackRealtimeClient {
 
   private saveOfflineQueue(queue: QueuedOfflineScan[]) {
     try {
-      localStorage.setItem(OFFLINE_QUEUE_STORAGE_KEY, JSON.stringify(queue));
+      const activeBiz = getActiveBusinessId() || 'biz_default';
+      const scopedKey = getScopedOfflineQueueKey(activeBiz);
+      localStorage.setItem(scopedKey, JSON.stringify(queue));
+      if (activeBiz === 'biz_default') {
+        localStorage.removeItem(OFFLINE_QUEUE_STORAGE_KEY);
+      }
     } catch {
       // Ignore storage error
     }
   }
 
   public enqueueOfflineScan(scan: QueuedOfflineScan) {
+    const activeBiz = scan.businessId || getActiveBusinessId() || 'biz_default';
+    const taggedScan: QueuedOfflineScan = {
+      ...scan,
+      businessId: activeBiz,
+    };
     const queue = this.getOfflineQueue();
-    if (queue.some((item) => item.idempotencyKey === scan.idempotencyKey)) {
+    if (queue.some((item) => item.idempotencyKey === taggedScan.idempotencyKey)) {
       return;
     }
     // For single-part 'set' scans, if the same part on the same delivery is already queued offline,
     // update its quantity in place instead of queueing duplicate requests for the same part.
-    const effectiveMode = scan.mode || 'set';
+    const effectiveMode = taggedScan.mode || 'set';
     if (effectiveMode !== 'increment') {
       const existingIdx = queue.findIndex(
         (item) =>
-          item.deliveryId === scan.deliveryId &&
-          item.partId === scan.partId &&
+          item.deliveryId === taggedScan.deliveryId &&
+          item.partId === taggedScan.partId &&
           (item.mode || 'set') !== 'increment'
       );
       if (existingIdx >= 0) {
         queue[existingIdx] = {
           ...queue[existingIdx],
-          receivedQuantity: scan.receivedQuantity,
-          scannedVia: scan.scannedVia,
-          scannedCode: scan.scannedCode,
-          notes: scan.notes ?? queue[existingIdx].notes,
-          rawOcrText: scan.rawOcrText ?? queue[existingIdx].rawOcrText,
+          receivedQuantity: taggedScan.receivedQuantity,
+          scannedVia: taggedScan.scannedVia,
+          scannedCode: taggedScan.scannedCode,
+          notes: taggedScan.notes ?? queue[existingIdx].notes,
+          rawOcrText: taggedScan.rawOcrText ?? queue[existingIdx].rawOcrText,
         };
         this.saveOfflineQueue(queue);
         return;
       }
     }
-    queue.push(scan);
+    queue.push(taggedScan);
     this.saveOfflineQueue(queue);
   }
 
@@ -445,7 +498,11 @@ export class PalletTrackRealtimeClient {
     }>
   > {
     if (this.isFlushingOfflineQueue) return [];
-    const queue = this.getOfflineQueue();
+    const activeBiz = getActiveBusinessId();
+    if (!activeBiz) return [];
+    const queue = this.getOfflineQueue().filter(
+      (item) => !item.businessId || item.businessId === activeBiz
+    );
     if (queue.length === 0) return [];
 
     this.isFlushingOfflineQueue = true;
@@ -459,6 +516,10 @@ export class PalletTrackRealtimeClient {
 
     try {
       for (const item of queue) {
+        // Abort flush immediately if user switched business mid-flush
+        if (getActiveBusinessId() !== activeBiz) {
+          break;
+        }
         try {
           const res = await apiReceivePart(item.deliveryId, item.partId, {
             receivedQuantity: item.receivedQuantity,
@@ -530,7 +591,8 @@ export class PalletTrackRealtimeClient {
   private connectWebSocket() {
     if (this.manuallyStopped) return;
     const token = getStoredSessionToken();
-    if (!token) {
+    const businessId = getActiveBusinessId();
+    if (!token || !businessId) {
       this.setConnectionState('disconnected');
       return;
     }
@@ -633,6 +695,12 @@ export class PalletTrackRealtimeClient {
         const closeReason = evt.reason || '';
 
         if (closeCode === 4001 || closeCode === 4003) {
+          if (/switched business/i.test(closeReason)) {
+            if (!this.manuallyStopped && getStoredSessionToken() && getActiveBusinessId()) {
+              this.scheduleReconnect();
+            }
+            return;
+          }
           this.lastError = closeReason || 'Session expired or revoked';
           this.setConnectionState('disconnected');
           this.authRevokedListeners.forEach((cb) =>
@@ -721,11 +789,13 @@ export class PalletTrackRealtimeClient {
 
       case 'auth_error':
       case 'auth_revoked': {
-        this.lastError = data.reason || data.error || 'Session revoked';
+        const revReason = data.reason || data.error || 'Session revoked';
+        if (/switched business/i.test(revReason)) {
+          break;
+        }
+        this.lastError = revReason;
         this.stop();
-        this.authRevokedListeners.forEach((cb) =>
-          cb(data.reason || data.error || 'Session revoked')
-        );
+        this.authRevokedListeners.forEach((cb) => cb(revReason));
         break;
       }
 
@@ -762,6 +832,12 @@ export class PalletTrackRealtimeClient {
 
   private dispatchIncomingEvent(event: ClientRealtimeEvent) {
     if (!event || !event.type) return;
+
+    // Strict client-side tenant boundary check: drop any event from another business
+    const activeBiz = getActiveBusinessId();
+    if (event.businessId && activeBiz && event.businessId !== activeBiz) {
+      return;
+    }
 
     if (event.type === 'presence:updated' && event.payload) {
       this.presenceSummary = event.payload as DeliveryPresenceSummary;
@@ -817,7 +893,7 @@ export class PalletTrackRealtimeClient {
   }
 
   private async fetchCatchUpHttp() {
-    if (!getStoredSessionToken()) return;
+    if (!getStoredSessionToken() || !getActiveBusinessId()) return;
     try {
       const res = await apiFetchRealtimeEvents(
         this.lastSequenceNumber,
@@ -892,7 +968,7 @@ export class PalletTrackRealtimeClient {
   private startFallbackCatchUpLoop() {
     if (this.fallbackPollTimer) return;
     this.fallbackPollTimer = setInterval(() => {
-      if (this.manuallyStopped || !getStoredSessionToken()) return;
+      if (this.manuallyStopped || !getStoredSessionToken() || !getActiveBusinessId()) return;
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
         this.fetchCatchUpHttp().catch(() => {});
         if (!this.reconnectTimer && this.connectionState !== 'connecting') {

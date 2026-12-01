@@ -147,6 +147,7 @@ export interface DocketAttachment {
 
 export interface Delivery {
   id: string;
+  businessId?: string;
   docketNumber: string;
   supplier: string;
   supplierProfile?: SupplierRuleId;
@@ -172,6 +173,7 @@ export interface Delivery {
 
 export interface DocketGroup {
   id: string;
+  businessId?: string;
   name: string;
   deliveryIds: string[];
   createdBy?: string | null;
@@ -221,13 +223,88 @@ export interface AppSettings {
   darkHighContrast: boolean;
 }
 
-export type UserRole = 'super_admin' | 'admin' | 'supervisor' | 'employee' | 'operator';
+export type UserRole =
+  | 'super_admin'
+  | 'business_owner'
+  | 'admin'
+  | 'supervisor'
+  | 'employee'
+  | 'operator';
+
+export type BusinessMemberRole = 'business_owner' | 'admin' | 'supervisor' | 'employee';
+
+export interface BusinessSettings {
+  siteName?: string;
+  siteCode?: string;
+  defaultSupplierProfile?: SupplierRuleId;
+  allowEmployeeDocketUpload?: boolean;
+  requirePinForManualOverride?: boolean;
+}
+
+export interface BusinessSummary {
+  id: string;
+  name: string;
+  slug?: string | null;
+  industry?: string | null;
+  siteName?: string | null;
+  siteCode?: string | null;
+  role: UserRole;
+  active: boolean;
+  memberCount?: number;
+}
+
+export interface BusinessProfile {
+  id: string;
+  name: string;
+  slug?: string | null;
+  abn?: string | null;
+  industry?: string | null;
+  contactPhone?: string | null;
+  contactEmail?: string | null;
+  phone?: string | null;
+  email?: string | null;
+  address?: string | null;
+  siteName?: string | null;
+  siteCode?: string | null;
+  ownerUserId?: string | null;
+  settings: BusinessSettings;
+  active: boolean;
+  createdBy?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  memberCount?: number;
+  deliveryCount?: number;
+}
+
+export interface BusinessInvite {
+  id: string;
+  businessId: string;
+  businessName?: string;
+  inviteCode: string;
+  code?: string;
+  employeeNameHint?: string | null;
+  employeeName?: string | null;
+  employeeCode?: string | null;
+  email?: string | null;
+  role: BusinessMemberRole;
+  status: 'pending' | 'accepted' | 'revoked' | 'expired';
+  createdBy?: string | null;
+  createdByName?: string | null;
+  acceptedBy?: string | null;
+  expiresAt?: string | null;
+  createdAt: string;
+  updatedAt?: string;
+}
 
 export interface UserAccount {
   id: string;
   employeeName: string;
   employeeCode: string;
   role: UserRole;
+  globalRole?: UserRole;
+  activeBusinessId?: string | null;
+  activeBusinessName?: string | null;
+  businesses?: BusinessSummary[];
   active: boolean;
   failedLoginAttempts?: number;
   lockedUntil?: string | null;
@@ -242,6 +319,7 @@ export interface UserAccount {
 export interface WorkerPresence {
   connectionId: string;
   userId: string;
+  businessId?: string;
   employeeName: string;
   employeeCode: string;
   role: string;
@@ -254,6 +332,7 @@ export interface WorkerPresence {
 
 export interface DeliveryPresenceSummary {
   deliveryId: string | null;
+  businessId?: string | null;
   connectedWorkersCount: number;
   deliveryWorkersCount?: number;
   connectedDevicesCount: number;
@@ -262,5 +341,6 @@ export interface DeliveryPresenceSummary {
   allConnectedWorkers: WorkerPresence[];
   timestamp: string;
 }
+
 
 

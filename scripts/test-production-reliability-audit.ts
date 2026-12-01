@@ -288,7 +288,8 @@ async function runAudit() {
         idempotencyKey: 'iso_race_part2_A',
         userId: userA.id,
         employeeName: userA.employeeName,
-      }
+      },
+      'biz_default'
     ),
     serviceIsolateB.updatePartReceivedQuantity(
       'del_audit_concurrency_01',
@@ -301,7 +302,8 @@ async function runAudit() {
         idempotencyKey: 'iso_race_part2_B',
         userId: userB.id,
         employeeName: userB.employeeName,
-      }
+      },
+      'biz_default'
     ),
   ]);
 
@@ -326,7 +328,8 @@ async function runAudit() {
         idempotencyKey: 'iso_inc_part12_pal1',
         userId: userA.id,
         employeeName: userA.employeeName,
-      }
+      },
+      'biz_default'
     ),
     serviceIsolateB.updatePartReceivedQuantity(
       'del_audit_concurrency_01',
@@ -339,11 +342,12 @@ async function runAudit() {
         idempotencyKey: 'iso_inc_part12_pal2',
         userId: userB.id,
         employeeName: userB.employeeName,
-      }
+      },
+      'biz_default'
     ),
   ]);
 
-  const afterIncPart12 = (await serviceIsolateA.getDeliveryById('del_audit_concurrency_01'))?.parts.find(
+  const afterIncPart12 = (await serviceIsolateA.getDeliveryById('del_audit_concurrency_01', 'biz_default'))?.parts.find(
     (p) => p.id === 'part_conc_12'
   );
   assert(
@@ -380,7 +384,7 @@ async function runAudit() {
     `accepted=${batchResponses.filter((r) => r.status === 200).length}/9`
   );
 
-  const finalConcDelivery = await serviceIsolateA.getDeliveryById('del_audit_concurrency_01');
+  const finalConcDelivery = await serviceIsolateA.getDeliveryById('del_audit_concurrency_01', 'biz_default');
   const totalConcReceivedQty = (finalConcDelivery?.parts || []).reduce(
     (sum, p) => sum + (p.receivedQuantity || 0),
     0
@@ -560,7 +564,7 @@ async function runAudit() {
       `idempotentReplay=${retryPart1Res.data.idempotentReplay}`
     );
 
-    const afterOfflineDel = await serviceIsolateA.getDeliveryById('del_audit_offline_02');
+    const afterOfflineDel = await serviceIsolateA.getDeliveryById('del_audit_offline_02', 'biz_default');
     const p1 = afterOfflineDel?.parts.find((p) => p.id === 'p_off_1');
     const p2 = afterOfflineDel?.parts.find((p) => p.id === 'p_off_2');
     const p3 = afterOfflineDel?.parts.find((p) => p.id === 'p_off_3');
@@ -599,6 +603,7 @@ async function runAudit() {
 
   // Publish interleaved events from Isolate 1 and Isolate 2 into shared D1
   const evIso1A = await brokerIsolate1.publishEvent(d1, {
+    businessId: 'biz_default',
     type: 'part:scanned',
     deliveryId: 'del_audit_offline_02',
     partId: 'p_off_1',
@@ -608,6 +613,7 @@ async function runAudit() {
     payload: { partId: 'p_off_1', receivedQuantity: 5 },
   });
   const evIso2A = await brokerIsolate2.publishEvent(d1, {
+    businessId: 'biz_default',
     type: 'part:scanned',
     deliveryId: 'del_audit_offline_02',
     partId: 'p_off_2',
@@ -617,6 +623,7 @@ async function runAudit() {
     payload: { partId: 'p_off_2', receivedQuantity: 8 },
   });
   const evIso1B = await brokerIsolate1.publishEvent(d1, {
+    businessId: 'biz_default',
     type: 'part:scanned',
     deliveryId: 'del_audit_offline_02',
     partId: 'p_off_3',
@@ -637,11 +644,18 @@ async function runAudit() {
   // 3B. Cold isolate (Isolate 3) receives a WebSocket connection with lastSeq = evIso1A.sequenceNumber
   const brokerIsolate3 = new PalletTrackRealtimeBroker({ disableIntervalTimer: true });
   const wsClientOnIso3 = new MockSocket();
-  await brokerIsolate3.getLatestSequenceNumber(d1);
+  await brokerIsolate3.getLatestSequenceNumber(d1, 'biz_default');
   const connId3 = brokerIsolate3.registerClient(
     wsClientOnIso3,
-    userC,
+    {
+      ...userC,
+      globalRole: userC.globalRole || userC.role,
+      activeBusinessId: 'biz_default',
+      activeBusinessName: 'Default Business',
+      businesses: userC.businesses || [],
+    },
     tokenC,
+    'biz_default',
     'del_audit_offline_02',
     evIso1A.sequenceNumber,
     d1
@@ -961,7 +975,7 @@ async function runAudit() {
 
   const roundTripsAfterWarmup = coldRoundTrips;
   const stmtsAfterWarmup = coldStatementsExecuted;
-  await coldServices[0].listDeliveries();
+  await coldServices[0].listDeliveries('biz_default');
   const roundTripsForGetDeliveries = coldRoundTrips - roundTripsAfterWarmup;
 
   assert(
@@ -1101,7 +1115,7 @@ async function runAudit() {
     //    AND a newer local version (e.g. version = 999) on Part 1 to test version protection
     // 2. A brand-new local-only delivery 'del_local_only_6001' created while offline, with an uploaded photo
     // 3. A duplicate docket entry with different casing ('audit-conc-1001') to verify duplicate prevention
-    const centralBeforeSync = await serviceIsolateA.getDeliveryById('del_audit_concurrency_01');
+    const centralBeforeSync = await serviceIsolateA.getDeliveryById('del_audit_concurrency_01', 'biz_default');
     if (!centralBeforeSync) throw new Error('Expected del_audit_concurrency_01 in D1');
 
     const localPhotoAttachment = {
@@ -1197,7 +1211,7 @@ async function runAudit() {
     );
 
     // Verify 6C: Local-only delivery was migrated to central D1 and its photo preserved
-    const migratedInD1 = await serviceIsolateA.getDeliveryById('del_local_only_6001');
+    const migratedInD1 = await serviceIsolateA.getDeliveryById('del_local_only_6001', 'biz_default');
     const syncedLocalMig = syncedDeliveries.find((d) => d.id === 'del_local_only_6001');
     assert(
       Boolean(migratedInD1) &&

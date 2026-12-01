@@ -497,8 +497,8 @@ async function runTests() {
 
     // Re-instantiate service on same DB to simulate server restart
     const restartedService = new PalletTrackDbService(db);
-    const docketsAfterRestart = await restartedService.listDeliveries();
-    const groupsAfterRestart = await restartedService.listGroups();
+    const docketsAfterRestart = await restartedService.listDeliveries('biz_default');
+    const groupsAfterRestart = await restartedService.listGroups('biz_default');
     assert(docketsAfterRestart.length === 0, 'After Clear All + restart: 0 dockets remain');
     assert(groupsAfterRestart.length === 0, 'After Clear All + restart: 0 groups remain');
 

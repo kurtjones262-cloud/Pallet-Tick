@@ -27,6 +27,7 @@ export interface ActiveInterval {
 
 export interface ScanningSessionRecord {
   id: string;
+  businessId?: string | null;
   deliveryId: string | null;
   deliveryIds: string[];
   groupId: string | null;
@@ -419,6 +420,28 @@ export function computeScanningTimeSummary(
 // LOCAL PERSISTENCE & OFFLINE-FIRST STORAGE
 // ============================================================================
 
+const ACTIVE_BUSINESS_KEY = 'parttrack_active_business_id';
+
+function getScanningBusinessScope(): string {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const val = localStorage.getItem(ACTIVE_BUSINESS_KEY);
+      if (val && val.trim()) return val.trim();
+    }
+  } catch {
+    // ignore
+  }
+  return 'biz_default';
+}
+
+function getScopedScanningSessionsKey(): string {
+  return `${SCANNING_SESSIONS_STORAGE_KEY}::${getScanningBusinessScope()}`;
+}
+
+export function notifyScanningSessionsScopeChanged(): void {
+  notifySessionsUpdated();
+}
+
 function notifySessionsUpdated(): void {
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
     window.dispatchEvent(new CustomEvent(SCANNING_SESSIONS_UPDATED_EVENT));
@@ -428,16 +451,27 @@ function notifySessionsUpdated(): void {
 export function getStoredScanningSessions(): ScanningSessionRecord[] {
   if (typeof localStorage === 'undefined') return [];
   try {
-    const raw = localStorage.getItem(SCANNING_SESSIONS_STORAGE_KEY);
+    const scope = getScanningBusinessScope();
+    let raw = localStorage.getItem(`${SCANNING_SESSIONS_STORAGE_KEY}::${scope}`);
+    if (!raw && scope === 'biz_default') {
+      raw = localStorage.getItem(SCANNING_SESSIONS_STORAGE_KEY);
+    }
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     return parsed
-      .filter((s) => s && typeof s.id === 'string' && Array.isArray(s.intervals))
+      .filter(
+        (s) =>
+          s &&
+          typeof s.id === 'string' &&
+          Array.isArray(s.intervals) &&
+          (!s.businessId || s.businessId === scope)
+      )
       .map((s) => {
         const merged = mergeActiveIntervals(s.intervals);
         return {
           ...s,
+          businessId: typeof s.businessId === 'string' ? s.businessId : scope,
           deliveryId: typeof s.deliveryId === 'string' ? s.deliveryId : null,
           deliveryIds: Array.isArray(s.deliveryIds)
             ? Array.from(new Set(s.deliveryIds.filter((id: unknown) => typeof id === 'string')))
@@ -460,10 +494,12 @@ export function getStoredScanningSessions(): ScanningSessionRecord[] {
 export function saveStoredScanningSessions(sessions: ScanningSessionRecord[]): void {
   if (typeof localStorage === 'undefined') return;
   try {
+    const scope = getScanningBusinessScope();
     const sorted = [...sessions]
+      .map((s) => ({ ...s, businessId: s.businessId || scope }))
       .sort((a, b) => (Date.parse(b.updatedAt || b.startedAt) || 0) - (Date.parse(a.updatedAt || a.startedAt) || 0))
       .slice(0, MAX_STORED_SESSIONS);
-    localStorage.setItem(SCANNING_SESSIONS_STORAGE_KEY, JSON.stringify(sorted));
+    localStorage.setItem(getScopedScanningSessionsKey(), JSON.stringify(sorted));
     notifySessionsUpdated();
   } catch {
     // Ignore storage quota errors gracefully
@@ -662,6 +698,7 @@ export class ActiveScanningSessionController {
 
     this.currentSession = {
       id,
+      businessId: getScanningBusinessScope(),
       deliveryId: params.deliveryId ?? null,
       deliveryIds: Array.from(deliveryIds),
       groupId: params.groupId ?? null,

@@ -1070,13 +1070,17 @@ async function runTests() {
       employeeName: 'Heartbeat Tester',
       employeeCode: 'HB-01',
       role: 'operator' as const,
+      globalRole: 'operator' as const,
+      activeBusinessId: 'biz_default',
+      activeBusinessName: 'Default Business',
+      businesses: [],
       active: true,
     };
 
-    const conn1 = broker.registerClient(mockSocket1, mockUser, 'tok_hb_1', null);
+    const conn1 = broker.registerClient(mockSocket1, mockUser, 'tok_hb_1', 'biz_default', null);
     const runningAfterFirst = broker.isHeartbeatRunning() === true;
 
-    const conn2 = broker.registerClient(mockSocket2, mockUser, 'tok_hb_2', null);
+    const conn2 = broker.registerClient(mockSocket2, mockUser, 'tok_hb_2', 'biz_default', null);
     const runningAfterSecond = broker.isHeartbeatRunning() === true;
 
     broker.pruneStaleConnectionsAndPing();

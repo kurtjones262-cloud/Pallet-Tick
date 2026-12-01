@@ -1,9 +1,10 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import {
   Users,
   UserPlus,
   Shield,
   ShieldAlert,
+  Crown,
   UserCheck,
   HardHat,
   Search,
@@ -15,16 +16,30 @@ import {
   Loader2,
   CheckCircle2,
   Lock,
+  Unlock,
   Building2,
+  Ticket,
+  Copy,
+  Check,
+  Ban,
 } from 'lucide-react';
 import {
   apiGetUsers,
   apiCreateUser,
   apiUpdateUser,
   apiResetUserPin,
+  apiUnlockUser,
   apiDeleteUser,
+  apiListBusinessInvites,
+  apiCreateBusinessInvite,
+  apiRevokeBusinessInvite,
 } from '../services/palletTrackApi';
-import { UserAccount, UserRole } from '../types/delivery';
+import {
+  BusinessInvite,
+  BusinessMemberRole,
+  UserAccount,
+  UserRole,
+} from '../types/delivery';
 
 interface UserManagementModalProps {
   isOpen: boolean;
@@ -32,17 +47,28 @@ interface UserManagementModalProps {
   currentUser: UserAccount;
 }
 
+function getLockoutRemainingMinutes(lockedUntil?: string | null): number {
+  if (!lockedUntil) return 0;
+  const ms = Date.parse(lockedUntil) - Date.now();
+  if (!Number.isFinite(ms) || ms <= 0) return 0;
+  return Math.max(1, Math.ceil(ms / 60_000));
+}
+
 export const UserManagementModal: React.FC<UserManagementModalProps> = ({
   isOpen,
   onClose,
   currentUser,
 }) => {
+  const [activeSubTab, setActiveSubTab] = useState<'employees' | 'invites'>('employees');
   const [users, setUsers] = useState<UserAccount[]>([]);
+  const [invites, setInvites] = useState<BusinessInvite[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [roleFilter, setRoleFilter] = useState<'all' | UserRole>('all');
   const [isLoading, setIsLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const [unlockingUserId, setUnlockingUserId] = useState<string | null>(null);
+  const [copiedCode, setCopiedCode] = useState<string | null>(null);
 
   // Sub-modal states
   const [isAddUserOpen, setIsAddUserOpen] = useState(false);
@@ -61,30 +87,55 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
   // Form state for Reset PIN
   const [newPin, setNewPin] = useState('');
 
-  const isCurrentUserSuperAdmin = currentUser.role === 'super_admin';
+  // Invite form state
+  const [inviteRole, setInviteRole] = useState<BusinessMemberRole>('employee');
+  const [inviteNameHint, setInviteNameHint] = useState('');
+  const [inviteCodeHint, setInviteCodeHint] = useState('');
+  const [isCreatingInvite, setIsCreatingInvite] = useState(false);
 
-  const loadUsers = useCallback(async () => {
+  const isCurrentUserSuperAdmin =
+    currentUser.role === 'super_admin' || currentUser.globalRole === 'super_admin';
+  const isCurrentUserOwner = currentUser.role === 'business_owner';
+  const isCurrentUserAdmin = currentUser.role === 'admin';
+  const isCurrentUserSupervisorOnly =
+    currentUser.role === 'supervisor' && !isCurrentUserSuperAdmin;
+  const canManageAccounts =
+    isCurrentUserSuperAdmin || isCurrentUserOwner || isCurrentUserAdmin;
+  const canUnlockAccounts = canManageAccounts || isCurrentUserSupervisorOnly;
+
+  const activeBusinessLabel = currentUser.activeBusinessName || 'Active Business';
+
+  const loadData = useCallback(async () => {
     setIsLoading(true);
     setErrorMessage(null);
     try {
-      const data = await apiGetUsers();
-      setUsers(data);
+      const [userList, inviteList] = await Promise.all([
+        apiGetUsers(),
+        canManageAccounts ? apiListBusinessInvites().catch(() => []) : Promise.resolve([]),
+      ]);
+      setUsers(userList);
+      setInvites(inviteList);
     } catch (err: any) {
-      setErrorMessage(err?.message || 'Failed to load user accounts.');
+      setErrorMessage(err?.message || 'Failed to load staff accounts.');
     } finally {
       setIsLoading(false);
     }
-  }, []);
+  }, [canManageAccounts]);
 
   useEffect(() => {
     if (isOpen) {
-      loadUsers();
+      setActiveSubTab('employees');
+      loadData();
     }
-  }, [isOpen, loadUsers]);
+  }, [isOpen, loadData]);
+
+  const lockedUsers = useMemo(
+    () => users.filter((u) => getLockoutRemainingMinutes(u.lockedUntil) > 0),
+    [users]
+  );
 
   if (!isOpen) return null;
 
-  // Filtered users
   const filteredUsers = users.filter((u) => {
     const matchesQuery =
       u.employeeName.toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -93,6 +144,25 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
     const matchesRole = roleFilter === 'all' || normalizedRole === roleFilter;
     return matchesQuery && matchesRole;
   });
+
+  const canModifyTargetUser = (target: UserAccount): boolean => {
+    if (!canManageAccounts) return false;
+    const targetIsSuper =
+      target.role === 'super_admin' || target.globalRole === 'super_admin';
+    if (targetIsSuper) return isCurrentUserSuperAdmin;
+    if (target.role === 'business_owner') {
+      return isCurrentUserSuperAdmin || isCurrentUserOwner;
+    }
+    return true;
+  };
+
+  const canUnlockTargetUser = (target: UserAccount): boolean => {
+    if (!canUnlockAccounts) return false;
+    const targetIsSuper =
+      target.role === 'super_admin' || target.globalRole === 'super_admin';
+    if (targetIsSuper && !isCurrentUserSuperAdmin) return false;
+    return true;
+  };
 
   const handleOpenAdd = () => {
     setFormName('');
@@ -122,6 +192,23 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
     setSuccessMessage(null);
   };
 
+  const handleUnlockAccount = async (user: UserAccount) => {
+    setUnlockingUserId(user.id);
+    setErrorMessage(null);
+    setSuccessMessage(null);
+    try {
+      await apiUnlockUser(user.id);
+      setSuccessMessage(
+        `Removed 15-minute PIN lockout for ${user.employeeName} (${user.employeeCode}). They can sign in immediately.`
+      );
+      await loadData();
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Failed to unlock employee account.');
+    } finally {
+      setUnlockingUserId(null);
+    }
+  };
+
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormSubmitting(true);
@@ -139,9 +226,11 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
         pin: formPin.trim(),
       });
 
-      setSuccessMessage(`Account ${formName} (${formCode.toUpperCase()}) created with role ${formRole.toUpperCase()}.`);
+      setSuccessMessage(
+        `Account ${formName} (${formCode.toUpperCase()}) created with role ${formRole.replace('_', ' ').toUpperCase()}.`
+      );
       setIsAddUserOpen(false);
-      await loadUsers();
+      await loadData();
     } catch (err: any) {
       setErrorMessage(err?.message || 'Failed to create account.');
     } finally {
@@ -166,7 +255,7 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
 
       setSuccessMessage(`Updated account ${formName}.`);
       setEditingUser(null);
-      await loadUsers();
+      await loadData();
     } catch (err: any) {
       setErrorMessage(err?.message || 'Failed to update account.');
     } finally {
@@ -187,9 +276,11 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
       }
 
       await apiResetUserPin(resetPinUser.id, newPin.trim());
-      setSuccessMessage(`PIN reset successfully for ${resetPinUser.employeeName}. Active sessions revoked.`);
+      setSuccessMessage(
+        `PIN reset successfully for ${resetPinUser.employeeName}. Lockouts cleared and active sessions revoked.`
+      );
       setResetPinUser(null);
-      await loadUsers();
+      await loadData();
     } catch (err: any) {
       setErrorMessage(err?.message || 'Failed to reset PIN.');
     } finally {
@@ -203,14 +294,61 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
     setErrorMessage(null);
 
     try {
-      await apiDeleteUser(deletingUser.id);
-      setSuccessMessage(`Account deleted while preserving all historical scan records.`);
+      const res = await apiDeleteUser(deletingUser.id);
+      setSuccessMessage(
+        res.message || 'Employee removed from this business while preserving all historical scan records.'
+      );
       setDeletingUser(null);
-      await loadUsers();
+      await loadData();
     } catch (err: any) {
-      setErrorMessage(err?.message || 'Failed to delete account.');
+      setErrorMessage(err?.message || 'Failed to remove employee.');
     } finally {
       setFormSubmitting(false);
+    }
+  };
+
+  const handleCreateInvite = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsCreatingInvite(true);
+    setErrorMessage(null);
+    setSuccessMessage(null);
+    try {
+      const created = await apiCreateBusinessInvite({
+        role: inviteRole,
+        employeeNameHint: inviteNameHint.trim() || undefined,
+        employeeCodeHint: inviteCodeHint.trim().toUpperCase() || undefined,
+      });
+      setInviteNameHint('');
+      setInviteCodeHint('');
+      setSuccessMessage(
+        `Invite code ${created.inviteCode} created for ${created.role.replace('_', ' ').toUpperCase()}.`
+      );
+      await loadData();
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Failed to create invite code.');
+    } finally {
+      setIsCreatingInvite(false);
+    }
+  };
+
+  const handleRevokeInvite = async (inviteId: string) => {
+    setErrorMessage(null);
+    try {
+      await apiRevokeBusinessInvite(inviteId);
+      setSuccessMessage('Invite revoked.');
+      await loadData();
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Failed to revoke invite.');
+    }
+  };
+
+  const handleCopyInviteCode = (code: string) => {
+    try {
+      navigator.clipboard?.writeText(code);
+      setCopiedCode(code);
+      setTimeout(() => setCopiedCode((prev) => (prev === code ? null : prev)), 2000);
+    } catch {
+      // Ignore clipboard failures in restricted frames
     }
   };
 
@@ -221,6 +359,13 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
           <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-[10px] font-mono font-bold uppercase bg-amber-950/80 border border-amber-500/40 text-amber-300">
             <ShieldAlert className="w-3 h-3 text-amber-400" />
             SUPER ADMIN
+          </span>
+        );
+      case 'business_owner':
+        return (
+          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-[10px] font-mono font-bold uppercase bg-emerald-950/80 border border-emerald-500/40 text-emerald-300">
+            <Crown className="w-3 h-3 text-emerald-400" />
+            OWNER
           </span>
         );
       case 'admin':
@@ -251,252 +396,504 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
 
   const availableRolesForAssignment: Array<{ role: UserRole; label: string; desc: string }> = [
     { role: 'employee', label: 'Employee', desc: 'Scanning & workshop' },
-    { role: 'supervisor', label: 'Supervisor', desc: 'Orders & operations' },
-    { role: 'admin', label: 'Admin', desc: 'Manage users & orders' },
+    { role: 'supervisor', label: 'Supervisor', desc: 'Orders, ops & unlock' },
+    { role: 'admin', label: 'Admin', desc: 'Staff, dockets & settings' },
+    ...(isCurrentUserSuperAdmin || isCurrentUserOwner
+      ? [{ role: 'business_owner' as UserRole, label: 'Business Owner', desc: 'Full business control' }]
+      : []),
     ...(isCurrentUserSuperAdmin
-      ? [{ role: 'super_admin' as UserRole, label: 'Super Admin', desc: 'Unrestricted access' }]
+      ? [{ role: 'super_admin' as UserRole, label: 'Super Admin', desc: 'Global platform access' }]
       : []),
   ];
+
+  const availableInviteRoles: Array<{ role: BusinessMemberRole; label: string }> = [
+    { role: 'employee', label: 'Employee' },
+    { role: 'supervisor', label: 'Supervisor' },
+    { role: 'admin', label: 'Admin' },
+    ...(isCurrentUserSuperAdmin || isCurrentUserOwner
+      ? [{ role: 'business_owner' as BusinessMemberRole, label: 'Business Owner' }]
+      : []),
+  ];
+
+  const pendingInvitesCount = invites.filter((i) => i.status === 'pending').length;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/85 backdrop-blur-md animate-fade-in">
       <div className="w-full max-w-4xl max-h-[90vh] bg-[var(--pt-surface)] border border-[var(--pt-border)] rounded-2xl shadow-2xl overflow-hidden flex flex-col">
         {/* Modal Header */}
         <div className="p-4 sm:p-5 bg-[var(--pt-bg)] border-b border-[var(--pt-border)] flex items-center justify-between shrink-0">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-[rgba(var(--pt-accent-rgb),0.14)] border border-[var(--pt-accent)] flex items-center justify-center text-[var(--pt-accent-bright)] shadow-[0_0_16px_rgba(var(--pt-accent-rgb),0.25)]">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-[rgba(var(--pt-accent-rgb),0.14)] border border-[var(--pt-accent)] flex items-center justify-center text-[var(--pt-accent-bright)] shadow-[0_0_16px_rgba(var(--pt-accent-rgb),0.25)] shrink-0">
               <Users className="w-5 h-5" />
             </div>
-            <div>
-              <div className="flex items-center gap-2">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
                 <h2 className="text-base font-extrabold text-white font-mono uppercase tracking-wide">
-                  User & Role Management
+                  {isCurrentUserSupervisorOnly
+                    ? 'Staff Directory & PIN Lockouts'
+                    : 'Staff & Role Management'}
                 </h2>
-                <span className="text-[10px] px-2 py-0.5 rounded-lg bg-[rgba(var(--pt-accent-rgb),0.16)] border border-[var(--pt-accent)] text-[var(--pt-accent-bright)] font-mono font-bold">
-                  4-TIER RBAC
+                <span className="text-[10px] px-2 py-0.5 rounded-lg bg-[#00D979]/15 border border-[#00D979]/40 text-[#00D979] font-mono font-bold truncate max-w-[180px]">
+                  {activeBusinessLabel}
                 </span>
               </div>
               <p className="text-xs text-[#9E97B8] font-sans">
-                Manage Super Admin, Admin, Supervisor, and Employee accounts, PINs, and audit trails.
+                {isCurrentUserSupervisorOnly
+                  ? 'Monitor staff activity and immediately remove active 15-minute PIN lockouts.'
+                  : 'Manage employees, invites, PINs, lockouts, and 5-tier RBAC roles for this business.'}
               </p>
             </div>
           </div>
           <button
             onClick={onClose}
-            className="w-8 h-8 rounded-lg text-[#9E97B8] hover:text-white hover:bg-white/5 flex items-center justify-center cursor-pointer transition-colors"
+            className="w-8 h-8 rounded-lg text-[#9E97B8] hover:text-white hover:bg-white/5 flex items-center justify-center cursor-pointer transition-colors shrink-0"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
+        {/* Active PIN Lockout Alert Banner (Visible to Supervisors & All Admins) */}
+        {lockedUsers.length > 0 && (
+          <div className="mx-4 sm:mx-5 mt-3 p-3 rounded-xl bg-[#F59E0B]/15 border border-[#F59E0B]/40 text-amber-200 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Lock className="w-4 h-4 shrink-0 text-[#F59E0B]" />
+              <span>
+                <strong>
+                  {lockedUsers.length} {lockedUsers.length === 1 ? 'account is' : 'accounts are'}
+                </strong>{' '}
+                currently in a 15-minute PIN lockout. Click <strong>Unlock</strong> below to restore access immediately.
+              </span>
+            </div>
+          </div>
+        )}
+
         {/* Global Notifications */}
         {errorMessage && (
-          <div className="mx-5 mt-4 p-3 rounded-xl bg-[#EF4444]/15 border border-[#EF4444]/40 text-red-200 text-xs flex items-center gap-2">
+          <div className="mx-4 sm:mx-5 mt-3 p-3 rounded-xl bg-[#EF4444]/15 border border-[#EF4444]/40 text-red-200 text-xs flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 shrink-0 text-[#EF4444]" />
             <span>{errorMessage}</span>
           </div>
         )}
         {successMessage && (
-          <div className="mx-5 mt-4 p-3 rounded-xl bg-[#00D979]/15 border border-[#00D979]/40 text-emerald-200 text-xs flex items-center gap-2">
+          <div className="mx-4 sm:mx-5 mt-3 p-3 rounded-xl bg-[#00D979]/15 border border-[#00D979]/40 text-emerald-200 text-xs flex items-center gap-2">
             <CheckCircle2 className="w-4 h-4 shrink-0 text-[#00D979]" />
             <span>{successMessage}</span>
           </div>
         )}
 
-        {/* Toolbar: Search, Filters, Add Button */}
-        <div className="p-4 sm:px-5 border-b border-[var(--pt-border)] flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 shrink-0 bg-[var(--pt-card)]/60">
-          <div className="flex flex-wrap items-center gap-2 flex-1">
-            {/* Search Input */}
-            <div className="relative flex-1 min-w-[180px] max-w-sm">
-              <Search className="absolute left-3 top-2.5 w-4 h-4 text-[#6B6485]" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search by name or identifier..."
-                className="w-full pl-9 pr-3 py-1.5 bg-[var(--pt-bg)] border border-[var(--pt-border)] rounded-xl text-white font-sans text-xs focus:outline-none focus:border-[var(--pt-accent)] placeholder:text-[#6B6485]"
-              />
-            </div>
-
-            {/* Role Filter Tabs */}
-            <div className="flex items-center gap-1 bg-[var(--pt-bg)] p-1 rounded-xl border border-[var(--pt-border)]">
-              {(
-                [
-                  { id: 'all', label: 'All' },
-                  { id: 'super_admin', label: 'Super Admin' },
-                  { id: 'admin', label: 'Admin' },
-                  { id: 'supervisor', label: 'Supervisor' },
-                  { id: 'employee', label: 'Employee' },
-                ] as const
-              ).map((r) => (
-                <button
-                  key={r.id}
-                  type="button"
-                  onClick={() => setRoleFilter(r.id as 'all' | UserRole)}
-                  className={`px-2 py-1 text-[10px] font-mono font-bold uppercase rounded-lg cursor-pointer transition-colors ${
-                    roleFilter === r.id
-                      ? 'bg-[rgba(var(--pt-accent-rgb),0.2)] text-[var(--pt-accent-bright)] border border-[var(--pt-accent)]'
-                      : 'text-[#9E97B8] hover:text-white'
-                  }`}
-                >
-                  {r.label}
-                </button>
-              ))}
-            </div>
+        {/* Sub-Tabs for Managers (Employees vs Invites) */}
+        {canManageAccounts && (
+          <div className="px-4 sm:px-5 pt-3 border-b border-[var(--pt-border)] flex items-center gap-2 bg-[var(--pt-card)]/40 shrink-0">
+            <button
+              type="button"
+              onClick={() => setActiveSubTab('employees')}
+              className={`px-3.5 py-2 text-xs font-mono font-bold uppercase tracking-wider border-b-2 transition-colors cursor-pointer ${
+                activeSubTab === 'employees'
+                  ? 'border-[var(--pt-accent-bright)] text-white'
+                  : 'border-transparent text-[#9E97B8] hover:text-white'
+              }`}
+            >
+              Employees ({users.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveSubTab('invites')}
+              className={`px-3.5 py-2 text-xs font-mono font-bold uppercase tracking-wider border-b-2 transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
+                activeSubTab === 'invites'
+                  ? 'border-[#00D979] text-white'
+                  : 'border-transparent text-[#9E97B8] hover:text-white'
+              }`}
+            >
+              <Ticket className="w-3.5 h-3.5" />
+              <span>Invites ({pendingInvitesCount})</span>
+            </button>
           </div>
+        )}
 
-          <button
-            type="button"
-            onClick={handleOpenAdd}
-            className="px-4 py-2 rounded-xl pt-btn-primary font-bold font-mono text-xs uppercase tracking-wider transition-all cursor-pointer flex items-center justify-center gap-1.5 shrink-0"
-          >
-            <UserPlus className="w-4 h-4" />
-            <span>Add Account</span>
-          </button>
-        </div>
+        {activeSubTab === 'employees' ? (
+          <>
+            {/* Toolbar: Search, Filters, Add Button */}
+            <div className="p-4 sm:px-5 border-b border-[var(--pt-border)] flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 shrink-0 bg-[var(--pt-card)]/60">
+              <div className="flex flex-wrap items-center gap-2 flex-1">
+                <div className="relative flex-1 min-w-[180px] max-w-sm">
+                  <Search className="absolute left-3 top-2.5 w-4 h-4 text-[#6B6485]" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search by name or identifier..."
+                    className="w-full pl-9 pr-3 py-1.5 bg-[var(--pt-bg)] border border-[var(--pt-border)] rounded-xl text-white font-sans text-xs focus:outline-none focus:border-[var(--pt-accent)] placeholder:text-[#6B6485]"
+                  />
+                </div>
 
-        {/* Employee Accounts Table */}
-        <div className="flex-1 overflow-y-auto p-4 sm:p-5">
-          {isLoading ? (
-            <div className="py-12 flex flex-col items-center justify-center text-[#9E97B8] gap-2">
-              <Loader2 className="w-6 h-6 animate-spin text-[var(--pt-accent-bright)]" />
-              <span className="text-xs font-mono">Loading accounts...</span>
+                {/* Role Filter Tabs */}
+                <div className="flex flex-wrap items-center gap-1 bg-[var(--pt-bg)] p-1 rounded-xl border border-[var(--pt-border)]">
+                  {(
+                    [
+                      { id: 'all', label: 'All' },
+                      { id: 'business_owner', label: 'Owner' },
+                      { id: 'admin', label: 'Admin' },
+                      { id: 'supervisor', label: 'Supervisor' },
+                      { id: 'employee', label: 'Employee' },
+                    ] as const
+                  ).map((r) => (
+                    <button
+                      key={r.id}
+                      type="button"
+                      onClick={() => setRoleFilter(r.id as 'all' | UserRole)}
+                      className={`px-2 py-1 text-[10px] font-mono font-bold uppercase rounded-lg cursor-pointer transition-colors ${
+                        roleFilter === r.id
+                          ? 'bg-[rgba(var(--pt-accent-rgb),0.2)] text-[var(--pt-accent-bright)] border border-[var(--pt-accent)]'
+                          : 'text-[#9E97B8] hover:text-white'
+                      }`}
+                    >
+                      {r.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {canManageAccounts && (
+                <button
+                  type="button"
+                  onClick={handleOpenAdd}
+                  className="px-4 py-2 rounded-xl pt-btn-primary font-bold font-mono text-xs uppercase tracking-wider transition-all cursor-pointer flex items-center justify-center gap-1.5 shrink-0"
+                >
+                  <UserPlus className="w-4 h-4" />
+                  <span>Add Employee</span>
+                </button>
+              )}
             </div>
-          ) : filteredUsers.length === 0 ? (
-            <div className="py-12 text-center text-[#6B6485] font-mono text-xs">
-              No accounts found matching "{searchQuery}".
-            </div>
-          ) : (
-            <div className="border border-[var(--pt-border)] rounded-2xl overflow-hidden bg-[var(--pt-bg)]">
-              <table className="w-full text-left text-xs border-collapse">
-                <thead>
-                  <tr className="bg-[var(--pt-card)] border-b border-[var(--pt-border)] text-[10px] font-mono uppercase text-[#9E97B8] tracking-wider">
-                    <th className="py-3 px-3.5">Account / Identifier</th>
-                    <th className="py-3 px-3">Role</th>
-                    <th className="py-3 px-3 hidden sm:table-cell">Company / Site</th>
-                    <th className="py-3 px-3">Status</th>
-                    <th className="py-3 px-3 hidden md:table-cell">Audit & Activity</th>
-                    <th className="py-3 px-3 text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[var(--pt-border)]/60">
-                  {filteredUsers.map((u) => {
-                    const isSelf = u.id === currentUser.id;
-                    const isTargetSuperAdmin = u.role === 'super_admin';
-                    // Admins cannot edit, reset PIN, or delete a Super Admin
-                    const canModifyTarget = isCurrentUserSuperAdmin || !isTargetSuperAdmin;
 
-                    return (
-                      <tr key={u.id} className="hover:bg-white/[0.02] transition-colors">
-                        <td className="py-3 px-3.5">
-                          <div className="font-bold text-white flex items-center gap-2">
-                            <span>{u.employeeName}</span>
-                            {isSelf && (
-                              <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-[rgba(var(--pt-accent-rgb),0.2)] text-[var(--pt-accent-bright)] border border-[var(--pt-accent)]">
-                                YOU
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[11px] font-mono text-[var(--pt-accent-bright)] tracking-wider">
-                            {u.employeeCode}
-                          </div>
-                        </td>
-
-                        <td className="py-3 px-3 whitespace-nowrap">{getRoleBadge(u.role)}</td>
-
-                        <td className="py-3 px-3 hidden sm:table-cell whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1.5 text-[11px] text-[#9E97B8] font-mono">
-                            <Building2 className="w-3.5 h-3.5 text-[var(--pt-accent-bright)]" />
-                            <span>Main Manufacturing Facility · WH-01</span>
-                          </div>
-                        </td>
-
-                        <td className="py-3 px-3 whitespace-nowrap">
-                          {u.active ? (
-                            <span className="inline-flex items-center gap-1 text-[11px] text-[#00D979] font-mono font-bold">
-                              <span className="w-1.5 h-1.5 rounded-full bg-[#00D979]" />
-                              Active
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 text-[11px] text-[#EF4444] font-mono font-bold">
-                              <span className="w-1.5 h-1.5 rounded-full bg-[#EF4444]" />
-                              Deactivated
-                            </span>
-                          )}
-                        </td>
-
-                        <td className="py-3 px-3 hidden md:table-cell text-[#9E97B8] font-mono text-[11px]">
-                          <div>
-                            <span className="text-white font-bold">{u.totalScans || 0}</span> scans
-                            {u.createdAt && (
-                              <span className="text-[#6B6485] text-[10px] ml-2">
-                                · Created {new Date(u.createdAt).toLocaleDateString()}
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[10px] text-[#6B6485] truncate max-w-[200px]">
-                            {u.lastLoginAt
-                              ? `Last login: ${new Date(u.lastLoginAt).toLocaleDateString()}`
-                              : 'Never logged in'}
-                          </div>
-                        </td>
-
-                        <td className="py-3 px-3 text-right whitespace-nowrap">
-                          {canModifyTarget ? (
-                            <div className="flex items-center justify-end gap-1.5">
-                              {/* Reset PIN */}
-                              <button
-                                type="button"
-                                onClick={() => handleOpenResetPin(u)}
-                                title="Reset 4-digit PIN"
-                                className="p-1.5 rounded-lg bg-white/5 hover:bg-[rgba(var(--pt-accent-rgb),0.2)] hover:text-[var(--pt-accent-bright)] text-[#9E97B8] transition-colors cursor-pointer"
-                              >
-                                <KeyRound className="w-3.5 h-3.5" />
-                              </button>
-
-                              {/* Edit */}
-                              <button
-                                type="button"
-                                onClick={() => handleOpenEdit(u)}
-                                title="Edit account & role"
-                                className="p-1.5 rounded-lg bg-white/5 hover:bg-white/10 hover:text-white text-[#9E97B8] transition-colors cursor-pointer"
-                              >
-                                <Edit2 className="w-3.5 h-3.5" />
-                              </button>
-
-                              {/* Delete (if not self) */}
-                              {!isSelf && (
-                                <button
-                                  type="button"
-                                  onClick={() => setDeletingUser(u)}
-                                  title="Delete account"
-                                  className="p-1.5 rounded-lg bg-white/5 hover:bg-[#EF4444]/20 hover:text-[#EF4444] text-[#9E97B8] transition-colors cursor-pointer"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              )}
-                            </div>
-                          ) : (
-                            <span className="text-[10px] font-mono text-amber-400/70">
-                              Protected Super Admin
-                            </span>
-                          )}
-                        </td>
+            {/* Employee Accounts Table */}
+            <div className="flex-1 overflow-y-auto p-4 sm:p-5">
+              {isLoading ? (
+                <div className="py-12 flex flex-col items-center justify-center text-[#9E97B8] gap-2">
+                  <Loader2 className="w-6 h-6 animate-spin text-[var(--pt-accent-bright)]" />
+                  <span className="text-xs font-mono">Loading accounts...</span>
+                </div>
+              ) : filteredUsers.length === 0 ? (
+                <div className="py-12 text-center text-[#6B6485] font-mono text-xs">
+                  No accounts found matching "{searchQuery}".
+                </div>
+              ) : (
+                <div className="border border-[var(--pt-border)] rounded-2xl overflow-x-auto bg-[var(--pt-bg)]">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead>
+                      <tr className="bg-[var(--pt-card)] border-b border-[var(--pt-border)] text-[10px] font-mono uppercase text-[#9E97B8] tracking-wider">
+                        <th className="py-3 px-3.5">Account / Identifier</th>
+                        <th className="py-3 px-3">Role</th>
+                        <th className="py-3 px-3 hidden lg:table-cell">Business</th>
+                        <th className="py-3 px-3">Status</th>
+                        <th className="py-3 px-3 hidden md:table-cell">Activity</th>
+                        <th className="py-3 px-3 text-right">Actions</th>
                       </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--pt-border)]/60">
+                      {filteredUsers.map((u) => {
+                        const isSelf = u.id === currentUser.id;
+                        const lockoutMins = getLockoutRemainingMinutes(u.lockedUntil);
+                        const isUserLocked = lockoutMins > 0;
+                        const canModify = canModifyTargetUser(u);
+                        const canUnlock = isUserLocked && canUnlockTargetUser(u);
+
+                        return (
+                          <tr
+                            key={u.id}
+                            className={`transition-colors ${
+                              isUserLocked
+                                ? 'bg-[#F59E0B]/[0.06] hover:bg-[#F59E0B]/[0.1]'
+                                : 'hover:bg-white/[0.02]'
+                            }`}
+                          >
+                            <td className="py-3 px-3.5">
+                              <div className="font-bold text-white flex items-center gap-2">
+                                <span>{u.employeeName}</span>
+                                {isSelf && (
+                                  <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-[rgba(var(--pt-accent-rgb),0.2)] text-[var(--pt-accent-bright)] border border-[var(--pt-accent)]">
+                                    YOU
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[11px] font-mono text-[var(--pt-accent-bright)] tracking-wider">
+                                {u.employeeCode}
+                              </div>
+                            </td>
+
+                            <td className="py-3 px-3 whitespace-nowrap">{getRoleBadge(u.role)}</td>
+
+                            <td className="py-3 px-3 hidden lg:table-cell whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1.5 text-[11px] text-[#9E97B8] font-mono">
+                                <Building2 className="w-3.5 h-3.5 text-[#00D979]" />
+                                <span className="truncate max-w-[160px]">{activeBusinessLabel}</span>
+                              </div>
+                            </td>
+
+                            <td className="py-3 px-3 whitespace-nowrap">
+                              <div className="flex flex-col gap-1">
+                                {u.active ? (
+                                  <span className="inline-flex items-center gap-1 text-[11px] text-[#00D979] font-mono font-bold">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-[#00D979]" />
+                                    Active
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1 text-[11px] text-[#EF4444] font-mono font-bold">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-[#EF4444]" />
+                                    Disabled
+                                  </span>
+                                )}
+                                {isUserLocked && (
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#F59E0B]/20 border border-[#F59E0B]/50 text-[#F59E0B] font-mono text-[10px] font-bold w-fit">
+                                    <Lock className="w-2.5 h-2.5" />
+                                    Locked ({lockoutMins}m left)
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+
+                            <td className="py-3 px-3 hidden md:table-cell text-[#9E97B8] font-mono text-[11px]">
+                              <div>
+                                <span className="text-white font-bold">{u.totalScans || 0}</span> scans
+                              </div>
+                              <div className="text-[10px] text-[#6B6485] truncate max-w-[180px]">
+                                {u.lastLoginAt
+                                  ? `Last login: ${new Date(u.lastLoginAt).toLocaleDateString()}`
+                                  : 'Never logged in'}
+                              </div>
+                            </td>
+
+                            <td className="py-3 px-3 text-right whitespace-nowrap">
+                              <div className="flex items-center justify-end gap-1.5">
+                                {/* Remove 15-minute Lockout Button (Supervisors & All Admins) */}
+                                {canUnlock && (
+                                  <button
+                                    type="button"
+                                    disabled={unlockingUserId === u.id}
+                                    onClick={() => handleUnlockAccount(u)}
+                                    title="Remove 15-minute PIN lockout immediately"
+                                    className="px-2.5 py-1.5 rounded-lg bg-[#F59E0B] hover:bg-amber-400 text-black font-mono font-extrabold text-[10px] uppercase inline-flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-50"
+                                  >
+                                    {unlockingUserId === u.id ? (
+                                      <Loader2 className="w-3 h-3 animate-spin" />
+                                    ) : (
+                                      <Unlock className="w-3 h-3" />
+                                    )}
+                                    <span>Unlock</span>
+                                  </button>
+                                )}
+
+                                {canModify ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleOpenResetPin(u)}
+                                      title="Reset 4-digit PIN"
+                                      className="p-1.5 rounded-lg bg-white/5 hover:bg-[rgba(var(--pt-accent-rgb),0.2)] hover:text-[var(--pt-accent-bright)] text-[#9E97B8] transition-colors cursor-pointer"
+                                    >
+                                      <KeyRound className="w-3.5 h-3.5" />
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      onClick={() => handleOpenEdit(u)}
+                                      title="Edit account & role"
+                                      className="p-1.5 rounded-lg bg-white/5 hover:bg-white/10 hover:text-white text-[#9E97B8] transition-colors cursor-pointer"
+                                    >
+                                      <Edit2 className="w-3.5 h-3.5" />
+                                    </button>
+
+                                    {!isSelf && (
+                                      <button
+                                        type="button"
+                                        onClick={() => setDeletingUser(u)}
+                                        title="Remove from business"
+                                        className="p-1.5 rounded-lg bg-white/5 hover:bg-[#EF4444]/20 hover:text-[#EF4444] text-[#9E97B8] transition-colors cursor-pointer"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
+                                  </>
+                                ) : !canUnlock ? (
+                                  <span className="text-[10px] font-mono text-[#6B6485]">
+                                    {isCurrentUserSupervisorOnly ? 'No lockout' : 'Protected'}
+                                  </span>
+                                ) : null}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </>
+        ) : (
+          /* Invites Tab (Business Owners, Admins, Super Admins) */
+          <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
+            <form
+              onSubmit={handleCreateInvite}
+              className="p-4 rounded-2xl bg-[var(--pt-bg)] border border-[var(--pt-border)] space-y-3"
+            >
+              <div className="text-xs font-mono font-bold uppercase tracking-wider text-[#00D979] flex items-center gap-1.5">
+                <Ticket className="w-4 h-4" />
+                <span>Generate Employee Invite Code</span>
+              </div>
+              <p className="text-[11px] text-[#9E97B8]">
+                Share an invite code so a new or existing SlipTrack user can join{' '}
+                <strong className="text-white">{activeBusinessLabel}</strong> with their own individual account.
+              </p>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <div>
+                  <label className="block text-[10px] font-mono uppercase text-[#9E97B8] mb-1">
+                    Assigned Role
+                  </label>
+                  <select
+                    value={inviteRole}
+                    onChange={(e) => setInviteRole(e.target.value as BusinessMemberRole)}
+                    className="w-full h-9 px-3 rounded-xl bg-[var(--pt-card)] border border-[var(--pt-border)] text-white font-mono text-xs focus:outline-none focus:border-[var(--pt-accent)]"
+                  >
+                    {availableInviteRoles.map((r) => (
+                      <option key={r.role} value={r.role}>
+                        {r.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[10px] font-mono uppercase text-[#9E97B8] mb-1">
+                    Employee Name (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={inviteNameHint}
+                    onChange={(e) => setInviteNameHint(e.target.value)}
+                    placeholder="e.g. Sam Lee"
+                    className="w-full h-9 px-3 rounded-xl bg-[var(--pt-card)] border border-[var(--pt-border)] text-white text-xs focus:outline-none focus:border-[var(--pt-accent)]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-mono uppercase text-[#9E97B8] mb-1">
+                    Suggested ID (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={inviteCodeHint}
+                    onChange={(e) => setInviteCodeHint(e.target.value.toUpperCase())}
+                    placeholder="e.g. EMP-210"
+                    className="w-full h-9 px-3 rounded-xl bg-[var(--pt-card)] border border-[var(--pt-border)] text-white font-mono uppercase text-xs focus:outline-none focus:border-[var(--pt-accent)]"
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  disabled={isCreatingInvite}
+                  className="h-9 px-4 rounded-xl pt-btn-primary text-white font-mono font-bold text-xs uppercase tracking-wider inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+                >
+                  {isCreatingInvite ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Ticket className="w-3.5 h-3.5" />
+                  )}
+                  <span>Create Invite Code</span>
+                </button>
+              </div>
+            </form>
+
+            {/* Invites List */}
+            <div className="space-y-2">
+              <div className="text-[11px] font-mono uppercase text-[#9E97B8]">
+                Issued Invites ({invites.length})
+              </div>
+              {invites.length === 0 ? (
+                <div className="p-8 rounded-2xl bg-[var(--pt-bg)] border border-[var(--pt-border)] text-center text-xs font-mono text-[#6B6485]">
+                  No invite codes generated for this business yet.
+                </div>
+              ) : (
+                <div className="border border-[var(--pt-border)] rounded-2xl overflow-hidden bg-[var(--pt-bg)] divide-y divide-[var(--pt-border)]/60">
+                  {invites.map((inv) => {
+                    const isPending = inv.status === 'pending';
+                    return (
+                      <div
+                        key={inv.id}
+                        className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                      >
+                        <div className="space-y-1">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-mono font-bold text-sm text-white tracking-wider">
+                              {inv.inviteCode}
+                            </span>
+                            {getRoleBadge(inv.role)}
+                            <span
+                              className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold uppercase ${
+                                inv.status === 'pending'
+                                  ? 'bg-[#00D979]/15 text-[#00D979]'
+                                  : inv.status === 'accepted'
+                                  ? 'bg-sky-950/80 text-sky-300'
+                                  : 'bg-slate-800 text-slate-400'
+                              }`}
+                            >
+                              {inv.status}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-[#9E97B8] font-mono">
+                            {inv.employeeNameHint ? `For: ${inv.employeeNameHint} · ` : ''}
+                            {inv.expiresAt ? `Expires ${new Date(inv.expiresAt).toLocaleDateString()}` : 'No expiry'}
+                          </div>
+                        </div>
+
+                        {isPending && (
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handleCopyInviteCode(inv.inviteCode)}
+                              className="h-8 px-3 rounded-lg bg-white/5 hover:bg-white/10 text-white font-mono text-[11px] inline-flex items-center gap-1.5 cursor-pointer"
+                            >
+                              {copiedCode === inv.inviteCode ? (
+                                <>
+                                  <Check className="w-3.5 h-3.5 text-[#00D979]" />
+                                  <span className="text-[#00D979]">Copied</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3.5 h-3.5" />
+                                  <span>Copy Code</span>
+                                </>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRevokeInvite(inv.id)}
+                              className="h-8 px-2.5 rounded-lg bg-[#EF4444]/10 hover:bg-[#EF4444]/20 text-[#EF4444] font-mono text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Ban className="w-3 h-3" />
+                              <span>Revoke</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
                     );
                   })}
-                </tbody>
-              </table>
+                </div>
+              )}
             </div>
-          )}
-        </div>
+          </div>
+        )}
 
         {/* Modal Footer */}
         <div className="p-4 bg-[var(--pt-bg)] border-t border-[var(--pt-border)] flex items-center justify-between text-xs font-mono text-[#9E97B8] shrink-0">
           <div>
-            Total Accounts: <span className="text-white font-bold">{users.length}</span> · Admins:{' '}
-            <span className="text-[var(--pt-accent-bright)] font-bold">
-              {users.filter((u) => u.role === 'super_admin' || u.role === 'admin').length}
+            Staff: <span className="text-white font-bold">{users.length}</span> · Locked:{' '}
+            <span
+              className={`font-bold ${
+                lockedUsers.length > 0 ? 'text-[#F59E0B]' : 'text-[#00D979]'
+              }`}
+            >
+              {lockedUsers.length}
             </span>
           </div>
           <button
@@ -508,16 +905,14 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
           </button>
         </div>
 
-        {/* ------------------------------------------------------------- */}
         {/* SUB-MODAL: Add Account Form */}
-        {/* ------------------------------------------------------------- */}
-        {isAddUserOpen && (
+        {isAddUserOpen && canManageAccounts && (
           <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm animate-fade-in">
             <div className="w-full max-w-md bg-[var(--pt-surface)] border border-[var(--pt-border)] rounded-2xl p-5 shadow-2xl">
               <div className="flex items-center justify-between pb-3 mb-4 border-b border-[var(--pt-border)]">
                 <h3 className="text-sm font-bold text-white font-mono uppercase flex items-center gap-2">
                   <UserPlus className="w-4 h-4 text-[var(--pt-accent-bright)]" />
-                  Create User Account
+                  Add Employee to {activeBusinessLabel}
                 </h3>
                 <button
                   onClick={() => setIsAddUserOpen(false)}
@@ -558,7 +953,7 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
 
                 <div>
                   <label className="block text-[11px] font-mono uppercase text-[#9E97B8] mb-1">
-                    Role & Permissions
+                    Role &amp; Permissions
                   </label>
                   <div className="grid grid-cols-2 gap-2">
                     {availableRolesForAssignment.map((r) => (
@@ -619,10 +1014,8 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
           </div>
         )}
 
-        {/* ------------------------------------------------------------- */}
         {/* SUB-MODAL: Edit Account */}
-        {/* ------------------------------------------------------------- */}
-        {editingUser && (
+        {editingUser && canManageAccounts && (
           <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm animate-fade-in">
             <div className="w-full max-w-md bg-[var(--pt-surface)] border border-[var(--pt-border)] rounded-2xl p-5 shadow-2xl">
               <div className="flex items-center justify-between pb-3 mb-4 border-b border-[var(--pt-border)]">
@@ -667,7 +1060,7 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
 
                 <div>
                   <label className="block text-[11px] font-mono uppercase text-[#9E97B8] mb-1">
-                    Role & Permissions
+                    Role in {activeBusinessLabel}
                   </label>
                   <div className="grid grid-cols-2 gap-2">
                     {availableRolesForAssignment.map((r) => (
@@ -687,7 +1080,6 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
                   </div>
                 </div>
 
-                {/* Active switch */}
                 <div className="pt-2">
                   <label className="flex items-center gap-3 cursor-pointer">
                     <input
@@ -697,7 +1089,7 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
                       className="w-4 h-4 rounded accent-[var(--pt-accent)] bg-[var(--pt-bg)] border-[var(--pt-border)]"
                     />
                     <span className="text-xs font-mono text-white">
-                      Account Active (Uncheck to immediately deactivate and revoke access)
+                      Active in this business (uncheck to disable access)
                     </span>
                   </label>
                 </div>
@@ -723,10 +1115,8 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
           </div>
         )}
 
-        {/* ------------------------------------------------------------- */}
         {/* SUB-MODAL: Reset 4-digit PIN */}
-        {/* ------------------------------------------------------------- */}
-        {resetPinUser && (
+        {resetPinUser && canManageAccounts && (
           <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm animate-fade-in">
             <div className="w-full max-w-sm bg-[var(--pt-surface)] border border-[var(--pt-border)] rounded-2xl p-5 shadow-2xl">
               <div className="flex items-center justify-between pb-3 mb-4 border-b border-[var(--pt-border)]">
@@ -789,25 +1179,23 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
           </div>
         )}
 
-        {/* ------------------------------------------------------------- */}
-        {/* SUB-MODAL: Delete Employee Confirmation */}
-        {/* ------------------------------------------------------------- */}
-        {deletingUser && (
+        {/* SUB-MODAL: Remove Employee Confirmation */}
+        {deletingUser && canManageAccounts && (
           <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm animate-fade-in">
             <div className="w-full max-w-sm bg-[var(--pt-surface)] border border-[#EF4444]/40 rounded-2xl p-5 shadow-2xl">
               <div className="flex items-center gap-2.5 text-[#EF4444] text-sm font-bold font-mono uppercase mb-3">
                 <AlertTriangle className="w-5 h-5" />
-                Delete Account?
+                Remove Employee?
               </div>
 
               <p className="text-xs text-[#9E97B8] leading-relaxed mb-4">
-                Are you sure you want to delete{' '}
+                Are you sure you want to remove{' '}
                 <strong className="text-white">{deletingUser.employeeName}</strong> (
-                {deletingUser.employeeCode})?
+                {deletingUser.employeeCode}) from <strong className="text-white">{activeBusinessLabel}</strong>?
               </p>
 
               <div className="p-3 rounded-xl bg-[rgba(var(--pt-accent-rgb),0.12)] border border-[var(--pt-accent)]/40 text-white text-[11px] mb-4">
-                <strong>Audit preservation notice:</strong> All historical scan events and receiving timestamps will be preserved with {deletingUser.employeeName}'s name and role snapshot intact.
+                <strong>Audit preservation notice:</strong> Historical scan events and timestamps remain preserved intact.
               </div>
 
               <div className="flex items-center justify-end gap-2">
@@ -824,7 +1212,7 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
                   disabled={formSubmitting}
                   className="px-4 py-1.5 rounded-xl bg-[#EF4444] hover:bg-red-500 text-white font-bold font-mono text-xs uppercase cursor-pointer disabled:opacity-40"
                 >
-                  {formSubmitting ? 'Deleting...' : 'Confirm Delete'}
+                  {formSubmitting ? 'Removing...' : 'Confirm Remove'}
                 </button>
               </div>
             </div>

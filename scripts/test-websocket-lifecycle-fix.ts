@@ -48,7 +48,7 @@ async function runTests() {
 
   // 3. Broker presence calculation with 0 clients
   const broker = new PalletTrackRealtimeBroker();
-  const brokerPresenceZero = broker.getPresenceSummary(null);
+  const brokerPresenceZero = broker.getPresenceSummary('biz_default', null);
   assert(brokerPresenceZero.connectedWorkersCount === 0, 'Broker reports exactly 0 connected workers when empty');
   assert(brokerPresenceZero.workers.length === 0, 'Broker reports empty worker array when 0 clients connected');
 

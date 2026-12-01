@@ -15,7 +15,7 @@ import {
   saveDeliveryToIndexedDb,
   deleteDeliveryFromIndexedDb,
   saveDocketImageToIndexedDb,
-  clearAllIndexedDb,
+  clearBusinessIndexedDb,
 } from './indexedDb';
 import { processPendingDocketUploads } from './offlineDocketQueue';
 import {
@@ -30,6 +30,7 @@ import {
   apiUpdateDeliveryPart,
   apiBatchSaveDeliveryParts,
   apiDeleteDeliveryPart,
+  getActiveBusinessId,
   getStoredUser,
   checkBackendConnection,
   isBackendOnline,
@@ -44,6 +45,40 @@ const ACTIVE_DELIVERY_KEY = 'parttrack_active_delivery_id_v2';
 const SETTINGS_KEY = 'parttrack_settings_v1';
 const PREFERRED_SUPPLIER_RULE_KEY = 'parttrack_preferred_supplier_rule_v1';
 const RESET_FLAG = 'parttrack_fresh_reset_20261105';
+
+function getStorageBusinessScope(): string {
+  return getActiveBusinessId() || 'biz_default';
+}
+
+function getScopedStorageKey(baseKey: string): string {
+  return `${baseKey}::${getStorageBusinessScope()}`;
+}
+
+function readScopedStorageItem(baseKey: string): string | null {
+  if (typeof localStorage === 'undefined') return null;
+  const scope = getStorageBusinessScope();
+  const scopedVal = localStorage.getItem(`${baseKey}::${scope}`);
+  if (scopedVal !== null) return scopedVal;
+  // Non-destructive fallback to legacy un-namespaced key ONLY for the default business
+  if (scope === 'biz_default') {
+    return localStorage.getItem(baseKey);
+  }
+  return null;
+}
+
+function writeScopedStorageItem(baseKey: string, value: string): void {
+  if (typeof localStorage === 'undefined') return;
+  localStorage.setItem(getScopedStorageKey(baseKey), value);
+}
+
+function removeScopedStorageItem(baseKey: string): void {
+  if (typeof localStorage === 'undefined') return;
+  const scope = getStorageBusinessScope();
+  localStorage.removeItem(`${baseKey}::${scope}`);
+  if (scope === 'biz_default') {
+    localStorage.removeItem(baseKey);
+  }
+}
 
 export const SUPPLIER_RULES: Record<SupplierRuleId, SupplierRuleDefinition> = {
   laser_central: {
@@ -75,7 +110,7 @@ export const SUPPLIER_RULES: Record<SupplierRuleId, SupplierRuleDefinition> = {
 export function getPreferredSupplierRuleId(): SupplierRuleId {
   if (typeof window === 'undefined') return 'laser_central';
   try {
-    const stored = localStorage.getItem(PREFERRED_SUPPLIER_RULE_KEY);
+    const stored = readScopedStorageItem(PREFERRED_SUPPLIER_RULE_KEY);
     if (stored === 'gci' || stored === 'laser_central' || stored === 'ocr_label') {
       return stored;
     }
@@ -86,7 +121,7 @@ export function getPreferredSupplierRuleId(): SupplierRuleId {
 export function setPreferredSupplierRuleId(ruleId: SupplierRuleId): void {
   if (typeof window === 'undefined') return;
   try {
-    localStorage.setItem(PREFERRED_SUPPLIER_RULE_KEY, ruleId);
+    writeScopedStorageItem(PREFERRED_SUPPLIER_RULE_KEY, ruleId);
     window.dispatchEvent(
       new CustomEvent('parttrack_supplier_rule_changed', { detail: ruleId })
     );
@@ -177,7 +212,7 @@ export function getPartVerificationState(part: DeliveryPart): {
 export function getStoredSettings(): AppSettings {
   if (typeof window === 'undefined') return DEFAULT_APP_SETTINGS;
   try {
-    const raw = localStorage.getItem(SETTINGS_KEY);
+    const raw = readScopedStorageItem(SETTINGS_KEY);
     if (!raw) return DEFAULT_APP_SETTINGS;
     return { ...DEFAULT_APP_SETTINGS, ...JSON.parse(raw) };
   } catch {
@@ -188,7 +223,7 @@ export function getStoredSettings(): AppSettings {
 export function saveStoredSettings(settings: AppSettings): void {
   if (typeof window === 'undefined') return;
   try {
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    writeScopedStorageItem(SETTINGS_KEY, JSON.stringify(settings));
   } catch (e) {
     console.error('Failed to save settings:', e);
   }
@@ -197,7 +232,7 @@ export function saveStoredSettings(settings: AppSettings): void {
 export function getStoredDeliveries(): Delivery[] {
   if (typeof localStorage === 'undefined') return [];
   try {
-    const raw = localStorage.getItem(DELIVERIES_KEY);
+    const raw = readScopedStorageItem(DELIVERIES_KEY);
     if (!raw) {
       return [];
     }
@@ -221,7 +256,9 @@ let isSyncingCentralDb = false;
  * offline-created pendingSync records rather than resurrecting deleted/sample dockets.
  */
 export async function syncDeliveriesFromCentralDatabase(): Promise<Delivery[]> {
-  if (isSyncingCentralDb || typeof localStorage === 'undefined') return getStoredDeliveries();
+  if (isSyncingCentralDb || typeof localStorage === 'undefined' || !getActiveBusinessId()) {
+    return getStoredDeliveries();
+  }
   isSyncingCentralDb = true;
   try {
     const health = await checkBackendConnection();
@@ -384,9 +421,9 @@ export async function syncDeliveriesFromCentralDatabase(): Promise<Delivery[]> {
 
       if (mergedList.length === 0) {
         saveStoredDeliveries([]);
-        localStorage.removeItem(ACTIVE_DELIVERY_KEY);
+        removeScopedStorageItem(ACTIVE_DELIVERY_KEY);
         if (typeof window !== 'undefined' && typeof indexedDB !== 'undefined') {
-          clearAllIndexedDb().catch(() => {});
+          clearBusinessIndexedDb().catch(() => {});
         }
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('parttrack_active_delivery_changed', { detail: null }));
@@ -552,10 +589,10 @@ function normalizeDeliveryDocketNumbers(delivery: Delivery): Delivery {
 export function clearAllDeliveries(): void {
   if (typeof window === 'undefined') return;
   try {
-    localStorage.removeItem(DELIVERIES_KEY);
-    localStorage.removeItem(ACTIVE_DELIVERY_KEY);
-    localStorage.setItem(DELIVERIES_KEY, JSON.stringify([]));
-    clearAllIndexedDb().catch(console.error);
+    removeScopedStorageItem(DELIVERIES_KEY);
+    removeScopedStorageItem(ACTIVE_DELIVERY_KEY);
+    writeScopedStorageItem(DELIVERIES_KEY, JSON.stringify([]));
+    clearBusinessIndexedDb().catch(console.error);
     window.dispatchEvent(new CustomEvent('parttrack_deliveries_updated'));
     window.dispatchEvent(new CustomEvent('parttrack_active_delivery_changed', { detail: null }));
   } catch (e) {
@@ -565,30 +602,35 @@ export function clearAllDeliveries(): void {
 
 export function saveStoredDeliveries(deliveries: Delivery[]): void {
   if (typeof localStorage === 'undefined') return;
+  const activeBiz = getStorageBusinessScope();
+  const scopedDeliveries = deliveries.map((d) => ({
+    ...d,
+    businessId: d.businessId || activeBiz,
+  }));
   try {
-    localStorage.setItem(DELIVERIES_KEY, JSON.stringify(deliveries));
+    writeScopedStorageItem(DELIVERIES_KEY, JSON.stringify(scopedDeliveries));
   } catch (quotaErr) {
     // If multi-page docket photo attachments exceed the 5MB localStorage quota,
     // keep the first page's preview or strip dataUrl in localStorage (full images remain in IndexedDB)
     try {
-      const lightweight = deliveries.map((d, idx) => ({
+      const lightweight = scopedDeliveries.map((d, idx) => ({
         ...d,
         docketAttachments: (d.docketAttachments || []).map((att, attIdx) => ({
           ...att,
           dataUrl: idx === 0 && attIdx === 0 ? att.dataUrl : undefined,
         })),
       }));
-      localStorage.setItem(DELIVERIES_KEY, JSON.stringify(lightweight));
+      writeScopedStorageItem(DELIVERIES_KEY, JSON.stringify(lightweight));
     } catch {
       try {
-        const ultraLight = deliveries.map((d) => ({
+        const ultraLight = scopedDeliveries.map((d) => ({
           ...d,
           docketAttachments: (d.docketAttachments || []).map((att) => ({
             ...att,
             dataUrl: undefined,
           })),
         }));
-        localStorage.setItem(DELIVERIES_KEY, JSON.stringify(ultraLight));
+        writeScopedStorageItem(DELIVERIES_KEY, JSON.stringify(ultraLight));
       } catch (e) {
         console.error('Failed to save deliveries to storage:', e);
       }
@@ -596,7 +638,7 @@ export function saveStoredDeliveries(deliveries: Delivery[]): void {
   }
   try {
     if (typeof window !== 'undefined' && typeof indexedDB !== 'undefined') {
-      deliveries.forEach((d) => saveDeliveryToIndexedDb(d).catch(console.error));
+      scopedDeliveries.forEach((d) => saveDeliveryToIndexedDb(d).catch(console.error));
     }
     if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
       window.dispatchEvent(new CustomEvent('parttrack_deliveries_updated'));
@@ -609,7 +651,7 @@ export function saveStoredDeliveries(deliveries: Delivery[]): void {
 export function getActiveDeliveryId(): string | null {
   if (typeof localStorage === 'undefined') return null;
   try {
-    return localStorage.getItem(ACTIVE_DELIVERY_KEY);
+    return readScopedStorageItem(ACTIVE_DELIVERY_KEY);
   } catch {
     return null;
   }
@@ -618,7 +660,7 @@ export function getActiveDeliveryId(): string | null {
 export function setActiveDeliveryId(id: string): void {
   if (typeof localStorage === 'undefined') return;
   try {
-    localStorage.setItem(ACTIVE_DELIVERY_KEY, id);
+    writeScopedStorageItem(ACTIVE_DELIVERY_KEY, id);
     if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
       window.dispatchEvent(new CustomEvent('parttrack_active_delivery_changed', { detail: id }));
     }
@@ -740,7 +782,7 @@ export function deleteDelivery(id: string): void {
     if (filtered.length > 0) {
       setActiveDeliveryId(filtered[0].id);
     } else {
-      localStorage.removeItem(ACTIVE_DELIVERY_KEY);
+      removeScopedStorageItem(ACTIVE_DELIVERY_KEY);
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('parttrack_active_delivery_changed', { detail: null }));
       }
@@ -769,9 +811,11 @@ export async function saveDocketImages(
   deliveryId: string,
   images: Array<{ pageNumber: number; dataUrl: string; name?: string }>
 ): Promise<void> {
+  const activeBiz = getStorageBusinessScope();
   for (const img of images) {
     await saveDocketImageToIndexedDb({
       id: `img_${deliveryId}_p${img.pageNumber}`,
+      businessId: activeBiz,
       deliveryId,
       pageNumber: img.pageNumber,
       dataUrl: img.dataUrl,

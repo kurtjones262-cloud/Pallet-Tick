@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   LayoutGrid,
   ClipboardList,
@@ -9,6 +9,8 @@ import {
   ChevronDown,
   Users,
   LogOut,
+  Building2,
+  Check,
 } from 'lucide-react';
 import { Delivery, UserAccount } from '../types/delivery';
 import { BRANDING } from '../config/branding';
@@ -27,6 +29,7 @@ interface NavbarProps {
   onOpenSettings: () => void;
   currentUser?: UserAccount | null;
   onOpenUserManagement?: () => void;
+  onSwitchBusiness?: (businessId: string) => void | Promise<void>;
   onLogout?: () => void;
 }
 
@@ -39,8 +42,33 @@ export const Navbar: React.FC<NavbarProps> = ({
   onOpenSettings,
   currentUser,
   onOpenUserManagement,
+  onSwitchBusiness,
   onLogout,
 }) => {
+  const [isBusinessMenuOpen, setIsBusinessMenuOpen] = useState(false);
+  const businessMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const handleOutside = (e: MouseEvent | TouchEvent) => {
+      if (businessMenuRef.current && !businessMenuRef.current.contains(e.target as Node)) {
+        setIsBusinessMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('touchstart', handleOutside);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('touchstart', handleOutside);
+    };
+  }, []);
+
+  const businesses = currentUser?.businesses || [];
+  const canSwitchBusinesses = businesses.length > 1 && Boolean(onSwitchBusiness);
+  const canOpenUsers =
+    currentUser?.role === 'super_admin' ||
+    currentUser?.role === 'business_owner' ||
+    currentUser?.role === 'admin' ||
+    currentUser?.role === 'supervisor';
   const parts = activeDelivery?.parts || [];
 
   const total = (activeDelivery as any)?.stats?.totalParts ?? parts.length;
@@ -56,8 +84,8 @@ export const Navbar: React.FC<NavbarProps> = ({
       {activeTab !== 'dashboard' && (
       <header className="sticky top-0 z-30 bg-[var(--pt-bg,#080B12)]/95 backdrop-blur-md border-b border-[var(--pt-border,#29243D)] pt-safe">
         <div className="max-w-6xl mx-auto px-3 sm:px-6 h-13 flex items-center justify-between gap-2 sm:gap-3">
-          {/* Left: PartTrack Brand + Active Docket Selector */}
-          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+          {/* Left: PartTrack Brand + Business Switcher + Active Docket Selector */}
+          <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
             <button
               onClick={() => setActiveTab('dashboard')}
               className="flex items-center gap-2 shrink-0 cursor-pointer text-left group"
@@ -66,12 +94,70 @@ export const Navbar: React.FC<NavbarProps> = ({
               <PartTrackLogo size="xs" />
             </button>
 
+            {currentUser?.activeBusinessName && (
+              <div className="relative hidden md:block" ref={businessMenuRef}>
+                {canSwitchBusinesses ? (
+                  <button
+                    type="button"
+                    onClick={() => setIsBusinessMenuOpen((prev) => !prev)}
+                    className="flex items-center gap-1.5 py-1 px-2 rounded-lg bg-[var(--pt-bg-secondary,#101321)] hover:bg-[var(--pt-card,#15182A)] border border-[var(--pt-border,#29243D)] text-[11px] font-mono font-semibold text-[#00D979] max-w-[160px] cursor-pointer transition-colors"
+                    title="Switch active business workspace"
+                  >
+                    <Building2 className="w-3 h-3 shrink-0" />
+                    <span className="truncate">{currentUser.activeBusinessName}</span>
+                    <ChevronDown className="w-3 h-3 shrink-0 text-[var(--pt-text-secondary,#A3A8BD)]" />
+                  </button>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 py-1 px-2 rounded-lg bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)] text-[11px] font-mono font-semibold text-[#00D979] max-w-[150px]">
+                    <Building2 className="w-3 h-3 shrink-0" />
+                    <span className="truncate">{currentUser.activeBusinessName}</span>
+                  </span>
+                )}
+
+                {isBusinessMenuOpen && canSwitchBusinesses && (
+                  <div className="absolute left-0 top-full mt-1.5 z-50 w-60 rounded-xl bg-[#0D111A] border border-[var(--pt-border,#29243D)] shadow-2xl py-1">
+                    <div className="px-3 py-1.5 text-[10px] font-mono uppercase tracking-wider text-[var(--pt-text-muted,#737B94)] border-b border-[var(--pt-border,#29243D)]">
+                      Switch Business
+                    </div>
+                    {businesses.map((biz) => {
+                      const isCurrent = biz.id === currentUser.activeBusinessId;
+                      return (
+                        <button
+                          key={biz.id}
+                          type="button"
+                          onClick={() => {
+                            setIsBusinessMenuOpen(false);
+                            if (!isCurrent) {
+                              onSwitchBusiness?.(biz.id);
+                            }
+                          }}
+                          className={`w-full px-3 py-2 text-left text-xs flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                            isCurrent
+                              ? 'bg-[#00D979]/10 text-[#00D979] font-semibold'
+                              : 'text-[#E5E7EB] hover:bg-white/[0.06]'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="truncate">{biz.name}</div>
+                            <div className="text-[10px] font-mono text-[var(--pt-text-muted,#737B94)] uppercase">
+                              {biz.role.replace('_', ' ')}
+                            </div>
+                          </div>
+                          {isCurrent && <Check className="w-3.5 h-3.5 shrink-0" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
             <span className="text-[var(--pt-text-muted,#737B94)] text-xs select-none">/</span>
 
             {activeDelivery ? (
               <button
                 onClick={onOpenDeliveriesList}
-                className="flex items-center gap-1.5 py-1 px-2.5 rounded-lg bg-[var(--pt-bg-secondary,#101321)] hover:bg-[var(--pt-card,#15182A)] text-white transition-colors text-xs font-mono font-semibold truncate max-w-[130px] sm:max-w-[220px] cursor-pointer border border-[var(--pt-border,#29243D)]"
+                className="flex items-center gap-1.5 py-1 px-2.5 rounded-lg bg-[var(--pt-bg-secondary,#101321)] hover:bg-[var(--pt-card,#15182A)] text-white transition-colors text-xs font-mono font-semibold truncate max-w-[130px] sm:max-w-[200px] cursor-pointer border border-[var(--pt-border,#29243D)]"
                 title="Switch active delivery docket"
               >
                 <span className="truncate">#{activeDelivery.docketNumber}</span>
@@ -190,17 +276,22 @@ export const Navbar: React.FC<NavbarProps> = ({
               </button>
             )}
 
-            {/* Super Admin & Admin User Management Button */}
-            {(currentUser?.role === 'super_admin' || currentUser?.role === 'admin') &&
-              onOpenUserManagement && (
+            {/* Super Admin, Business Owner, Admin & Supervisor User / Lockout Management Button */}
+            {canOpenUsers && onOpenUserManagement && (
                 <button
                   onClick={onOpenUserManagement}
                   className="h-9 px-2.5 inline-flex items-center gap-1.5 text-[var(--pt-primary-light,#C084FC)] hover:text-white bg-[var(--pt-bg-secondary,#101321)] hover:bg-[var(--pt-card,#15182A)] border border-[var(--pt-border,#29243D)] rounded-xl transition-colors cursor-pointer text-xs font-mono font-bold"
                   aria-label="User Management"
-                  title="Employee & Admin Accounts (RBAC)"
+                  title={
+                    currentUser?.role === 'supervisor'
+                      ? 'Staff Directory & PIN Lockout Removal'
+                      : 'Employee & Admin Accounts (RBAC)'
+                  }
                 >
                   <Users className="w-3.5 h-3.5 text-[var(--pt-primary-light,#C084FC)]" />
-                  <span className="hidden sm:inline">Users</span>
+                  <span className="hidden sm:inline">
+                    {currentUser?.role === 'supervisor' ? 'Staff' : 'Users'}
+                  </span>
                 </button>
               )}
 

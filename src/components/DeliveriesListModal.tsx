@@ -35,7 +35,10 @@ export const DeliveriesListModal: React.FC<DeliveriesListModalProps> = ({
   userRole,
 }) => {
   const canManageDeletion =
-    userRole === 'super_admin' || userRole === 'admin' || userRole === 'supervisor';
+    userRole === 'super_admin' ||
+    userRole === 'business_owner' ||
+    userRole === 'admin' ||
+    userRole === 'supervisor';
 
   const [deliveries, setDeliveries] = useState<Delivery[]>(getStoredDeliveries());
   const [filter, setFilter] = useState<'all' | 'receiving' | 'completed'>('all');

@@ -89,9 +89,15 @@ export async function enqueuePendingDocketUpload(
     return { record: duplicate, deduplicated: true };
   }
 
+  const activeBusinessId =
+    typeof localStorage !== 'undefined'
+      ? localStorage.getItem('parttrack_active_business_id') || 'biz_default'
+      : 'biz_default';
+
   const nowIso = new Date().toISOString();
   const record: PendingDocketUpload = {
     id: `pdq_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+    businessId: activeBusinessId,
     dedupeKey,
     supplierHint: input.supplierHint,
     pages,
@@ -198,12 +204,27 @@ export async function processPendingDocketUploads(options?: {
       }
     }
 
+    const activeBiz =
+      typeof localStorage !== 'undefined'
+        ? localStorage.getItem('parttrack_active_business_id') || 'biz_default'
+        : 'biz_default';
+
     const queue = allItems
-      .filter((item) => item.status === 'awaiting_processing')
+      .filter(
+        (item) =>
+          item.status === 'awaiting_processing' &&
+          (!item.businessId || item.businessId === activeBiz)
+      )
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 
     for (const record of queue) {
       if (typeof navigator !== 'undefined' && navigator.onLine === false && !options?.extractor) {
+        break;
+      }
+      if (
+        typeof localStorage !== 'undefined' &&
+        (localStorage.getItem('parttrack_active_business_id') || 'biz_default') !== activeBiz
+      ) {
         break;
       }
 

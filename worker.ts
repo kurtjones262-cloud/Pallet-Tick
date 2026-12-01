@@ -341,20 +341,30 @@ export default {
       const service = new PalletTrackDbService(env.DB);
       await service.ensureSchemaReady();
       const user = await service.validateSession(token);
-      if (!user || !user.active) {
-        return new Response(JSON.stringify({ error: 'Unauthorized: Invalid or expired session' }), {
-          status: 401,
-          headers: { 'Content-Type': 'application/json', ...CORS_HEADERS },
-        });
+      if (!user || !user.active || !user.activeBusinessId) {
+        return new Response(
+          JSON.stringify({
+            error: !user?.activeBusinessId
+              ? 'Active business workspace required for WebSocket connection'
+              : 'Unauthorized: Invalid or expired session',
+          }),
+          {
+            status: !user?.activeBusinessId ? 409 : 401,
+            headers: { 'Content-Type': 'application/json', ...CORS_HEADERS },
+          }
+        );
       }
 
-      // If Cloudflare Durable Object REALTIME_HUB is bound, delegate room coordination to the Durable Object
+      const businessId = user.activeBusinessId;
+
+      // If Cloudflare Durable Object REALTIME_HUB is bound, partition room coordination strictly per business
       if (env.REALTIME_HUB && typeof env.REALTIME_HUB.idFromName === 'function') {
-        const doId = env.REALTIME_HUB.idFromName('global-pallettrack-hub');
+        const doId = env.REALTIME_HUB.idFromName(`pallettrack-hub:${businessId}`);
         const stub = env.REALTIME_HUB.get(doId);
         const forwardedHeaders = new Headers(request.headers);
         forwardedHeaders.set('X-Authenticated-User', JSON.stringify(user));
         forwardedHeaders.set('X-Session-Token', token);
+        forwardedHeaders.set('X-Business-Id', businessId);
         return stub.fetch(new Request(request.url, { headers: forwardedHeaders }));
       }
 
@@ -368,11 +378,12 @@ export default {
 
         const initialDeliveryId = url.searchParams.get('deliveryId') || null;
         const lastSeq = Math.max(0, Number(url.searchParams.get('lastSeq')) || 0);
-        await realtimeBroker.getLatestSequenceNumber(env.DB);
+        await realtimeBroker.getLatestSequenceNumber(env.DB, businessId);
         const connId = realtimeBroker.registerClient(
           serverWs,
           user,
           token,
+          businessId,
           initialDeliveryId,
           lastSeq,
           env.DB
@@ -396,6 +407,7 @@ export default {
     // Handle PalletTrack Centralised Database, Real-Time & Authentication API routes
     if (
       url.pathname.startsWith('/api/auth') ||
+      url.pathname.startsWith('/api/businesses') ||
       url.pathname.startsWith('/api/deliveries') ||
       url.pathname.startsWith('/api/groups') ||
       url.pathname.startsWith('/api/users') ||
@@ -419,7 +431,8 @@ export default {
       if (env.REALTIME_HUB && typeof env.REALTIME_HUB.idFromName === 'function') {
         realtimeBroker.setDurableObjectForwarder(async (event: RealtimeEvent) => {
           try {
-            const doId = env.REALTIME_HUB!.idFromName('global-pallettrack-hub');
+            if (!event.businessId) return;
+            const doId = env.REALTIME_HUB!.idFromName(`pallettrack-hub:${event.businessId}`);
             const stub = env.REALTIME_HUB!.get(doId);
             await stub.fetch(
               new Request('https://internal.pallettrack/broadcast', {
@@ -721,10 +734,15 @@ export class PalletTrackRealtimeHub {
     if (upgradeHeader && upgradeHeader.toLowerCase() === 'websocket') {
       const userJson = request.headers.get('X-Authenticated-User');
       const token = request.headers.get('X-Session-Token') || '';
+      const businessIdHeader = request.headers.get('X-Business-Id') || '';
       if (!userJson) {
         return new Response('Unauthorized', { status: 401 });
       }
       const user = JSON.parse(userJson);
+      const businessId = (businessIdHeader || user.activeBusinessId || '').trim();
+      if (!businessId) {
+        return new Response('Business workspace required', { status: 409 });
+      }
       const WebSocketPairCtor = (globalThis as any).WebSocketPair;
       const pair = new WebSocketPairCtor();
       const clientWs = pair[0];
@@ -737,6 +755,7 @@ export class PalletTrackRealtimeHub {
         serverWs,
         user,
         token,
+        businessId,
         initialDeliveryId,
         lastSeq,
         this.env.DB

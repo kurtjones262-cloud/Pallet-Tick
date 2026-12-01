@@ -10,6 +10,7 @@ import { UnexpectedPartsModal } from './components/UnexpectedPartsModal';
 import { SettingsModal } from './components/SettingsModal';
 import { ReportsView } from './components/ReportsView';
 import {
+  BusinessProfile,
   Delivery,
   DocketGroup,
   PendingQuantityConfirmation,
@@ -40,10 +41,14 @@ import { LoginView } from './components/LoginView';
 import { FirstTimeAdminSetupModal } from './components/FirstTimeAdminSetupModal';
 import { UserManagementModal } from './components/UserManagementModal';
 import { PdfExportFallbackModal } from './components/PdfExportFallbackModal';
+import { CreateBusinessModal } from './components/CreateBusinessModal';
+import { AcceptInviteModal } from './components/AcceptInviteModal';
+import { BusinessSelectorView } from './components/BusinessSelectorView';
 import {
   apiGetSession,
   apiLogin,
   apiLogout,
+  apiSwitchBusiness,
   apiCheckProvisionStatus,
   apiListGroups,
   getStoredUser,
@@ -53,7 +58,10 @@ import {
   syncScanningSessionsWithCentralDb,
 } from './services/palletTrackApi';
 import { realtimeClient } from './services/realtimeSync';
-import { recoverInterruptedSessions } from './utils/scanningTimeTracker';
+import {
+  recoverInterruptedSessions,
+  notifyScanningSessionsScopeChanged,
+} from './utils/scanningTimeTracker';
 import {
   getStoredTheme,
   getStoredThemeMode,
@@ -68,10 +76,13 @@ export type ScanScopeContext =
 export function App() {
   // Phase 2 Multi-User & RBAC State
   const [currentUser, setCurrentUser] = useState<UserAccount | null>(() => getStoredUser());
+  const [requiresBusinessSelection, setRequiresBusinessSelection] = useState<boolean>(false);
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
   const [hasAdmin, setHasAdmin] = useState(true);
   const [isFirstTimeSetupOpen, setIsFirstTimeSetupOpen] = useState(false);
   const [isUserManagementOpen, setIsUserManagementOpen] = useState(false);
+  const [isCreateBusinessOpen, setIsCreateBusinessOpen] = useState(false);
+  const [isAcceptInviteOpen, setIsAcceptInviteOpen] = useState(false);
 
   // Application views & state
   const [activeTab, setActiveTab] = useState<NavTabId>('dashboard');
@@ -117,14 +128,14 @@ export function App() {
   }, []);
 
   const refreshGroups = useCallback(async () => {
-    if (!currentUser) return;
+    if (!currentUser || !currentUser.activeBusinessId || requiresBusinessSelection) return;
     try {
       const list = await apiListGroups();
       setGroups(list);
     } catch {
       // Keep cached groups on transient network issues
     }
-  }, [currentUser]);
+  }, [currentUser, requiresBusinessSelection]);
 
   const initAppWorkspace = useCallback(() => {
     try {
@@ -160,6 +171,10 @@ export function App() {
         const session = await apiGetSession();
         if (isMounted) {
           setCurrentUser(session.user);
+          const needsSelection =
+            Boolean(session.requiresBusinessSelection) ||
+            (!session.user?.activeBusinessId && (session.user?.businesses?.length || 0) > 0);
+          setRequiresBusinessSelection(needsSelection);
         }
       } catch (err: any) {
         const isExplicitUnauthorized = err?.status === 401 || err?.status === 403;
@@ -171,6 +186,9 @@ export function App() {
         if (!isExplicitUnauthorized && cachedUser && cachedToken) {
           if (isMounted) {
             setCurrentUser(cachedUser);
+            setRequiresBusinessSelection(
+              !cachedUser.activeBusinessId && (cachedUser.businesses?.length || 0) > 0
+            );
           }
           return;
         }
@@ -179,6 +197,7 @@ export function App() {
         // has not explicitly signed out, auto-authenticate the default terminal account
         // so the preview opens directly into the working workspace.
         let restoredUser: UserAccount | null = null;
+        let restoredNeedsSelection = false;
         try {
           const explicitLogout =
             typeof sessionStorage !== 'undefined' &&
@@ -187,17 +206,21 @@ export function App() {
             try {
               const autoRes = await apiLogin('SUPER-01', '1234');
               restoredUser = autoRes.user;
+              restoredNeedsSelection = Boolean(autoRes.requiresBusinessSelection);
             } catch {
               const fallbackRes = await apiLogin('ADMIN-01', '1111');
               restoredUser = fallbackRes.user;
+              restoredNeedsSelection = Boolean(fallbackRes.requiresBusinessSelection);
             }
           }
         } catch {
           restoredUser = null;
+          restoredNeedsSelection = false;
         }
 
         if (isMounted) {
           setCurrentUser(restoredUser);
+          setRequiresBusinessSelection(restoredNeedsSelection);
         }
       } finally {
         if (isMounted) {
@@ -213,22 +236,26 @@ export function App() {
     };
   }, []);
 
+  const hasActiveBusinessWorkspace = Boolean(
+    currentUser && currentUser.activeBusinessId && !requiresBusinessSelection
+  );
+
   useEffect(() => {
     initAppWorkspace();
     recoverInterruptedSessions();
 
-    if (currentUser) {
-      // Background sync with central Cloudflare D1 database
+    if (hasActiveBusinessWorkspace) {
+      // Background sync with central Cloudflare D1 database (scoped to active business)
       syncDeliveriesFromCentralDatabase()
         .then(() => reloadDelivery())
         .catch(console.warn);
       syncScanningSessionsWithCentralDb().catch(() => {});
       refreshGroups().catch(() => {});
 
-      // Start live multi-user WebSocket synchronisation
+      // Start live multi-user WebSocket synchronisation for the active business
       realtimeClient.start(getActiveDelivery()?.id || null);
 
-      // Process any offline docket uploads queued in IndexedDB while connectivity was offline
+      // Process any offline docket uploads queued in IndexedDB for this business
       processPendingDocketUploads().catch(() => {});
     } else {
       realtimeClient.stop();
@@ -259,6 +286,7 @@ export function App() {
       setAuthToken(null);
       setStoredUser(null);
       setCurrentUser(null);
+      setRequiresBusinessSelection(false);
       setScanContext(null);
       setActiveTab('dashboard');
     });
@@ -267,7 +295,7 @@ export function App() {
     const handleActiveChange = () => reloadDelivery();
     const handleConnectionRequired = () => setIsConnectionRequiredOpen(true);
     const handleOnlineReconnect = () => {
-      if (currentUser) {
+      if (hasActiveBusinessWorkspace) {
         processPendingDocketUploads().catch(() => {});
       }
     };
@@ -285,15 +313,21 @@ export function App() {
       window.removeEventListener('parttrack_connection_required', handleConnectionRequired);
       window.removeEventListener('online', handleOnlineReconnect);
     };
-  }, [initAppWorkspace, reloadDelivery, refreshGroups, currentUser]);
+  }, [
+    initAppWorkspace,
+    reloadDelivery,
+    refreshGroups,
+    hasActiveBusinessWorkspace,
+    currentUser?.activeBusinessId,
+  ]);
 
   // Keep active delivery room and worker status synchronised across tabs/deliveries
   useEffect(() => {
-    if (!currentUser) return;
+    if (!hasActiveBusinessWorkspace) return;
     const workerStatus =
       activeTab === 'scanner' ? 'scanning' : activeDelivery ? 'viewing' : 'dashboard';
     realtimeClient.joinDeliveryRoom(activeDelivery?.id || null, workerStatus);
-  }, [currentUser, activeDelivery?.id, activeTab]);
+  }, [hasActiveBusinessWorkspace, activeDelivery?.id, activeTab]);
 
   // Global Ctrl+K / Cmd+K focuses search bar in Orders
   useEffect(() => {
@@ -333,16 +367,88 @@ export function App() {
     [activeDelivery]
   );
 
-  const handleLoginSuccess = (user: UserAccount) => {
+  const applyActiveBusinessWorkspace = useCallback(
+    (updatedUser: UserAccount) => {
+      realtimeClient.resetForBusinessSwitch();
+      setActiveDelivery(null);
+      setDeliveries([]);
+      setGroups([]);
+      setSelectedGroupId(null);
+      setScanContext(null);
+      setChecklistPalletFilter('all');
+      setExternalPendingQuantity(null);
+      setGlobalDuplicateWarning(null);
+      setIsNewDeliveryOpen(false);
+      setIsDeliveriesListOpen(false);
+      setIsUserManagementOpen(false);
+      setIsSettingsOpen(false);
+      setCurrentUser(updatedUser);
+      setRequiresBusinessSelection(false);
+      setActiveTab('dashboard');
+      notifyScanningSessionsScopeChanged();
+      reloadDelivery();
+    },
+    [reloadDelivery]
+  );
+
+  const handleSwitchBusiness = useCallback(
+    async (businessId: string) => {
+      if (!businessId || businessId === currentUser?.activeBusinessId) return;
+      const res = await apiSwitchBusiness(businessId);
+      applyActiveBusinessWorkspace(res.user);
+    },
+    [currentUser?.activeBusinessId, applyActiveBusinessWorkspace]
+  );
+
+  const handleBusinessProfileUpdated = useCallback((updated: BusinessProfile) => {
+    setCurrentUser((prev) => {
+      if (!prev) return prev;
+      const nextBusinesses = (prev.businesses || []).map((biz) =>
+        biz.id === updated.id
+          ? {
+              ...biz,
+              name: updated.name,
+              siteName: updated.siteName ?? biz.siteName,
+              siteCode: updated.siteCode ?? biz.siteCode,
+            }
+          : biz
+      );
+      const nextUser: UserAccount = {
+        ...prev,
+        activeBusinessName:
+          prev.activeBusinessId === updated.id ? updated.name : prev.activeBusinessName,
+        businesses: nextBusinesses,
+      };
+      setStoredUser(nextUser);
+      return nextUser;
+    });
+  }, []);
+
+  const handleLoginSuccess = (user: UserAccount, needsSelection?: boolean) => {
     try {
       sessionStorage.removeItem('pallettrack_explicit_logout');
     } catch {}
-    setCurrentUser(user);
-    setHasAdmin(true);
+    realtimeClient.resetForBusinessSwitch();
+    setActiveDelivery(null);
+    setGroups([]);
+    setSelectedGroupId(null);
+    setScanContext(null);
     setIsFirstTimeSetupOpen(false);
-    syncDeliveriesFromCentralDatabase()
-      .then(() => reloadDelivery())
-      .catch(console.warn);
+    setIsCreateBusinessOpen(false);
+    setIsAcceptInviteOpen(false);
+    setHasAdmin(true);
+    setCurrentUser(user);
+    const shouldSelectBusiness =
+      Boolean(needsSelection) || (!user.activeBusinessId && (user.businesses?.length || 0) > 0);
+    setRequiresBusinessSelection(shouldSelectBusiness);
+    setActiveTab('dashboard');
+    notifyScanningSessionsScopeChanged();
+    if (!shouldSelectBusiness && user.activeBusinessId) {
+      reloadDelivery();
+      syncDeliveriesFromCentralDatabase()
+        .then(() => reloadDelivery())
+        .catch(console.warn);
+    }
   };
 
   const handleLogout = async () => {
@@ -352,6 +458,11 @@ export function App() {
     realtimeClient.stop();
     await apiLogout();
     setCurrentUser(null);
+    setRequiresBusinessSelection(false);
+    setActiveDelivery(null);
+    setDeliveries([]);
+    setGroups([]);
+    setSelectedGroupId(null);
     setScanContext(null);
     setActiveTab('dashboard');
   };
@@ -456,12 +567,44 @@ export function App() {
         <LoginView
           onLoginSuccess={handleLoginSuccess}
           onOpenSetupAdmin={() => setIsFirstTimeSetupOpen(true)}
+          onOpenCreateBusiness={() => setIsCreateBusinessOpen(true)}
+          onOpenAcceptInvite={() => setIsAcceptInviteOpen(true)}
           hasAdmin={hasAdmin}
         />
         <FirstTimeAdminSetupModal
           isOpen={isFirstTimeSetupOpen}
           onClose={() => setIsFirstTimeSetupOpen(false)}
-          onSuccess={handleLoginSuccess}
+          onSuccess={(user) => handleLoginSuccess(user, false)}
+        />
+        <CreateBusinessModal
+          isOpen={isCreateBusinessOpen}
+          onClose={() => setIsCreateBusinessOpen(false)}
+          onSuccess={(user) => handleLoginSuccess(user, false)}
+        />
+        <AcceptInviteModal
+          isOpen={isAcceptInviteOpen}
+          onClose={() => setIsAcceptInviteOpen(false)}
+          onSuccess={(user, needsSelection) => handleLoginSuccess(user, needsSelection)}
+        />
+      </div>
+    );
+  }
+
+  // If logged in and user belongs to multiple businesses without an active workspace selected yet
+  if (!isCheckingAuth && currentUser && (requiresBusinessSelection || !currentUser.activeBusinessId)) {
+    return (
+      <div className="pt-app-shell pt-safe min-h-dvh bg-[var(--pt-bg)]">
+        <BusinessSelectorView
+          currentUser={currentUser}
+          businesses={currentUser.businesses || []}
+          onBusinessSelected={(updatedUser) => applyActiveBusinessWorkspace(updatedUser)}
+          onOpenCreateBusiness={() => setIsCreateBusinessOpen(true)}
+          onLogout={handleLogout}
+        />
+        <CreateBusinessModal
+          isOpen={isCreateBusinessOpen}
+          onClose={() => setIsCreateBusinessOpen(false)}
+          onSuccess={(user) => handleLoginSuccess(user, false)}
         />
       </div>
     );
@@ -499,6 +642,7 @@ export function App() {
           onOpenSettings={() => setIsSettingsOpen(true)}
           currentUser={currentUser}
           onOpenUserManagement={() => setIsUserManagementOpen(true)}
+          onSwitchBusiness={handleSwitchBusiness}
           onLogout={handleLogout}
         />
       )}
@@ -512,6 +656,7 @@ export function App() {
             onNavigateToGroups={() => setActiveTab('groups')}
             onNavigateToReports={() => setActiveTab('reports')}
             onOpenSettings={() => setIsSettingsOpen(true)}
+            onSwitchBusiness={handleSwitchBusiness}
             onLogout={handleLogout}
             currentUser={currentUser}
           />
@@ -723,8 +868,20 @@ export function App() {
           onOpenMigration={() => setIsMigrationModalOpen(true)}
           currentUser={currentUser}
           onOpenUserManagement={() => setIsUserManagementOpen(true)}
+          onSwitchBusiness={handleSwitchBusiness}
+          onBusinessProfileUpdated={handleBusinessProfileUpdated}
+          onOpenCreateBusiness={() => {
+            setIsSettingsOpen(false);
+            setIsCreateBusinessOpen(true);
+          }}
         />
       )}
+
+      <CreateBusinessModal
+        isOpen={isCreateBusinessOpen}
+        onClose={() => setIsCreateBusinessOpen(false)}
+        onSuccess={(user) => handleLoginSuccess(user, false)}
+      />
 
       {globalDuplicateWarning && (
         <DuplicateScanModal
@@ -747,9 +904,12 @@ export function App() {
         onMigrationComplete={() => reloadDelivery()}
       />
 
-      {/* Phase 2: Super Admin & Administrator User Management Modal */}
+      {/* Team, Invites & PIN Lockout Management Modal (Supervisors & All Administrators) */}
       {isUserManagementOpen &&
-        (currentUser?.role === 'super_admin' || currentUser?.role === 'admin') && (
+        (currentUser?.role === 'super_admin' ||
+          currentUser?.role === 'business_owner' ||
+          currentUser?.role === 'admin' ||
+          currentUser?.role === 'supervisor') && (
           <UserManagementModal
             isOpen={isUserManagementOpen}
             onClose={() => setIsUserManagementOpen(false)}

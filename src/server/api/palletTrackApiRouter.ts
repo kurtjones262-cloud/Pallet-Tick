@@ -345,12 +345,12 @@ export async function handlePalletTrackApiRequest(
       }
     }
 
-    // POST /api/auth/login (4-digit PIN authentication with lockout protection & multi-business detection)
+    // POST /api/auth/login (4-digit passcode authentication with lockout protection & multi-business detection)
     if (path === '/api/auth/login' && method === 'POST') {
       const body: any = await request.json().catch(() => ({}));
       const { employeeCode, pin, businessId } = body;
       if (!employeeCode || !pin) {
-        return errorResponse('Invalid employee identifier or PIN', 401, 'INVALID_CREDENTIALS');
+        return errorResponse('Invalid Employee ID or passcode', 401, 'INVALID_CREDENTIALS');
       }
 
       try {
@@ -375,7 +375,7 @@ export async function handlePalletTrackApiRequest(
           { 'Set-Cookie': buildSetCookieHeader(result.token) }
         );
       } catch (err: any) {
-        const msg = err?.message || 'Invalid employee identifier or PIN';
+        const msg = err?.message || 'Invalid Employee ID or passcode';
         const isLockout = msg.includes('locked');
         const isDeactivated = msg.includes('deactivated') || msg.includes('not currently assigned');
         return errorResponse(

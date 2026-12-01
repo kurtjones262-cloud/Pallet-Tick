@@ -50,7 +50,7 @@ export const AcceptInviteModal: React.FC<AcceptInviteModalProps> = ({
       return;
     }
     if (!/^\d{4}$/.test(pin)) {
-      setErrorMessage('PIN must be exactly 4 numeric digits.');
+      setErrorMessage('Passcode must be exactly 4 numeric digits.');
       return;
     }
 
@@ -91,10 +91,10 @@ export const AcceptInviteModal: React.FC<AcceptInviteModalProps> = ({
             </div>
             <div>
               <h2 className="text-sm font-mono font-bold uppercase tracking-wider text-white">
-                Join Business via Invite
+                Join an Existing Business
               </h2>
               <p className="text-[11px] text-[var(--pt-text-secondary,#A3A8BD)]">
-                Enter your invite code to join a business workspace
+                Enter your invite code to connect with Employee ID &amp; passcode
               </p>
             </div>
           </div>
@@ -193,7 +193,7 @@ export const AcceptInviteModal: React.FC<AcceptInviteModalProps> = ({
 
           <div>
             <label className="block text-[11px] font-mono uppercase text-[var(--pt-text-secondary,#A3A8BD)] mb-1">
-              {mode === 'new' ? 'Create 4-Digit PIN *' : 'Your Existing 4-Digit PIN *'}
+              {mode === 'new' ? 'Create 4-Digit Passcode *' : 'Your Existing 4-Digit Passcode *'}
             </label>
             <div className="relative">
               <Lock className="absolute left-3 top-2.5 w-4 h-4 text-[var(--pt-text-muted,#737B94)]" />

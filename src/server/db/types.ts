@@ -101,6 +101,7 @@ export interface SessionRow {
   id: string;
   user_id: string;
   active_business_id?: string | null;
+  pending_account_bindings_json?: string | null;
   created_at: string;
   expires_at: string;
   last_activity_at: string;

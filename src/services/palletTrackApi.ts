@@ -94,6 +94,36 @@ export function getLastBusinessId(): string | null {
   }
 }
 
+const LAST_BUSINESS_BY_EMPLOYEE_PREFIX = 'parttrack_last_biz_emp_';
+
+export function getLastBusinessIdForEmployee(employeeCode?: string | null): string | null {
+  const cleanCode = (employeeCode || '').trim().toUpperCase();
+  try {
+    if (cleanCode) {
+      const specific = localStorage.getItem(`${LAST_BUSINESS_BY_EMPLOYEE_PREFIX}${cleanCode}`);
+      if (specific && specific.trim()) return specific.trim();
+    }
+    return localStorage.getItem(LAST_BUSINESS_KEY) || null;
+  } catch {
+    return inMemoryActiveBusinessId;
+  }
+}
+
+export function setLastBusinessIdForEmployee(
+  employeeCode: string | null | undefined,
+  businessId: string | null | undefined
+): void {
+  const cleanCode = (employeeCode || '').trim().toUpperCase();
+  const cleanBiz = (businessId || '').trim();
+  if (!cleanCode || !cleanBiz) return;
+  try {
+    localStorage.setItem(`${LAST_BUSINESS_BY_EMPLOYEE_PREFIX}${cleanCode}`, cleanBiz);
+    localStorage.setItem(LAST_BUSINESS_KEY, cleanBiz);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function getAuthToken(): string | null {
   if (!inMemoryToken) {
     try {
@@ -137,6 +167,9 @@ export function setStoredUser(user: UserAccount | null) {
       localStorage.setItem(USER_KEY, JSON.stringify(user));
       if (user.activeBusinessId) {
         setActiveBusinessId(user.activeBusinessId);
+        if (user.employeeCode) {
+          setLastBusinessIdForEmployee(user.employeeCode, user.activeBusinessId);
+        }
       } else {
         setActiveBusinessId(null);
       }
@@ -517,8 +550,10 @@ export async function apiLogin(
 }> {
   const url = resolveApiUrl('/api/auth/login');
   const payload: Record<string, string> = { employeeCode, pin };
-  if (businessId && businessId.trim()) {
-    payload.businessId = businessId.trim();
+  const preferredBusinessId =
+    (businessId && businessId.trim()) || getLastBusinessIdForEmployee(employeeCode);
+  if (preferredBusinessId && preferredBusinessId.trim()) {
+    payload.businessId = preferredBusinessId.trim();
   }
   const res = await fetch(url, {
     method: 'POST',
@@ -528,7 +563,7 @@ export async function apiLogin(
 
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const error: any = new Error(body.error || 'Invalid employee identifier or PIN');
+    const error: any = new Error(body.error || 'Invalid Employee ID or passcode');
     error.status = res.status;
     error.code = body.code;
     throw error;

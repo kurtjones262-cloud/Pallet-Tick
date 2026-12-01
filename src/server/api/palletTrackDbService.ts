@@ -2912,7 +2912,7 @@ export class PalletTrackDbService {
             (SELECT COUNT(*) FROM (SELECT id, business_id, user_id, role, active FROM business_memberships LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT id, business_id, code, role, status FROM business_invites LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT id, employee_code, role, active, business_id FROM users LIMIT 1)) +
-            (SELECT COUNT(*) FROM (SELECT id, active_business_id FROM sessions LIMIT 1)) +
+            (SELECT COUNT(*) FROM (SELECT id, active_business_id, pending_account_bindings_json FROM sessions LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT id, business_id, revision, manually_edited, original_ocr_values, last_edited_by, last_edited_at, version, last_scanned_by_id, last_scanned_by_name FROM delivery_parts LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT id, business_id, version, needs_review, review_reason FROM deliveries LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT id, business_id, idempotency_key, sequence_number FROM scan_events LIMIT 1)) +
@@ -2951,7 +2951,7 @@ export class PalletTrackDbService {
         `CREATE TABLE IF NOT EXISTS users (
           id TEXT PRIMARY KEY,
           employee_name TEXT NOT NULL,
-          employee_code TEXT UNIQUE,
+          employee_code TEXT,
           pin_hash TEXT,
           pin_salt TEXT,
           role TEXT NOT NULL DEFAULT 'employee',
@@ -2992,6 +2992,7 @@ export class PalletTrackDbService {
           id TEXT PRIMARY KEY,
           user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
           active_business_id TEXT,
+          pending_account_bindings_json TEXT,
           created_at TEXT NOT NULL,
           expires_at TEXT NOT NULL,
           last_activity_at TEXT NOT NULL,
@@ -3152,6 +3153,7 @@ export class PalletTrackDbService {
         { table: 'users', col: 'business_id', sql: 'ALTER TABLE users ADD COLUMN business_id TEXT' },
         { table: 'users', col: 'created_by', sql: 'ALTER TABLE users ADD COLUMN created_by TEXT' },
         { table: 'sessions', col: 'active_business_id', sql: 'ALTER TABLE sessions ADD COLUMN active_business_id TEXT' },
+        { table: 'sessions', col: 'pending_account_bindings_json', sql: 'ALTER TABLE sessions ADD COLUMN pending_account_bindings_json TEXT' },
         { table: 'deliveries', col: 'business_id', sql: "ALTER TABLE deliveries ADD COLUMN business_id TEXT NOT NULL DEFAULT 'biz_default'" },
         { table: 'deliveries', col: 'version', sql: 'ALTER TABLE deliveries ADD COLUMN version INTEGER NOT NULL DEFAULT 1' },
         { table: 'deliveries', col: 'needs_review', sql: 'ALTER TABLE deliveries ADD COLUMN needs_review INTEGER NOT NULL DEFAULT 0' },
@@ -3228,7 +3230,7 @@ export class PalletTrackDbService {
         'CREATE INDEX IF NOT EXISTS idx_memberships_user ON business_memberships(user_id, active)',
         'CREATE INDEX IF NOT EXISTS idx_invites_business ON business_invites(business_id, status)',
         'CREATE INDEX IF NOT EXISTS idx_users_active ON users(active)',
-        'CREATE UNIQUE INDEX IF NOT EXISTS idx_users_employee_code ON users(employee_code)',
+        'CREATE INDEX IF NOT EXISTS idx_users_employee_code ON users(employee_code)',
         'CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)',
         'CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at)',
         'CREATE INDEX IF NOT EXISTS idx_deliveries_business ON deliveries(business_id, created_at DESC)',
@@ -3268,10 +3270,174 @@ export class PalletTrackDbService {
       }
     }
 
+    // Ensure legacy global UNIQUE constraints/indexes on users.employee_code are migrated to per-business uniqueness
+    await this.migrateUsersPerBusinessEmployeeCode();
+
     // Non-destructively migrate any legacy single-tenant data into the default business
     await this.migrateLegacyDataToDefaultBusiness();
 
     PalletTrackDbService.verifiedDbs.add(this.db);
+  }
+
+  /**
+   * Non-destructively relax any legacy global UNIQUE constraint/index on users.employee_code
+   * so different businesses can have employees with identical Employee IDs while uniqueness
+   * is strictly enforced within each business.
+   */
+  private async migrateUsersPerBusinessEmployeeCode(): Promise<void> {
+    try {
+      const tblInfo = await this.db
+        .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'")
+        .first<{ sql?: string }>();
+      const idxInfo = await this.db
+        .prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_users_employee_code'")
+        .first<{ sql?: string }>();
+
+      const hasGlobalUniqueCol = Boolean(
+        tblInfo?.sql && /employee_code\s+TEXT\s+UNIQUE/i.test(tblInfo.sql)
+      );
+      const hasUniqueIdx = Boolean(
+        idxInfo?.sql && /CREATE\s+UNIQUE\s+INDEX/i.test(idxInfo.sql)
+      );
+
+      if (hasGlobalUniqueCol) {
+        await this.db.exec('PRAGMA foreign_keys = OFF;');
+        try {
+          await this.db.exec(`
+            CREATE TABLE users_migrated (
+              id TEXT PRIMARY KEY,
+              employee_name TEXT NOT NULL,
+              employee_code TEXT,
+              pin_hash TEXT,
+              pin_salt TEXT,
+              role TEXT NOT NULL DEFAULT 'employee',
+              active INTEGER NOT NULL DEFAULT 1,
+              failed_login_attempts INTEGER NOT NULL DEFAULT 0,
+              locked_until TEXT,
+              last_login_at TEXT,
+              business_id TEXT,
+              created_by TEXT,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+            INSERT INTO users_migrated (
+              id, employee_name, employee_code, pin_hash, pin_salt, role, active,
+              failed_login_attempts, locked_until, last_login_at, business_id, created_by, created_at, updated_at
+            )
+            SELECT
+              id, employee_name, employee_code, pin_hash, pin_salt, role, active,
+              COALESCE(failed_login_attempts, 0), locked_until, last_login_at, business_id, created_by, created_at, updated_at
+            FROM users;
+            DROP TABLE users;
+            ALTER TABLE users_migrated RENAME TO users;
+            CREATE INDEX IF NOT EXISTS idx_users_active ON users(active);
+            CREATE INDEX IF NOT EXISTS idx_users_employee_code ON users(employee_code);
+          `);
+        } finally {
+          await this.db.exec('PRAGMA foreign_keys = ON;');
+        }
+      } else if (hasUniqueIdx) {
+        await this.db.prepare('DROP INDEX IF EXISTS idx_users_employee_code').run();
+        await this.db
+          .prepare('CREATE INDEX IF NOT EXISTS idx_users_employee_code ON users(employee_code)')
+          .run();
+      }
+    } catch (err) {
+      console.warn('Per-business employee_code migration notice:', err);
+    }
+  }
+
+  /**
+   * Check whether an Employee ID is already used by a Super Admin account.
+   */
+  private async findSuperAdminWithEmployeeCode(
+    code: string,
+    excludeUserId?: string
+  ): Promise<{ id: string } | null> {
+    const cleanCode = (code || '').trim().toUpperCase();
+    if (!cleanCode) return null;
+    if (excludeUserId) {
+      return await this.db
+        .prepare(
+          "SELECT id FROM users WHERE UPPER(TRIM(employee_code)) = ? AND role = 'super_admin' AND id != ? AND id != ?"
+        )
+        .bind(cleanCode, excludeUserId, PalletTrackDbService.SETUP_GUARD_ID)
+        .first<{ id: string }>();
+    }
+    return await this.db
+      .prepare(
+        "SELECT id FROM users WHERE UPPER(TRIM(employee_code)) = ? AND role = 'super_admin' AND id != ?"
+      )
+      .bind(cleanCode, PalletTrackDbService.SETUP_GUARD_ID)
+      .first<{ id: string }>();
+  }
+
+  /**
+   * Enforce per-business Employee ID uniqueness.
+   * Returns an existing user ID if another account in `businessId` already uses `code`.
+   */
+  private async findConflictingEmployeeCodeInBusiness(
+    code: string,
+    businessId: string,
+    excludeUserId?: string
+  ): Promise<{ id: string } | null> {
+    const cleanCode = (code || '').trim().toUpperCase();
+    const cleanBiz = (businessId || '').trim();
+    if (!cleanCode || !cleanBiz) return null;
+
+    if (excludeUserId) {
+      const viaMembership = await this.db
+        .prepare(
+          `SELECT u.id
+           FROM business_memberships bm
+           JOIN users u ON bm.user_id = u.id
+           WHERE bm.business_id = ?
+             AND UPPER(TRIM(u.employee_code)) = ?
+             AND u.id != ?
+             AND u.id != ?
+           LIMIT 1`
+        )
+        .bind(cleanBiz, cleanCode, excludeUserId, PalletTrackDbService.SETUP_GUARD_ID)
+        .first<{ id: string }>();
+      if (viaMembership) return viaMembership;
+
+      return await this.db
+        .prepare(
+          `SELECT id FROM users
+           WHERE business_id = ?
+             AND UPPER(TRIM(employee_code)) = ?
+             AND id != ?
+             AND id != ?
+           LIMIT 1`
+        )
+        .bind(cleanBiz, cleanCode, excludeUserId, PalletTrackDbService.SETUP_GUARD_ID)
+        .first<{ id: string }>();
+    }
+
+    const viaMembership = await this.db
+      .prepare(
+        `SELECT u.id
+         FROM business_memberships bm
+         JOIN users u ON bm.user_id = u.id
+         WHERE bm.business_id = ?
+           AND UPPER(TRIM(u.employee_code)) = ?
+           AND u.id != ?
+         LIMIT 1`
+      )
+      .bind(cleanBiz, cleanCode, PalletTrackDbService.SETUP_GUARD_ID)
+      .first<{ id: string }>();
+    if (viaMembership) return viaMembership;
+
+    return await this.db
+      .prepare(
+        `SELECT id FROM users
+         WHERE business_id = ?
+           AND UPPER(TRIM(employee_code)) = ?
+           AND id != ?
+         LIMIT 1`
+      )
+      .bind(cleanBiz, cleanCode, PalletTrackDbService.SETUP_GUARD_ID)
+      .first<{ id: string }>();
   }
 
   /**
@@ -3601,15 +3767,12 @@ export class PalletTrackDbService {
       throw new Error('Owner PIN must be exactly 4 numeric digits.');
     }
 
-    // Check if employee code already exists
-    const existingCode = await this.db
-      .prepare('SELECT id FROM users WHERE UPPER(TRIM(employee_code)) = ?')
-      .bind(ownerCode)
-      .first<{ id: string }>();
+    // Employee IDs must be unique within each business, while Super Admin codes remain globally reserved
+    const existingSuperAdmin = await this.findSuperAdminWithEmployeeCode(ownerCode);
 
-    if (existingCode) {
+    if (existingSuperAdmin) {
       throw new Error(
-        `Employee ID "${ownerCode}" is already registered. Please choose a different ID or sign in first.`
+        `Employee ID "${ownerCode}" is reserved by a platform administrator. Please choose a different Employee ID.`
       );
     }
 
@@ -3728,6 +3891,80 @@ export class PalletTrackDbService {
       throw new Error('Target business ID is required.');
     }
 
+    const tokenHash = await hashSessionToken(token);
+    const now = new Date().toISOString();
+
+    const sessionRow = await this.db
+      .prepare('SELECT user_id, pending_account_bindings_json FROM sessions WHERE id = ?')
+      .bind(tokenHash)
+      .first<{ user_id: string; pending_account_bindings_json?: string | null }>();
+
+    // Handle scoped multi-account selection when identical Employee ID + Passcode matched accounts in different businesses
+    if (sessionRow?.pending_account_bindings_json) {
+      let bindings: Record<string, string> = {};
+      try {
+        const parsed = JSON.parse(sessionRow.pending_account_bindings_json);
+        if (parsed && typeof parsed === 'object') {
+          bindings = parsed;
+        }
+      } catch {
+        bindings = {};
+      }
+
+      const boundUserId = bindings[cleanTargetId];
+      if (!boundUserId) {
+        const err: any = new Error('Forbidden: You do not have access to this business workspace.');
+        err.status = 403;
+        throw err;
+      }
+
+      const boundUser = await this.db
+        .prepare('SELECT * FROM users WHERE id = ?')
+        .bind(boundUserId)
+        .first<UserRow>();
+
+      if (!boundUser || !boundUser.active) {
+        const err: any = new Error('Forbidden: Account is no longer active for this business workspace.');
+        err.status = 403;
+        throw err;
+      }
+
+      const boundGlobalRole = this.normalizeRole(boundUser.role);
+      const boundBusinesses = await this.listUserBusinesses(boundUser.id, boundGlobalRole);
+      const matched = boundBusinesses.find((b) => b.id === cleanTargetId && b.active);
+
+      if (!matched) {
+        const err: any = new Error('Forbidden: You do not have access to this business workspace.');
+        err.status = 403;
+        throw err;
+      }
+
+      // Bind the session exclusively to the verified user account for the chosen business
+      await this.db
+        .prepare(
+          'UPDATE sessions SET user_id = ?, active_business_id = ?, pending_account_bindings_json = NULL, last_activity_at = ? WHERE id = ?'
+        )
+        .bind(boundUser.id, cleanTargetId, now, tokenHash)
+        .run();
+
+      const effectiveRole: UserRole =
+        boundGlobalRole === 'super_admin' ? 'super_admin' : matched.role;
+
+      return {
+        id: boundUser.id,
+        employeeName: boundUser.employee_name,
+        employeeCode: boundUser.employee_code,
+        role: effectiveRole,
+        globalRole: boundGlobalRole,
+        activeBusinessId: matched.id,
+        activeBusinessName: matched.name,
+        businesses: boundBusinesses,
+        active: Boolean(boundUser.active),
+        lastLoginAt: boundUser.last_login_at || now,
+        createdAt: boundUser.created_at,
+      };
+    }
+
     const businesses = await this.listUserBusinesses(actor.id, actor.globalRole);
     const matched = businesses.find((b) => b.id === cleanTargetId && b.active);
 
@@ -3737,10 +3974,10 @@ export class PalletTrackDbService {
       throw err;
     }
 
-    const tokenHash = await hashSessionToken(token);
-    const now = new Date().toISOString();
     await this.db
-      .prepare('UPDATE sessions SET active_business_id = ?, last_activity_at = ? WHERE id = ?')
+      .prepare(
+        'UPDATE sessions SET active_business_id = ?, pending_account_bindings_json = NULL, last_activity_at = ? WHERE id = ?'
+      )
       .bind(cleanTargetId, now, tokenHash)
       .run();
 
@@ -4096,32 +4333,70 @@ export class PalletTrackDbService {
     let userId = '';
     let finalName = empName;
     let globalRole: UserRole = memberRole;
+    let matchedExistingUser: UserRow | null = null;
 
-    const existingUser = await this.db
-      .prepare('SELECT * FROM users WHERE UPPER(TRIM(employee_code)) = ? AND id != ?')
-      .bind(empCode, PalletTrackDbService.SETUP_GUARD_ID)
-      .first<UserRow>();
+    if (input.existingAccount) {
+      const candidateRes = await this.db
+        .prepare('SELECT * FROM users WHERE UPPER(TRIM(employee_code)) = ? AND id != ?')
+        .bind(empCode, PalletTrackDbService.SETUP_GUARD_ID)
+        .all<UserRow>();
+      const candidates = (candidateRes.results || []).filter((u) => Boolean(u.active));
 
-    if (existingUser) {
-      if (!existingUser.active) {
-        throw new Error('This account has been deactivated.');
+      if (candidates.length === 0) {
+        throw new Error(`No active account found with Employee ID "${empCode}".`);
       }
-      const pinMatches = await verifyPin(pin, existingUser.pin_hash || '', existingUser.pin_salt || '');
-      if (!pinMatches) {
+
+      const verifiedMatches: UserRow[] = [];
+      for (const candidate of candidates) {
+        if (candidate.locked_until && new Date(candidate.locked_until).getTime() > Date.now()) {
+          continue;
+        }
+        const pinMatches = await verifyPin(pin, candidate.pin_hash || '', candidate.pin_salt || '');
+        if (pinMatches) {
+          verifiedMatches.push(candidate);
+        }
+      }
+
+      if (verifiedMatches.length === 0) {
+        throw new Error('Invalid Employee ID or 4-digit passcode for your existing account.');
+      }
+
+      matchedExistingUser = verifiedMatches[0];
+
+      // Enforce per-business Employee ID uniqueness inside the invited business
+      const bizConflict = await this.findConflictingEmployeeCodeInBusiness(
+        empCode,
+        invite.business_id,
+        matchedExistingUser.id
+      );
+      if (bizConflict) {
         throw new Error(
-          `Employee ID "${empCode}" already exists. Enter your existing 4-digit PIN to link this business, or choose a different Employee ID.`
+          `Employee ID "${empCode}" is already assigned to another employee in "${invite.business_name}".`
         );
       }
-      userId = existingUser.id;
-      finalName = existingUser.employee_name;
-      globalRole = this.normalizeRole(existingUser.role);
+
+      userId = matchedExistingUser.id;
+      finalName = matchedExistingUser.employee_name;
+      globalRole = this.normalizeRole(matchedExistingUser.role);
     } else {
-      if (input.existingAccount) {
-        throw new Error(`No existing account found with Employee ID "${empCode}".`);
-      }
       if (!empName) {
         throw new Error('Full name is required to create your employee account.');
       }
+
+      const superAdminConflict = await this.findSuperAdminWithEmployeeCode(empCode);
+      if (superAdminConflict) {
+        throw new Error(
+          `Employee ID "${empCode}" is reserved. Please choose a different Employee ID.`
+        );
+      }
+
+      const bizConflict = await this.findConflictingEmployeeCodeInBusiness(empCode, invite.business_id);
+      if (bizConflict) {
+        throw new Error(
+          `Employee ID "${empCode}" is already in use in "${invite.business_name}". Please choose a different Employee ID.`
+        );
+      }
+
       const { hash, salt } = await hashPin(pin);
       userId = `usr_${memberRole}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       await this.db
@@ -4183,7 +4458,7 @@ export class PalletTrackDbService {
       businesses,
       active: true,
       lastLoginAt: now,
-      createdAt: existingUser?.created_at || now,
+      createdAt: matchedExistingUser?.created_at || now,
     };
 
     return {
@@ -4453,135 +4728,189 @@ export class PalletTrackDbService {
     const cleanPrefBusinessId = (preferredBusinessId || '').trim();
 
     if (!rawIdentifier || !/^\d{4}$/.test(cleanPin)) {
-      throw new Error('Invalid name, identifier, or PIN');
+      throw new Error('Invalid Employee ID or passcode');
     }
 
-    // 1. Try exact case-insensitive match by employee_code
-    let user = await this.db
+    // 1. Query ALL accounts matching this Employee ID (different businesses can share the same Employee ID)
+    const codeMatchesRes = await this.db
       .prepare('SELECT * FROM users WHERE UPPER(TRIM(employee_code)) = ? AND id != ?')
       .bind(upperIdentifier, PalletTrackDbService.SETUP_GUARD_ID)
-      .first<UserRow>();
+      .all<UserRow>();
 
-    // 2. Fallback: exact case-insensitive match by employee_name (enables typing name for Super Admin or staff)
-    if (!user) {
+    let candidates: UserRow[] = codeMatchesRes.results || [];
+
+    // 2. Backward-compatible fallback: exact case-insensitive match by employee_name
+    if (candidates.length === 0) {
       const nameMatchesRes = await this.db
         .prepare(
           'SELECT * FROM users WHERE LOWER(TRIM(employee_name)) = ? AND pin_hash IS NOT NULL AND id != ?'
         )
         .bind(lowerIdentifier, PalletTrackDbService.SETUP_GUARD_ID)
         .all<UserRow>();
-
-      const allMatches = nameMatchesRes.results || [];
-      if (allMatches.length === 1) {
-        user = allMatches[0];
-      } else if (allMatches.length > 1 && cleanPrefBusinessId) {
-        // Disambiguate by preferred business membership first
-        const memberMatches: UserRow[] = [];
-        for (const candidate of allMatches) {
-          if (this.normalizeRole(candidate.role) === 'super_admin') {
-            memberMatches.push(candidate);
-            continue;
-          }
-          const mem = await this.db
-            .prepare('SELECT id FROM business_memberships WHERE user_id = ? AND business_id = ? AND active = 1')
-            .bind(candidate.id, cleanPrefBusinessId)
-            .first();
-          if (mem) memberMatches.push(candidate);
-        }
-        if (memberMatches.length === 1) {
-          user = memberMatches[0];
-        } else {
-          await hashPin('0000', '00'.repeat(16));
-          throw new Error(
-            'Multiple accounts share this name. Please enter your Employee ID.'
-          );
-        }
-      } else if (allMatches.length > 1) {
-        await hashPin('0000', '00'.repeat(16));
-        throw new Error(
-          'Multiple accounts share this name. Please enter your Employee ID.'
-        );
-      }
+      candidates = nameMatchesRes.results || [];
     }
 
-    if (!user) {
+    if (candidates.length === 0) {
       await hashPin('0000', '00'.repeat(16));
-      throw new Error('Invalid name, identifier, or PIN');
+      throw new Error('Invalid Employee ID or passcode');
     }
 
-    if (!user.active) {
+    const activeCandidates = candidates.filter((u) => Boolean(u.active));
+    if (activeCandidates.length === 0) {
       throw new Error('This account has been deactivated. Please contact an administrator.');
     }
 
     const now = new Date().toISOString();
+    const nowMs = Date.now();
+    const lockedCandidates: UserRow[] = [];
+    const verifiedCandidates: UserRow[] = [];
+    const failedCandidates: UserRow[] = [];
 
-    // Check lockout status
-    if (user.locked_until) {
-      const lockTime = new Date(user.locked_until).getTime();
-      if (lockTime > Date.now()) {
-        const remainingMinutes = Math.max(1, Math.ceil((lockTime - Date.now()) / 60000));
-        throw new Error(
-          `Account locked due to 5 failed attempts. Please try again in ${remainingMinutes} minute(s) or ask a supervisor or administrator to unlock your account.`
-        );
+    for (const candidate of activeCandidates) {
+      // Check lockout status
+      if (candidate.locked_until) {
+        const lockTime = new Date(candidate.locked_until).getTime();
+        if (lockTime > nowMs) {
+          lockedCandidates.push(candidate);
+          continue;
+        } else {
+          await this.db
+            .prepare('UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE id = ?')
+            .bind(candidate.id)
+            .run();
+          candidate.failed_login_attempts = 0;
+          candidate.locked_until = null;
+        }
+      }
+
+      const isValid = await verifyPin(cleanPin, candidate.pin_hash || '', candidate.pin_salt || '');
+      if (isValid) {
+        verifiedCandidates.push(candidate);
       } else {
-        await this.db
-          .prepare('UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE id = ?')
-          .bind(user.id)
-          .run();
-        user.failed_login_attempts = 0;
-        user.locked_until = null;
+        failedCandidates.push(candidate);
       }
     }
 
-    // Verify PIN hash
-    const isValid = await verifyPin(cleanPin, user.pin_hash || '', user.pin_salt || '');
-
-    if (!isValid) {
-      const newAttempts = (user.failed_login_attempts || 0) + 1;
-      let lockedUntil: string | null = null;
-
-      if (newAttempts >= 5) {
-        lockedUntil = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+    if (verifiedCandidates.length === 0) {
+      if (failedCandidates.length === 0 && lockedCandidates.length > 0) {
+        const earliestLock = Math.min(
+          ...lockedCandidates.map((u) => new Date(u.locked_until!).getTime())
+        );
+        const remainingMinutes = Math.max(1, Math.ceil((earliestLock - nowMs) / 60000));
+        throw new Error(
+          `Account locked due to 5 failed attempts. Please try again in ${remainingMinutes} minute(s) or ask a supervisor or administrator to unlock your account.`
+        );
       }
 
-      await this.db
-        .prepare(
-          'UPDATE users SET failed_login_attempts = ?, locked_until = ?, updated_at = ? WHERE id = ?'
-        )
-        .bind(newAttempts, lockedUntil, now, user.id)
-        .run();
+      let anyLockedNow = false;
+      for (const failed of failedCandidates) {
+        const newAttempts = (failed.failed_login_attempts || 0) + 1;
+        let lockedUntil: string | null = null;
+        if (newAttempts >= 5) {
+          lockedUntil = new Date(nowMs + 15 * 60 * 1000).toISOString();
+          anyLockedNow = true;
+        }
+        await this.db
+          .prepare(
+            'UPDATE users SET failed_login_attempts = ?, locked_until = ?, updated_at = ? WHERE id = ?'
+          )
+          .bind(newAttempts, lockedUntil, now, failed.id)
+          .run();
+      }
 
-      if (newAttempts >= 5) {
+      if (anyLockedNow) {
         throw new Error(
           'Account locked due to 5 consecutive failed attempts. Please try again in 15 minutes or ask a supervisor or administrator to unlock your account.'
         );
       }
 
-      throw new Error('Invalid employee identifier or PIN');
+      throw new Error('Invalid Employee ID or passcode');
     }
 
-    const globalRole = this.normalizeRole(user.role);
-    const businesses = await this.listUserBusinesses(user.id, globalRole);
+    // Collect ONLY authorised businesses across the verified candidate account(s)
+    const businessAccessMap = new Map<
+      string,
+      { summary: BusinessSummaryDto; user: UserRow; globalRole: UserRole }
+    >();
+    let verifiedSuperAdmin: UserRow | null = null;
 
-    if (globalRole !== 'super_admin' && businesses.length === 0) {
+    for (const verified of verifiedCandidates) {
+      const gRole = this.normalizeRole(verified.role);
+      if (gRole === 'super_admin' && !verifiedSuperAdmin) {
+        verifiedSuperAdmin = verified;
+      }
+      const candBusinesses = await this.listUserBusinesses(verified.id, gRole);
+      for (const biz of candBusinesses) {
+        const existingEntry = businessAccessMap.get(biz.id);
+        if (!existingEntry || gRole === 'super_admin') {
+          businessAccessMap.set(biz.id, {
+            summary: biz,
+            user: verified,
+            globalRole: gRole,
+          });
+        }
+      }
+    }
+
+    let businesses: BusinessSummaryDto[] = Array.from(businessAccessMap.values()).map(
+      (entry) => entry.summary
+    );
+
+    if (!verifiedSuperAdmin && businesses.length === 0) {
       throw new Error(
         'Your account is not currently assigned to an active business workspace. Please contact your Business Owner or Administrator.'
       );
     }
 
+    // If the user has a remembered last selected business that is still authorised, pin it first in the list
+    if (cleanPrefBusinessId && businesses.length > 1) {
+      const prefIdx = businesses.findIndex((b) => b.id === cleanPrefBusinessId);
+      if (prefIdx > 0) {
+        const [prefBiz] = businesses.splice(prefIdx, 1);
+        businesses = [prefBiz, ...businesses];
+      }
+    }
+
     // Determine active business:
-    // - 1 business -> automatically open that business
-    // - >1 businesses -> require business selection after login
+    // - 1 authorised business -> automatically select it and open dashboard
+    // - >1 authorised businesses -> show business selection screen displaying only authorised businesses
     let activeBusiness: BusinessSummaryDto | null = null;
     let requiresBusinessSelection = false;
+    let sessionUser: UserRow = verifiedSuperAdmin || verifiedCandidates[0];
+    let pendingBindingsJson: string | null = null;
 
     if (businesses.length === 1) {
       activeBusiness = businesses[0];
+      const matchedEntry = businessAccessMap.get(activeBusiness.id);
+      if (matchedEntry) {
+        sessionUser = matchedEntry.user;
+      }
     } else if (businesses.length > 1) {
       requiresBusinessSelection = true;
       activeBusiness = null;
+
+      // If multiple distinct user rows across different businesses verified with the same Employee ID + passcode,
+      // store the exact verified (businessId -> userId) bindings on the session until the user picks their workspace.
+      const distinctUserIds = new Set(
+        Array.from(businessAccessMap.values()).map((entry) => entry.user.id)
+      );
+      if (distinctUserIds.size > 1) {
+        const bindings: Record<string, string> = {};
+        for (const [bizId, entry] of businessAccessMap.entries()) {
+          bindings[bizId] = entry.user.id;
+        }
+        pendingBindingsJson = JSON.stringify(bindings);
+      }
+
+      const preferredEntry = cleanPrefBusinessId
+        ? businessAccessMap.get(cleanPrefBusinessId)
+        : undefined;
+      if (preferredEntry) {
+        sessionUser = preferredEntry.user;
+      }
     }
 
+    const globalRole = this.normalizeRole(sessionUser.role);
     const effectiveRole: UserRole =
       globalRole === 'super_admin'
         ? 'super_admin'
@@ -4589,13 +4918,15 @@ export class PalletTrackDbService {
         ? activeBusiness.role
         : globalRole;
 
-    // Login successful: reset failed attempts & update last login
-    await this.db
-      .prepare(
-        'UPDATE users SET failed_login_attempts = 0, locked_until = NULL, last_login_at = ?, updated_at = ? WHERE id = ?'
-      )
-      .bind(now, now, user.id)
-      .run();
+    // Reset failed attempts & update last login ONLY on verified candidate account(s)
+    for (const verified of verifiedCandidates) {
+      await this.db
+        .prepare(
+          'UPDATE users SET failed_login_attempts = 0, locked_until = NULL, last_login_at = ?, updated_at = ? WHERE id = ?'
+        )
+        .bind(now, now, verified.id)
+        .run();
+    }
 
     const token = generateSessionToken();
     const tokenHash = await hashSessionToken(token);
@@ -4604,13 +4935,15 @@ export class PalletTrackDbService {
     await this.db
       .prepare(
         `INSERT INTO sessions (
-          id, user_id, active_business_id, created_at, expires_at, last_activity_at, user_agent, ip_address
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+          id, user_id, active_business_id, pending_account_bindings_json,
+          created_at, expires_at, last_activity_at, user_agent, ip_address
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .bind(
         tokenHash,
-        user.id,
+        sessionUser.id,
         activeBusiness?.id || null,
+        pendingBindingsJson,
         now,
         expiresAt,
         now,
@@ -4620,17 +4953,17 @@ export class PalletTrackDbService {
       .run();
 
     const authenticatedUser: AuthenticatedUser = {
-      id: user.id,
-      employeeName: user.employee_name,
-      employeeCode: user.employee_code,
+      id: sessionUser.id,
+      employeeName: sessionUser.employee_name,
+      employeeCode: sessionUser.employee_code,
       role: effectiveRole,
       globalRole,
       activeBusinessId: activeBusiness?.id || null,
       activeBusinessName: activeBusiness?.name || null,
       businesses,
-      active: Boolean(user.active),
+      active: Boolean(sessionUser.active),
       lastLoginAt: now,
-      createdAt: user.created_at,
+      createdAt: sessionUser.created_at,
     };
 
     return {
@@ -4655,7 +4988,8 @@ export class PalletTrackDbService {
     const tokenHash = await hashSessionToken(token);
     const row = await this.db
       .prepare(
-        `SELECT s.id as session_id, s.active_business_id, s.expires_at, s.last_activity_at,
+        `SELECT s.id as session_id, s.active_business_id, s.pending_account_bindings_json,
+                s.expires_at, s.last_activity_at,
                 u.id as user_id, u.employee_name, u.employee_code, u.role, u.active,
                 u.locked_until, u.last_login_at, u.created_at
          FROM sessions s
@@ -4678,6 +5012,65 @@ export class PalletTrackDbService {
     }
 
     const globalRole = this.normalizeRole(row.role);
+
+    // If the session is awaiting business selection across distinct verified accounts sharing an Employee ID
+    if (row.pending_account_bindings_json && !row.active_business_id) {
+      let bindings: Record<string, string> = {};
+      try {
+        const parsed = JSON.parse(row.pending_account_bindings_json);
+        if (parsed && typeof parsed === 'object') {
+          bindings = parsed;
+        }
+      } catch {
+        bindings = {};
+      }
+
+      const pendingBusinesses: BusinessSummaryDto[] = [];
+      const seenBiz = new Set<string>();
+      for (const [bizId, boundUserId] of Object.entries(bindings)) {
+        if (!bizId || !boundUserId || seenBiz.has(bizId)) continue;
+        const boundUser = await this.db
+          .prepare('SELECT id, role, active FROM users WHERE id = ?')
+          .bind(boundUserId)
+          .first<{ id: string; role: string; active: number }>();
+        if (!boundUser || !boundUser.active) continue;
+        const boundList = await this.listUserBusinesses(
+          boundUser.id,
+          this.normalizeRole(boundUser.role)
+        );
+        const match = boundList.find((b) => b.id === bizId && b.active);
+        if (match) {
+          seenBiz.add(bizId);
+          pendingBusinesses.push(match);
+        }
+      }
+
+      if (pendingBusinesses.length === 0) {
+        await this.db.prepare('DELETE FROM sessions WHERE id = ?').bind(tokenHash).run();
+        return null;
+      }
+
+      const now = new Date().toISOString();
+      await this.db
+        .prepare('UPDATE sessions SET last_activity_at = ? WHERE id = ?')
+        .bind(now, tokenHash)
+        .run();
+
+      return {
+        id: row.user_id,
+        employeeName: row.employee_name,
+        employeeCode: row.employee_code,
+        role: globalRole,
+        globalRole,
+        activeBusinessId: null,
+        activeBusinessName: null,
+        businesses: pendingBusinesses,
+        active: Boolean(row.active),
+        lastLoginAt: row.last_login_at,
+        createdAt: row.created_at,
+      };
+    }
+
     const businesses = await this.listUserBusinesses(row.user_id, globalRole);
 
     if (globalRole !== 'super_admin' && businesses.length === 0) {
@@ -4959,15 +5352,28 @@ export class PalletTrackDbService {
       throw err;
     }
 
-    const existing = await this.db
-      .prepare('SELECT id FROM users WHERE UPPER(TRIM(employee_code)) = ?')
-      .bind(code)
-      .first();
-
-    if (existing) {
-      throw new Error(
-        `An account with Employee ID "${code}" already exists. Use an Invite Code if you want to invite an existing user into this business.`
-      );
+    // Enforce per-business Employee ID uniqueness (Super Admin IDs remain globally unique)
+    if (role === 'super_admin') {
+      const existingGlobal = await this.db
+        .prepare('SELECT id FROM users WHERE UPPER(TRIM(employee_code)) = ? AND id != ?')
+        .bind(code, PalletTrackDbService.SETUP_GUARD_ID)
+        .first();
+      if (existingGlobal) {
+        throw new Error(`Employee ID "${code}" is already in use.`);
+      }
+    } else {
+      const superAdminConflict = await this.findSuperAdminWithEmployeeCode(code);
+      if (superAdminConflict) {
+        throw new Error(
+          `Employee ID "${code}" is reserved by a platform administrator. Please choose a different Employee ID.`
+        );
+      }
+      const existingInBiz = await this.findConflictingEmployeeCodeInBusiness(code, bizId);
+      if (existingInBiz) {
+        throw new Error(
+          `An employee with Employee ID "${code}" already exists in this business.`
+        );
+      }
     }
 
     const { hash, salt } = await hashPin(pin);
@@ -5121,12 +5527,39 @@ export class PalletTrackDbService {
 
     if (updates.employeeCode) {
       const code = updates.employeeCode.trim().toUpperCase();
-      const duplicate = await this.db
-        .prepare('SELECT id FROM users WHERE UPPER(TRIM(employee_code)) = ? AND id != ?')
-        .bind(code, userId)
-        .first();
-      if (duplicate) {
-        throw new Error(`Employee identifier "${code}" is already in use.`);
+      if (targetGlobalRole === 'super_admin' || requestedRole === 'super_admin') {
+        const duplicate = await this.db
+          .prepare('SELECT id FROM users WHERE UPPER(TRIM(employee_code)) = ? AND id != ? AND id != ?')
+          .bind(code, userId, PalletTrackDbService.SETUP_GUARD_ID)
+          .first();
+        if (duplicate) {
+          throw new Error(`Employee ID "${code}" is already in use.`);
+        }
+      } else {
+        const superAdminConflict = await this.findSuperAdminWithEmployeeCode(code, userId);
+        if (superAdminConflict) {
+          throw new Error(`Employee ID "${code}" is reserved by a platform administrator.`);
+        }
+
+        // Check every business this employee belongs to so IDs stay unique within every business
+        const userBizRes = await this.db
+          .prepare('SELECT business_id FROM business_memberships WHERE user_id = ?')
+          .bind(userId)
+          .all<{ business_id: string }>();
+        const targetBusinessIds = new Set<string>([bizId]);
+        for (const row of userBizRes.results || []) {
+          if (row.business_id) targetBusinessIds.add(row.business_id);
+        }
+        for (const checkBizId of targetBusinessIds) {
+          const duplicateInBiz = await this.findConflictingEmployeeCodeInBusiness(
+            code,
+            checkBizId,
+            userId
+          );
+          if (duplicateInBiz) {
+            throw new Error(`Employee ID "${code}" is already in use in this business.`);
+          }
+        }
       }
     }
 

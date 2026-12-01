@@ -30,7 +30,6 @@ export const CreateBusinessModal: React.FC<CreateBusinessModalProps> = ({
   const [siteCode, setSiteCode] = useState('');
   const [industry, setIndustry] = useState('');
   const [abn, setAbn] = useState('');
-  const [contactEmail, setContactEmail] = useState('');
   const [contactPhone, setContactPhone] = useState('');
   const [address, setAddress] = useState('');
   const [showOptionalDetails, setShowOptionalDetails] = useState(false);
@@ -62,11 +61,11 @@ export const CreateBusinessModal: React.FC<CreateBusinessModalProps> = ({
       return;
     }
     if (!/^\d{4}$/.test(ownerPin)) {
-      setErrorMessage('Security PIN must be exactly 4 numeric digits.');
+      setErrorMessage('Passcode must be exactly 4 numeric digits.');
       return;
     }
     if (ownerPin !== confirmPin) {
-      setErrorMessage('PIN entries do not match.');
+      setErrorMessage('Passcode entries do not match.');
       return;
     }
 
@@ -78,7 +77,6 @@ export const CreateBusinessModal: React.FC<CreateBusinessModalProps> = ({
         abn: abn.trim() || undefined,
         siteName: siteName.trim() || undefined,
         siteCode: siteCode.trim().toUpperCase() || undefined,
-        contactEmail: contactEmail.trim() || undefined,
         contactPhone: contactPhone.trim() || undefined,
         address: address.trim() || undefined,
         ownerName: ownerName.trim(),
@@ -114,7 +112,7 @@ export const CreateBusinessModal: React.FC<CreateBusinessModalProps> = ({
             </div>
             <div>
               <h2 className="text-sm font-mono font-bold uppercase tracking-wider text-white">
-                Create a Business
+                Register a New Business
               </h2>
               <p className="text-[11px] text-[var(--pt-text-secondary,#A3A8BD)]">
                 Launch an isolated workspace as Business Owner
@@ -228,31 +226,17 @@ export const CreateBusinessModal: React.FC<CreateBusinessModalProps> = ({
                     />
                   </div>
                 </div>
-                <div className="grid grid-cols-2 gap-2.5">
-                  <div>
-                    <label className="block text-[10px] font-mono uppercase text-[var(--pt-text-secondary,#A3A8BD)] mb-1">
-                      Contact Email
-                    </label>
-                    <input
-                      type="email"
-                      value={contactEmail}
-                      onChange={(e) => setContactEmail(e.target.value)}
-                      placeholder="ops@company.com"
-                      className="w-full px-3 py-2 bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] rounded-xl text-white text-xs focus:outline-none focus:border-[var(--pt-primary,#A020F0)]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[10px] font-mono uppercase text-[var(--pt-text-secondary,#A3A8BD)] mb-1">
-                      Contact Phone
-                    </label>
-                    <input
-                      type="tel"
-                      value={contactPhone}
-                      onChange={(e) => setContactPhone(e.target.value)}
-                      placeholder="0400 000 000"
-                      className="w-full px-3 py-2 bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] rounded-xl text-white text-xs focus:outline-none focus:border-[var(--pt-primary,#A020F0)]"
-                    />
-                  </div>
+                <div>
+                  <label className="block text-[10px] font-mono uppercase text-[var(--pt-text-secondary,#A3A8BD)] mb-1">
+                    Contact Phone
+                  </label>
+                  <input
+                    type="tel"
+                    value={contactPhone}
+                    onChange={(e) => setContactPhone(e.target.value)}
+                    placeholder="0400 000 000"
+                    className="w-full px-3 py-2 bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] rounded-xl text-white text-xs focus:outline-none focus:border-[var(--pt-primary,#A020F0)]"
+                  />
                 </div>
                 <div>
                   <label className="block text-[10px] font-mono uppercase text-[var(--pt-text-secondary,#A3A8BD)] mb-1">
@@ -295,7 +279,7 @@ export const CreateBusinessModal: React.FC<CreateBusinessModalProps> = ({
 
             <div>
               <label className="block text-[11px] font-mono uppercase text-[var(--pt-text-secondary,#A3A8BD)] mb-1">
-                Owner Login ID *
+                Owner Employee ID *
               </label>
               <div className="relative">
                 <Hash className="absolute left-3 top-2.5 w-4 h-4 text-[var(--pt-text-muted,#737B94)]" />
@@ -304,7 +288,7 @@ export const CreateBusinessModal: React.FC<CreateBusinessModalProps> = ({
                   required
                   value={ownerEmployeeCode}
                   onChange={(e) => setOwnerEmployeeCode(e.target.value.toUpperCase())}
-                  placeholder="e.g. APEX-OWN1"
+                  placeholder="e.g. OWNER-01"
                   className="w-full pl-9 pr-3 py-2 bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] rounded-xl text-white font-mono uppercase text-sm focus:outline-none focus:border-[var(--pt-primary,#A020F0)] placeholder:text-[var(--pt-text-muted,#737B94)]"
                 />
               </div>
@@ -313,7 +297,7 @@ export const CreateBusinessModal: React.FC<CreateBusinessModalProps> = ({
             <div className="grid grid-cols-2 gap-2.5">
               <div>
                 <label className="block text-[11px] font-mono uppercase text-[var(--pt-text-secondary,#A3A8BD)] mb-1">
-                  4-Digit PIN *
+                  4-Digit Passcode *
                 </label>
                 <div className="relative">
                   <Lock className="absolute left-3 top-2.5 w-3.5 h-3.5 text-[var(--pt-text-muted,#737B94)]" />
@@ -331,7 +315,7 @@ export const CreateBusinessModal: React.FC<CreateBusinessModalProps> = ({
               </div>
               <div>
                 <label className="block text-[11px] font-mono uppercase text-[var(--pt-text-secondary,#A3A8BD)] mb-1">
-                  Confirm PIN *
+                  Confirm Passcode *
                 </label>
                 <div className="relative">
                   <Lock className="absolute left-3 top-2.5 w-3.5 h-3.5 text-[var(--pt-text-muted,#737B94)]" />

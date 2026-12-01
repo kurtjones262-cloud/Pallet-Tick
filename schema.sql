@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS businesses (
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
   employee_name TEXT NOT NULL,
-  employee_code TEXT UNIQUE,
+  employee_code TEXT,
   pin_hash TEXT,
   pin_salt TEXT,
   role TEXT NOT NULL DEFAULT 'employee' CHECK (role IN ('super_admin', 'business_owner', 'admin', 'supervisor', 'employee', 'operator')),
@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   active_business_id TEXT REFERENCES businesses(id) ON DELETE SET NULL,
+  pending_account_bindings_json TEXT,
   created_at TEXT NOT NULL,
   expires_at TEXT NOT NULL,
   last_activity_at TEXT NOT NULL,
@@ -243,7 +244,7 @@ CREATE INDEX IF NOT EXISTS idx_memberships_user ON business_memberships(user_id,
 CREATE INDEX IF NOT EXISTS idx_invites_business ON business_invites(business_id, status);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_invites_code ON business_invites(code);
 CREATE INDEX IF NOT EXISTS idx_users_active ON users(active);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_users_employee_code ON users(employee_code);
+CREATE INDEX IF NOT EXISTS idx_users_employee_code ON users(employee_code);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_business ON sessions(active_business_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);

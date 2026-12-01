@@ -5218,6 +5218,108 @@ export class PalletTrackDbService {
   }
 
   /**
+   * Manually lock a user's account inside `businessId` (Business Owner, Admin, Super Admin)
+   * and immediately revoke their active sessions in this business.
+   */
+  async lockUserAccount(
+    userId: string,
+    actor: AuthenticatedUser,
+    businessId: string,
+    durationMinutes = 15
+  ) {
+    await this.ensureSchemaReady();
+    const bizId = this.requireBusinessId(businessId);
+
+    if (!this.isAdminOrOwner(actor.role)) {
+      const err: any = new Error(
+        'Forbidden: Business Owner or Administrator privileges are required to lock an account.'
+      );
+      err.status = 403;
+      throw err;
+    }
+
+    if (userId === actor.id) {
+      throw new Error('You cannot lock your own account.');
+    }
+
+    const existing = await this.db
+      .prepare('SELECT id, employee_name, employee_code, role FROM users WHERE id = ?')
+      .bind(userId)
+      .first<any>();
+
+    if (!existing) {
+      const err: any = new Error(`User not found: ${userId}`);
+      err.status = 404;
+      throw err;
+    }
+
+    const targetGlobalRole = this.normalizeRole(existing.role);
+
+    if (targetGlobalRole === 'super_admin') {
+      if (actor.globalRole !== 'super_admin') {
+        const err: any = new Error('Forbidden: Only a Super Admin can lock a Super Admin account.');
+        err.status = 403;
+        throw err;
+      }
+    } else {
+      const membership = await this.db
+        .prepare('SELECT role FROM business_memberships WHERE business_id = ? AND user_id = ?')
+        .bind(bizId, userId)
+        .first<{ role: string }>();
+
+      if (!membership) {
+        const err: any = new Error('User not found in this business.');
+        err.status = 404;
+        throw err;
+      }
+
+      if (
+        this.normalizeMemberRole(membership.role) === 'business_owner' &&
+        actor.role !== 'business_owner' &&
+        actor.globalRole !== 'super_admin'
+      ) {
+        const err: any = new Error('Forbidden: Only a Business Owner or Super Admin can lock a Business Owner account.');
+        err.status = 403;
+        throw err;
+      }
+    }
+
+    const safeMinutes = Math.max(1, Math.min(525_600, Math.round(Number(durationMinutes) || 15)));
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const lockedUntilIso = new Date(nowMs + safeMinutes * 60_000).toISOString();
+
+    await this.db.batch([
+      this.db
+        .prepare(
+          'UPDATE users SET failed_login_attempts = 5, locked_until = ?, updated_at = ? WHERE id = ?'
+        )
+        .bind(lockedUntilIso, nowIso, userId),
+      this.db
+        .prepare('DELETE FROM sessions WHERE user_id = ? AND (active_business_id = ? OR active_business_id IS NULL)')
+        .bind(userId, bizId),
+    ]);
+
+    const durationLabel =
+      safeMinutes >= 500_000
+        ? 'until manually unlocked'
+        : safeMinutes >= 1440
+        ? `for ${Math.round(safeMinutes / 1440)} day(s)`
+        : safeMinutes >= 60
+        ? `for ${Math.round(safeMinutes / 60)} hour(s)`
+        : `for ${safeMinutes} minutes`;
+
+    return {
+      success: true,
+      userId,
+      employeeName: existing.employee_name,
+      employeeCode: existing.employee_code,
+      lockedUntil: lockedUntilIso,
+      message: `${existing.employee_name} has been locked ${durationLabel} and signed out.`,
+    };
+  }
+
+  /**
    * Reset employee 4-digit PIN (Super Admin, Business Owner, or Admin).
    * Strictly scoped to members of `businessId`.
    */

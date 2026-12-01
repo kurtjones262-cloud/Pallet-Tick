@@ -645,6 +645,25 @@ export async function handlePalletTrackApiRequest(
           );
         }
 
+        // POST /api/users/:id/lock - Manually lock an account and revoke active sessions
+        if (sub === '/lock' && method === 'POST') {
+          const body: any = await request.json().catch(() => ({}));
+          const durationMinutes = Number(body.durationMinutes) || 15;
+          try {
+            const res = await service.lockUserAccount(
+              targetUserId,
+              currentUser,
+              businessId,
+              durationMinutes
+            );
+            realtimeBroker.disconnectUser(targetUserId, 'Account locked by administrator', businessId);
+            return jsonResponse(res);
+          } catch (err: any) {
+            const { status, code } = resolveErrorStatus(err, 400);
+            return errorResponse(err?.message || 'Failed to lock user account', status, code);
+          }
+        }
+
         // POST /api/users/:id/reset-pin
         if (sub === '/reset-pin' && method === 'POST') {
           const body: any = await request.json().catch(() => ({}));

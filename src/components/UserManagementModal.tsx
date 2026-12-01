@@ -22,6 +22,9 @@ import {
   Copy,
   Check,
   Ban,
+  Eye,
+  EyeOff,
+  UserX,
 } from 'lucide-react';
 import {
   apiGetUsers,
@@ -29,6 +32,7 @@ import {
   apiUpdateUser,
   apiResetUserPin,
   apiUnlockUser,
+  apiLockUser,
   apiDeleteUser,
   apiListBusinessInvites,
   apiCreateBusinessInvite,
@@ -54,6 +58,17 @@ function getLockoutRemainingMinutes(lockedUntil?: string | null): number {
   return Math.max(1, Math.ceil(ms / 60_000));
 }
 
+function formatLockoutBadge(lockedUntil?: string | null): string {
+  const mins = getLockoutRemainingMinutes(lockedUntil);
+  if (mins <= 0) return '';
+  if (mins >= 60 * 48) return 'Locked (manual)';
+  if (mins >= 60) {
+    const hrs = Math.ceil(mins / 60);
+    return `Locked (${hrs}h left)`;
+  }
+  return `Locked (${mins}m left)`;
+}
+
 export const UserManagementModal: React.FC<UserManagementModalProps> = ({
   isOpen,
   onClose,
@@ -68,12 +83,15 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [unlockingUserId, setUnlockingUserId] = useState<string | null>(null);
+  const [togglingActiveUserId, setTogglingActiveUserId] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
 
   // Sub-modal states
   const [isAddUserOpen, setIsAddUserOpen] = useState(false);
   const [editingUser, setEditingUser] = useState<UserAccount | null>(null);
   const [resetPinUser, setResetPinUser] = useState<UserAccount | null>(null);
+  const [lockingUser, setLockingUser] = useState<UserAccount | null>(null);
+  const [lockDurationMinutes, setLockDurationMinutes] = useState<number>(15);
   const [deletingUser, setDeletingUser] = useState<UserAccount | null>(null);
 
   // Form states for Add / Edit
@@ -81,11 +99,13 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
   const [formCode, setFormCode] = useState('');
   const [formRole, setFormRole] = useState<UserRole>('employee');
   const [formPin, setFormPin] = useState('');
+  const [showFormPin, setShowFormPin] = useState(false);
   const [formActive, setFormActive] = useState(true);
   const [formSubmitting, setFormSubmitting] = useState(false);
 
   // Form state for Reset PIN
   const [newPin, setNewPin] = useState('');
+  const [showResetPin, setShowResetPin] = useState(false);
 
   // Invite form state
   const [inviteRole, setInviteRole] = useState<BusinessMemberRole>('employee');
@@ -169,6 +189,7 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
     setFormCode(`EMP-${Math.floor(100 + Math.random() * 900)}`);
     setFormRole('employee');
     setFormPin('');
+    setShowFormPin(false);
     setFormActive(true);
     setErrorMessage(null);
     setSuccessMessage(null);
@@ -180,6 +201,8 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
     setFormName(user.employeeName);
     setFormCode(user.employeeCode);
     setFormRole(user.role === 'operator' ? 'employee' : user.role);
+    setFormPin('');
+    setShowFormPin(false);
     setFormActive(user.active);
     setErrorMessage(null);
     setSuccessMessage(null);
@@ -188,6 +211,14 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
   const handleOpenResetPin = (user: UserAccount) => {
     setResetPinUser(user);
     setNewPin('');
+    setShowResetPin(false);
+    setErrorMessage(null);
+    setSuccessMessage(null);
+  };
+
+  const handleOpenLockModal = (user: UserAccount) => {
+    setLockingUser(user);
+    setLockDurationMinutes(15);
     setErrorMessage(null);
     setSuccessMessage(null);
   };
@@ -199,13 +230,53 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
     try {
       await apiUnlockUser(user.id);
       setSuccessMessage(
-        `Removed 15-minute PIN lockout for ${user.employeeName} (${user.employeeCode}). They can sign in immediately.`
+        `Removed PIN lockout for ${user.employeeName} (${user.employeeCode}). They can sign in immediately.`
       );
       await loadData();
     } catch (err: any) {
       setErrorMessage(err?.message || 'Failed to unlock employee account.');
     } finally {
       setUnlockingUserId(null);
+    }
+  };
+
+  const handleLockSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!lockingUser) return;
+    setFormSubmitting(true);
+    setErrorMessage(null);
+    setSuccessMessage(null);
+    try {
+      const res = await apiLockUser(lockingUser.id, lockDurationMinutes);
+      setSuccessMessage(
+        res.message || `${lockingUser.employeeName} has been locked out and signed out.`
+      );
+      setLockingUser(null);
+      await loadData();
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Failed to lock employee account.');
+    } finally {
+      setFormSubmitting(false);
+    }
+  };
+
+  const handleToggleActiveStatus = async (user: UserAccount) => {
+    setTogglingActiveUserId(user.id);
+    setErrorMessage(null);
+    setSuccessMessage(null);
+    try {
+      const nextActive = !user.active;
+      await apiUpdateUser(user.id, { active: nextActive });
+      setSuccessMessage(
+        nextActive
+          ? `Re-enabled ${user.employeeName} (${user.employeeCode}) in ${activeBusinessLabel}.`
+          : `Disabled ${user.employeeName} (${user.employeeCode}) and revoked active sessions.`
+      );
+      await loadData();
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Failed to update employee status.');
+    } finally {
+      setTogglingActiveUserId(null);
     }
   };
 
@@ -246,6 +317,11 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
     setErrorMessage(null);
 
     try {
+      const optionalPin = formPin.trim();
+      if (optionalPin && !/^\d{4}$/.test(optionalPin)) {
+        throw new Error('New PIN must be exactly 4 numeric digits (or leave blank to keep current PIN).');
+      }
+
       await apiUpdateUser(editingUser.id, {
         employeeName: formName.trim(),
         employeeCode: formCode.trim().toUpperCase(),
@@ -253,7 +329,15 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
         active: formActive,
       });
 
-      setSuccessMessage(`Updated account ${formName}.`);
+      if (optionalPin) {
+        await apiResetUserPin(editingUser.id, optionalPin);
+      }
+
+      setSuccessMessage(
+        optionalPin
+          ? `Updated ${formName} and set a new 4-digit PIN (lockouts cleared).`
+          : `Updated account ${formName}.`
+      );
       setEditingUser(null);
       await loadData();
     } catch (err: any) {
@@ -645,7 +729,7 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
                                 {isUserLocked && (
                                   <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#F59E0B]/20 border border-[#F59E0B]/50 text-[#F59E0B] font-mono text-[10px] font-bold w-fit">
                                     <Lock className="w-2.5 h-2.5" />
-                                    Locked ({lockoutMins}m left)
+                                    {formatLockoutBadge(u.lockedUntil)}
                                   </span>
                                 )}
                               </div>
@@ -663,14 +747,14 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
                             </td>
 
                             <td className="py-3 px-3 text-right whitespace-nowrap">
-                              <div className="flex items-center justify-end gap-1.5">
-                                {/* Remove 15-minute Lockout Button (Supervisors & All Admins) */}
+                              <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                                {/* Remove Lockout Button (Supervisors & All Admins) */}
                                 {canUnlock && (
                                   <button
                                     type="button"
                                     disabled={unlockingUserId === u.id}
                                     onClick={() => handleUnlockAccount(u)}
-                                    title="Remove 15-minute PIN lockout immediately"
+                                    title="Remove PIN lockout immediately"
                                     className="px-2.5 py-1.5 rounded-lg bg-[#F59E0B] hover:bg-amber-400 text-black font-mono font-extrabold text-[10px] uppercase inline-flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-50"
                                   >
                                     {unlockingUserId === u.id ? (
@@ -684,22 +768,61 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
 
                                 {canModify ? (
                                   <>
+                                    {!isUserLocked && !isSelf && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleOpenLockModal(u)}
+                                        title="Manually lock account & sign out"
+                                        className="px-2 py-1.5 rounded-lg bg-white/5 hover:bg-[#F59E0B]/20 hover:text-[#F59E0B] text-[#9E97B8] font-mono font-bold text-[10px] uppercase inline-flex items-center gap-1 transition-colors cursor-pointer"
+                                      >
+                                        <Lock className="w-3 h-3" />
+                                        <span className="hidden sm:inline">Lock</span>
+                                      </button>
+                                    )}
+
                                     <button
                                       type="button"
                                       onClick={() => handleOpenResetPin(u)}
-                                      title="Reset 4-digit PIN"
-                                      className="p-1.5 rounded-lg bg-white/5 hover:bg-[rgba(var(--pt-accent-rgb),0.2)] hover:text-[var(--pt-accent-bright)] text-[#9E97B8] transition-colors cursor-pointer"
+                                      title="Reset 4-digit PIN / Password"
+                                      className="px-2 py-1.5 rounded-lg bg-white/5 hover:bg-[rgba(var(--pt-accent-rgb),0.2)] hover:text-[var(--pt-accent-bright)] text-[#9E97B8] font-mono font-bold text-[10px] uppercase inline-flex items-center gap-1 transition-colors cursor-pointer"
                                     >
-                                      <KeyRound className="w-3.5 h-3.5" />
+                                      <KeyRound className="w-3 h-3" />
+                                      <span className="hidden sm:inline">PIN</span>
                                     </button>
+
+                                    {!isSelf && (
+                                      <button
+                                        type="button"
+                                        disabled={togglingActiveUserId === u.id}
+                                        onClick={() => handleToggleActiveStatus(u)}
+                                        title={u.active ? 'Disable account access' : 'Re-enable account access'}
+                                        className={`px-2 py-1.5 rounded-lg font-mono font-bold text-[10px] uppercase inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50 ${
+                                          u.active
+                                            ? 'bg-white/5 hover:bg-[#EF4444]/20 hover:text-[#EF4444] text-[#9E97B8]'
+                                            : 'bg-[#00D979]/15 hover:bg-[#00D979]/25 text-[#00D979]'
+                                        }`}
+                                      >
+                                        {togglingActiveUserId === u.id ? (
+                                          <Loader2 className="w-3 h-3 animate-spin" />
+                                        ) : u.active ? (
+                                          <UserX className="w-3 h-3" />
+                                        ) : (
+                                          <UserCheck className="w-3 h-3" />
+                                        )}
+                                        <span className="hidden md:inline">
+                                          {u.active ? 'Disable' : 'Enable'}
+                                        </span>
+                                      </button>
+                                    )}
 
                                     <button
                                       type="button"
                                       onClick={() => handleOpenEdit(u)}
-                                      title="Edit account & role"
-                                      className="p-1.5 rounded-lg bg-white/5 hover:bg-white/10 hover:text-white text-[#9E97B8] transition-colors cursor-pointer"
+                                      title="Edit name, role & PIN"
+                                      className="px-2 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 hover:text-white text-[#9E97B8] font-mono font-bold text-[10px] uppercase inline-flex items-center gap-1 transition-colors cursor-pointer"
                                     >
-                                      <Edit2 className="w-3.5 h-3.5" />
+                                      <Edit2 className="w-3 h-3" />
+                                      <span className="hidden sm:inline">Edit</span>
                                     </button>
 
                                     {!isSelf && (
@@ -907,12 +1030,12 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
 
         {/* SUB-MODAL: Add Account Form */}
         {isAddUserOpen && canManageAccounts && (
-          <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm animate-fade-in">
+          <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm animate-fade-in">
             <div className="w-full max-w-md bg-[var(--pt-surface)] border border-[var(--pt-border)] rounded-2xl p-5 shadow-2xl">
               <div className="flex items-center justify-between pb-3 mb-4 border-b border-[var(--pt-border)]">
                 <h3 className="text-sm font-bold text-white font-mono uppercase flex items-center gap-2">
                   <UserPlus className="w-4 h-4 text-[var(--pt-accent-bright)]" />
-                  Add Employee to {activeBusinessLabel}
+                  Add Staff to {activeBusinessLabel}
                 </h3>
                 <button
                   onClick={() => setIsAddUserOpen(false)}
@@ -946,7 +1069,7 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
                     required
                     value={formCode}
                     onChange={(e) => setFormCode(e.target.value.toUpperCase())}
-                    placeholder="e.g. EMP-105 or ADMIN-02"
+                    placeholder="e.g. EMP-105 or SUP-02"
                     className="w-full px-3 py-2 bg-[var(--pt-bg)] border border-[var(--pt-border)] rounded-xl text-white font-mono text-xs uppercase focus:outline-none focus:border-[var(--pt-accent)]"
                   />
                 </div>
@@ -976,20 +1099,28 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
 
                 <div>
                   <label className="block text-[11px] font-mono uppercase text-[#9E97B8] mb-1">
-                    4-Digit Security PIN
+                    4-Digit Security PIN / Password
                   </label>
                   <div className="relative">
                     <input
-                      type="password"
+                      type={showFormPin ? 'text' : 'password'}
                       inputMode="numeric"
                       maxLength={4}
                       required
                       value={formPin}
                       onChange={(e) => setFormPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
                       placeholder="••••"
-                      className="w-full px-3 py-2 bg-[var(--pt-bg)] border border-[var(--pt-border)] rounded-xl text-white font-mono text-center tracking-[0.4em] text-sm focus:outline-none focus:border-[var(--pt-accent)]"
+                      className="w-full px-9 py-2 bg-[var(--pt-bg)] border border-[var(--pt-border)] rounded-xl text-white font-mono text-center tracking-[0.4em] text-sm focus:outline-none focus:border-[var(--pt-accent)]"
                     />
                     <Lock className="absolute left-3 top-2.5 w-4 h-4 text-[#6B6485] pointer-events-none" />
+                    <button
+                      type="button"
+                      onClick={() => setShowFormPin((prev) => !prev)}
+                      className="absolute right-2.5 top-2 p-0.5 text-[#9E97B8] hover:text-white cursor-pointer"
+                      aria-label={showFormPin ? 'Hide PIN' : 'Show PIN'}
+                    >
+                      {showFormPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
                   </div>
                 </div>
 
@@ -1016,7 +1147,7 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
 
         {/* SUB-MODAL: Edit Account */}
         {editingUser && canManageAccounts && (
-          <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm animate-fade-in">
+          <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm animate-fade-in">
             <div className="w-full max-w-md bg-[var(--pt-surface)] border border-[var(--pt-border)] rounded-2xl p-5 shadow-2xl">
               <div className="flex items-center justify-between pb-3 mb-4 border-b border-[var(--pt-border)]">
                 <h3 className="text-sm font-bold text-white font-mono uppercase flex items-center gap-2">
@@ -1080,7 +1211,33 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
                   </div>
                 </div>
 
-                <div className="pt-2">
+                <div>
+                  <label className="block text-[11px] font-mono uppercase text-[#9E97B8] mb-1">
+                    New 4-Digit PIN (Optional — leave blank to keep existing)
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showFormPin ? 'text' : 'password'}
+                      inputMode="numeric"
+                      maxLength={4}
+                      value={formPin}
+                      onChange={(e) => setFormPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                      placeholder="Leave blank"
+                      className="w-full px-9 py-2 bg-[var(--pt-bg)] border border-[var(--pt-border)] rounded-xl text-white font-mono text-center tracking-[0.25em] text-xs focus:outline-none focus:border-[var(--pt-accent)]"
+                    />
+                    <KeyRound className="absolute left-3 top-2.5 w-3.5 h-3.5 text-[#6B6485] pointer-events-none" />
+                    <button
+                      type="button"
+                      onClick={() => setShowFormPin((prev) => !prev)}
+                      className="absolute right-2.5 top-2 p-0.5 text-[#9E97B8] hover:text-white cursor-pointer"
+                      aria-label={showFormPin ? 'Hide PIN' : 'Show PIN'}
+                    >
+                      {showFormPin ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="pt-1">
                   <label className="flex items-center gap-3 cursor-pointer">
                     <input
                       type="checkbox"
@@ -1104,7 +1261,7 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
                   </button>
                   <button
                     type="submit"
-                    disabled={formSubmitting}
+                    disabled={formSubmitting || (formPin.length > 0 && formPin.length !== 4)}
                     className="px-4 py-1.5 rounded-xl pt-btn-primary font-bold font-mono text-xs uppercase cursor-pointer disabled:opacity-40"
                   >
                     {formSubmitting ? 'Saving...' : 'Save Changes'}
@@ -1117,12 +1274,12 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
 
         {/* SUB-MODAL: Reset 4-digit PIN */}
         {resetPinUser && canManageAccounts && (
-          <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm animate-fade-in">
+          <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm animate-fade-in">
             <div className="w-full max-w-sm bg-[var(--pt-surface)] border border-[var(--pt-border)] rounded-2xl p-5 shadow-2xl">
               <div className="flex items-center justify-between pb-3 mb-4 border-b border-[var(--pt-border)]">
                 <h3 className="text-sm font-bold text-white font-mono uppercase flex items-center gap-2">
                   <KeyRound className="w-4 h-4 text-[var(--pt-accent-bright)]" />
-                  Reset PIN
+                  Reset PIN / Password
                 </h3>
                 <button
                   onClick={() => setResetPinUser(null)}
@@ -1145,16 +1302,24 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
                   </label>
                   <div className="relative">
                     <input
-                      type="password"
+                      type={showResetPin ? 'text' : 'password'}
                       inputMode="numeric"
                       maxLength={4}
                       required
                       value={newPin}
                       onChange={(e) => setNewPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
                       placeholder="••••"
-                      className="w-full px-3 py-2 bg-[var(--pt-bg)] border border-[var(--pt-border)] rounded-xl text-white font-mono text-center tracking-[0.4em] text-sm focus:outline-none focus:border-[var(--pt-accent)]"
+                      className="w-full px-9 py-2 bg-[var(--pt-bg)] border border-[var(--pt-border)] rounded-xl text-white font-mono text-center tracking-[0.4em] text-sm focus:outline-none focus:border-[var(--pt-accent)]"
                     />
                     <Lock className="absolute left-3 top-2.5 w-4 h-4 text-[#6B6485] pointer-events-none" />
+                    <button
+                      type="button"
+                      onClick={() => setShowResetPin((prev) => !prev)}
+                      className="absolute right-2.5 top-2 p-0.5 text-[#9E97B8] hover:text-white cursor-pointer"
+                      aria-label={showResetPin ? 'Hide PIN' : 'Show PIN'}
+                    >
+                      {showResetPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
                   </div>
                 </div>
 
@@ -1179,9 +1344,76 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
           </div>
         )}
 
+        {/* SUB-MODAL: Manual Account Lockout */}
+        {lockingUser && canManageAccounts && (
+          <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm animate-fade-in">
+            <div className="w-full max-w-sm bg-[var(--pt-surface)] border border-[#F59E0B]/40 rounded-2xl p-5 shadow-2xl">
+              <div className="flex items-center justify-between pb-3 mb-4 border-b border-[var(--pt-border)]">
+                <h3 className="text-sm font-bold text-[#F59E0B] font-mono uppercase flex items-center gap-2">
+                  <Lock className="w-4 h-4" />
+                  Lock Out Account
+                </h3>
+                <button
+                  onClick={() => setLockingUser(null)}
+                  className="text-[#9E97B8] hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <form onSubmit={handleLockSubmit} className="space-y-4">
+                <p className="text-xs text-[#9E97B8] leading-relaxed">
+                  Lock <strong className="text-white">{lockingUser.employeeName}</strong> (
+                  {lockingUser.employeeCode}) out of <strong className="text-white">{activeBusinessLabel}</strong>.
+                  Their active sessions will be ended immediately. You can unlock them at any time.
+                </p>
+
+                <div className="grid grid-cols-2 gap-2">
+                  {[
+                    { mins: 15, label: '15 Minutes' },
+                    { mins: 60, label: '1 Hour' },
+                    { mins: 1440, label: '24 Hours' },
+                    { mins: 525600, label: 'Until Unlocked' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.mins}
+                      type="button"
+                      onClick={() => setLockDurationMinutes(opt.mins)}
+                      className={`p-2.5 rounded-xl border font-mono text-xs font-bold cursor-pointer transition-all ${
+                        lockDurationMinutes === opt.mins
+                          ? 'bg-[#F59E0B]/20 border-[#F59E0B] text-[#F59E0B]'
+                          : 'bg-[var(--pt-bg)] border-[var(--pt-border)] text-[#9E97B8] hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="pt-2 flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setLockingUser(null)}
+                    className="px-3.5 py-1.5 rounded-xl border border-[var(--pt-border)] text-[#9E97B8] hover:text-white font-mono text-xs cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={formSubmitting}
+                    className="px-4 py-1.5 rounded-xl bg-[#F59E0B] hover:bg-amber-400 text-black font-bold font-mono text-xs uppercase cursor-pointer disabled:opacity-40"
+                  >
+                    {formSubmitting ? 'Locking...' : 'Confirm Lockout'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
+
         {/* SUB-MODAL: Remove Employee Confirmation */}
         {deletingUser && canManageAccounts && (
-          <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm animate-fade-in">
+          <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm animate-fade-in">
             <div className="w-full max-w-sm bg-[var(--pt-surface)] border border-[#EF4444]/40 rounded-2xl p-5 shadow-2xl">
               <div className="flex items-center gap-2.5 text-[#EF4444] text-sm font-bold font-mono uppercase mb-3">
                 <AlertTriangle className="w-5 h-5" />

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Navbar, NavTabId } from './components/Navbar';
 import { ScannerView } from './components/ScannerView';
 import { ChecklistView } from './components/ChecklistView';
@@ -83,6 +83,7 @@ export function App() {
   const [isUserManagementOpen, setIsUserManagementOpen] = useState(false);
   const [isCreateBusinessOpen, setIsCreateBusinessOpen] = useState(false);
   const [isAcceptInviteOpen, setIsAcceptInviteOpen] = useState(false);
+  const authActionVersionRef = useRef(0);
 
   // Application views & state
   const [activeTab, setActiveTab] = useState<NavTabId>('dashboard');
@@ -154,29 +155,30 @@ export function App() {
   // Check initial authentication and provision status
   useEffect(() => {
     let isMounted = true;
+    const versionAtStart = authActionVersionRef.current;
+    const isStale = () => !isMounted || authActionVersionRef.current !== versionAtStart;
 
     async function checkAuthStatus() {
       try {
         const prov = await apiCheckProvisionStatus();
-        if (isMounted) {
-          setHasAdmin(prov.hasAdmin);
-          if (!prov.hasAdmin) {
-            setIsFirstTimeSetupOpen(true);
-            setCurrentUser(null);
-            setIsCheckingAuth(false);
-            return;
-          }
+        if (isStale()) return;
+        setHasAdmin(prov.hasAdmin);
+        if (!prov.hasAdmin) {
+          setIsFirstTimeSetupOpen(true);
+          setCurrentUser(null);
+          setIsCheckingAuth(false);
+          return;
         }
 
         const session = await apiGetSession();
-        if (isMounted) {
-          setCurrentUser(session.user);
-          const needsSelection =
-            Boolean(session.requiresBusinessSelection) ||
-            (!session.user?.activeBusinessId && (session.user?.businesses?.length || 0) > 0);
-          setRequiresBusinessSelection(needsSelection);
-        }
+        if (isStale()) return;
+        setCurrentUser(session.user);
+        const needsSelection =
+          Boolean(session.requiresBusinessSelection) ||
+          (!session.user?.activeBusinessId && (session.user?.businesses?.length || 0) > 0);
+        setRequiresBusinessSelection(needsSelection);
       } catch (err: any) {
+        if (isStale()) return;
         const isExplicitUnauthorized = err?.status === 401 || err?.status === 403;
         const cachedUser = getStoredUser();
         const cachedToken = getAuthToken();
@@ -184,12 +186,10 @@ export function App() {
         // If a transient network error or 5xx occurred while the worker already has a cached session,
         // preserve their session so they are not logged out during brief connectivity drops.
         if (!isExplicitUnauthorized && cachedUser && cachedToken) {
-          if (isMounted) {
-            setCurrentUser(cachedUser);
-            setRequiresBusinessSelection(
-              !cachedUser.activeBusinessId && (cachedUser.businesses?.length || 0) > 0
-            );
-          }
+          setCurrentUser(cachedUser);
+          setRequiresBusinessSelection(
+            !cachedUser.activeBusinessId && (cachedUser.businesses?.length || 0) > 0
+          );
           return;
         }
 
@@ -218,12 +218,12 @@ export function App() {
           restoredNeedsSelection = false;
         }
 
-        if (isMounted) {
+        if (!isStale()) {
           setCurrentUser(restoredUser);
           setRequiresBusinessSelection(restoredNeedsSelection);
         }
       } finally {
-        if (isMounted) {
+        if (!isStale()) {
           setIsCheckingAuth(false);
         }
       }
@@ -425,10 +425,12 @@ export function App() {
   }, []);
 
   const handleLoginSuccess = (user: UserAccount, needsSelection?: boolean) => {
+    authActionVersionRef.current += 1;
     try {
       sessionStorage.removeItem('pallettrack_explicit_logout');
     } catch {}
     realtimeClient.resetForBusinessSwitch();
+    setIsCheckingAuth(false);
     setActiveDelivery(null);
     setGroups([]);
     setSelectedGroupId(null);
@@ -451,12 +453,19 @@ export function App() {
     }
   };
 
-  const handleLogout = async () => {
+  const handleLogout = () => {
+    authActionVersionRef.current += 1;
     try {
       sessionStorage.setItem('pallettrack_explicit_logout', 'true');
     } catch {}
-    realtimeClient.stop();
-    await apiLogout();
+
+    // Capture token before immediately clearing local state so UI returns to LoginView instantly
+    const tokenToRevoke = getAuthToken();
+    setAuthToken(null);
+    setStoredUser(null);
+    realtimeClient.resetForBusinessSwitch();
+
+    setIsCheckingAuth(false);
     setCurrentUser(null);
     setRequiresBusinessSelection(false);
     setActiveDelivery(null);
@@ -464,7 +473,23 @@ export function App() {
     setGroups([]);
     setSelectedGroupId(null);
     setScanContext(null);
+    setChecklistPalletFilter('all');
+    setExternalPendingQuantity(null);
+    setGlobalDuplicateWarning(null);
+    setIsNewDeliveryOpen(false);
+    setIsDeliveriesListOpen(false);
+    setIsTestSheetOpen(false);
+    setIsUnexpectedOpen(false);
+    setIsSettingsOpen(false);
+    setIsUserManagementOpen(false);
+    setIsCreateBusinessOpen(false);
+    setIsAcceptInviteOpen(false);
+    setIsMigrationModalOpen(false);
+    setIsConnectionRequiredOpen(false);
     setActiveTab('dashboard');
+
+    // Revoke session server-side in the background without blocking navigation back to LoginView
+    void apiLogout(tokenToRevoke);
   };
 
   const handleSimulateScan = async (code: string) => {
@@ -560,8 +585,17 @@ export function App() {
     setActiveTab(tab);
   };
 
+  // While initial session check is running with no cached user, never render the dashboard shell
+  if (isCheckingAuth && !currentUser) {
+    return (
+      <div className="pt-app-shell pt-safe min-h-dvh bg-[var(--pt-bg)] flex items-center justify-center text-xs font-mono text-[#9E97B8]">
+        Verifying session...
+      </div>
+    );
+  }
+
   // If not logged in, display the PIN login screen
-  if (!isCheckingAuth && !currentUser) {
+  if (!currentUser) {
     return (
       <div className="pt-app-shell pt-safe min-h-dvh bg-[var(--pt-bg)]">
         <LoginView
@@ -657,6 +691,7 @@ export function App() {
             onNavigateToGroups={() => setActiveTab('groups')}
             onNavigateToReports={() => setActiveTab('reports')}
             onOpenSettings={() => setIsSettingsOpen(true)}
+            onOpenUserManagement={() => setIsUserManagementOpen(true)}
             onSwitchBusiness={handleSwitchBusiness}
             onLogout={handleLogout}
             currentUser={currentUser}

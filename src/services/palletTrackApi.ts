@@ -328,17 +328,24 @@ export async function apiCheckProvisionStatus(): Promise<{
   totalUsers: number;
 }> {
   const url = resolveApiUrl('/api/auth/provision-status');
-  const res = await fetch(url, {
-    method: 'GET',
-    cache: 'no-store',
-    headers: { Accept: 'application/json' },
-  });
-  if (!res.ok) {
-    throw new Error(`Failed to check provision status (HTTP ${res.status})`);
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      cache: 'no-store',
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`Failed to check provision status (HTTP ${res.status})`);
+    }
+    const data = await res.json();
+    markBackendSynced();
+    return data;
+  } finally {
+    clearTimeout(timeoutId);
   }
-  const data = await res.json();
-  markBackendSynced();
-  return data;
 }
 
 export interface LoginDirectoryUser {
@@ -509,18 +516,29 @@ export async function apiLogin(
   return body;
 }
 
-export async function apiLogout(): Promise<void> {
+export async function apiLogout(explicitToken?: string | null): Promise<void> {
+  const tokenToRevoke = explicitToken !== undefined ? explicitToken : getAuthToken();
+  setAuthToken(null);
+  setStoredUser(null);
+
+  if (!tokenToRevoke) return;
+
   const url = resolveApiUrl('/api/auth/logout');
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 4000);
   try {
     await fetch(url, {
       method: 'POST',
-      headers: getAuthHeaders({ Accept: 'application/json' }),
+      headers: {
+        Accept: 'application/json',
+        Authorization: `Bearer ${tokenToRevoke}`,
+      },
+      signal: controller.signal,
     });
   } catch {
-    // Ignore network failures on logout
+    // Ignore network or timeout failures on logout; local session is already cleared
   } finally {
-    setAuthToken(null);
-    setStoredUser(null);
+    clearTimeout(timeoutId);
   }
 }
 
@@ -540,32 +558,39 @@ export async function apiGetSession(): Promise<{
   }
 
   const url = resolveApiUrl('/api/auth/session');
-  const res = await fetch(url, {
-    method: 'GET',
-    cache: 'no-store',
-    headers: getAuthHeaders({ Accept: 'application/json' }),
-  });
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      cache: 'no-store',
+      headers: getAuthHeaders({ Accept: 'application/json' }),
+      signal: controller.signal,
+    });
 
-  if (!res.ok) {
-    if (res.status === 401 || res.status === 403) {
-      setAuthToken(null);
-      setStoredUser(null);
-      const err: any = new Error('Session invalid or expired');
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 403) {
+        setAuthToken(null);
+        setStoredUser(null);
+        const err: any = new Error('Session invalid or expired');
+        err.status = res.status;
+        throw err;
+      }
+      const err: any = new Error(`Session check failed (HTTP ${res.status})`);
       err.status = res.status;
+      err.isTransient = true;
       throw err;
     }
-    const err: any = new Error(`Session check failed (HTTP ${res.status})`);
-    err.status = res.status;
-    err.isTransient = true;
-    throw err;
-  }
 
-  const body = await res.json();
-  if (body?.user) {
-    setStoredUser(body.user);
+    const body = await res.json();
+    if (body?.user) {
+      setStoredUser(body.user);
+    }
+    markBackendSynced();
+    return body;
+  } finally {
+    clearTimeout(timeoutId);
   }
-  markBackendSynced();
-  return body;
 }
 
 // ==========================================
@@ -880,7 +905,7 @@ export async function apiResetUserPin(userId: string, pin: string): Promise<{ su
 
 export async function apiUnlockUser(
   userId: string
-): Promise<{ success: boolean; message: string; user: UserAccount }> {
+): Promise<{ success: boolean; message: string; user?: UserAccount }> {
   const url = resolveApiUrl(`/api/users/${encodeURIComponent(userId)}/unlock`);
   const res = await fetch(url, {
     method: 'POST',
@@ -893,6 +918,28 @@ export async function apiUnlockUser(
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(body.error || `Failed to unlock employee account (HTTP ${res.status})`);
+  }
+
+  return body;
+}
+
+export async function apiLockUser(
+  userId: string,
+  durationMinutes = 15
+): Promise<{ success: boolean; message: string; lockedUntil: string }> {
+  const url = resolveApiUrl(`/api/users/${encodeURIComponent(userId)}/lock`);
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: getAuthHeaders({
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    }),
+    body: JSON.stringify({ durationMinutes }),
+  });
+
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(body.error || `Failed to lock employee account (HTTP ${res.status})`);
   }
 
   return body;

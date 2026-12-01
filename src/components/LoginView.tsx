@@ -307,22 +307,6 @@ export const LoginView: React.FC<LoginViewProps> = ({
           </div>
         )}
 
-        {/* Lockout Banner */}
-        {isLocked && (
-          <div className="mb-4 p-4 rounded-2xl bg-[#EF4444]/15 border border-[#EF4444]/50 text-red-200 animate-pulse">
-            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[#EF4444] mb-1">
-              <AlertTriangle className="w-4 h-4" />
-              Terminal Account Locked
-            </div>
-            <p className="text-xs text-red-200/90 leading-relaxed">
-              Exceeded 5 consecutive failed login attempts. Account access is temporarily suspended for security.
-            </p>
-            <div className="mt-2 text-lg font-mono font-bold text-[#EF4444]">
-              Unlock in: {formatLockoutTime(lockoutRemainingSeconds)}
-            </div>
-          </div>
-        )}
-
         {/* Credentials Form Box */}
         <div className="bg-[var(--pt-card,#15182A)] border border-[var(--pt-border,#29243D)] rounded-2xl p-5 shadow-2xl">
           {/* Typeable Name Input + Per-Business Dropdown (Excludes Super Admin) */}
@@ -469,21 +453,24 @@ export const LoginView: React.FC<LoginViewProps> = ({
           </div>
 
           {/* 4-Digit PIN Status Display */}
-          <div className="mb-5">
-            <div className="flex items-center justify-between mb-1.5">
+          <div className="mb-2.5">
+            <div className="flex items-center justify-between h-4 mb-1.5">
               <label className="text-[11px] font-mono uppercase tracking-wider text-[var(--pt-text-secondary,#A3A8BD)] flex items-center gap-1.5">
                 <KeyRound className="w-3.5 h-3.5 text-[var(--pt-primary-light,#C084FC)]" />
                 4-Digit Security PIN
               </label>
-              {pin.length > 0 && (
-                <button
-                  type="button"
-                  onClick={handleClearPin}
-                  className="text-[10px] font-mono text-[var(--pt-primary-light,#C084FC)] hover:underline cursor-pointer"
-                >
-                  Clear
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={handleClearPin}
+                disabled={pin.length === 0 || isLoading || isLocked}
+                tabIndex={pin.length > 0 ? 0 : -1}
+                aria-hidden={pin.length === 0}
+                className={`text-[10px] font-mono text-[var(--pt-primary-light,#C084FC)] hover:underline cursor-pointer transition-opacity ${
+                  pin.length > 0 ? 'opacity-100' : 'opacity-0 pointer-events-none'
+                }`}
+              >
+                Clear
+              </button>
             </div>
 
             {/* 4 PIN Dots / Digit Boxes */}
@@ -521,13 +508,30 @@ export const LoginView: React.FC<LoginViewProps> = ({
             </div>
           </div>
 
-          {/* Error Message */}
-          {errorMessage && !isLocked && (
-            <div className="mb-4 p-3 rounded-xl bg-[#EF4444]/15 border border-[#EF4444]/40 text-red-200 text-xs flex items-center gap-2">
-              <AlertTriangle className="w-4 h-4 shrink-0 text-[#EF4444]" />
-              <span>{errorMessage}</span>
-            </div>
-          )}
+          {/* Fixed-Height Notification Slot Directly Above Keypad (Zero Layout Shift) */}
+          <div
+            className="h-11 mb-2.5 flex items-center overflow-hidden"
+            role="status"
+            aria-live="polite"
+          >
+            {isLocked ? (
+              <div className="w-full h-full px-3 rounded-xl bg-[#EF4444]/15 border border-[#EF4444]/50 text-red-200 text-[11px] leading-tight flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-[#EF4444]" />
+                <span className="line-clamp-2">
+                  Account locked after failed attempts. Unlock in{' '}
+                  <strong className="font-mono text-[#EF4444]">
+                    {formatLockoutTime(lockoutRemainingSeconds)}
+                  </strong>
+                  .
+                </span>
+              </div>
+            ) : errorMessage ? (
+              <div className="w-full h-full px-3 rounded-xl bg-[#EF4444]/15 border border-[#EF4444]/40 text-red-200 text-[11px] leading-tight flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-[#EF4444]" />
+                <span className="line-clamp-2">{errorMessage}</span>
+              </div>
+            ) : null}
+          </div>
 
           {/* Touchscreen Numeric Keypad */}
           <div className="grid grid-cols-3 gap-2 mb-4">
@@ -575,7 +579,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
             type="button"
             onClick={() => handleLogin()}
             disabled={isLoading || isLocked || !activeIdentifier || pin.length !== 4}
-            className="w-full py-3 rounded-xl pt-btn-primary text-white font-bold font-mono text-sm uppercase tracking-wider transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:shadow-none flex items-center justify-center gap-2"
+            className="w-full h-11 rounded-xl pt-btn-primary text-white font-bold font-mono text-sm uppercase tracking-wider transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:shadow-none flex items-center justify-center gap-2"
           >
             {isLoading ? (
               <>

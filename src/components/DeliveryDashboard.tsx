@@ -364,7 +364,11 @@ export const DeliveryDashboard: React.FC<DeliveryDashboardProps> = ({
   const userName = currentUser?.employeeName?.trim() || 'Operator';
   const activeBusinessName = currentUser?.activeBusinessName?.trim() || null;
   const userBusinesses = currentUser?.businesses || [];
-  const canSwitchBusinesses = userBusinesses.length > 1 && Boolean(onSwitchBusiness);
+  const isSuperAdmin =
+    currentUser?.globalRole === 'super_admin' || currentUser?.role === 'super_admin';
+  const canSwitchBusinesses =
+    (userBusinesses.length > 1 || (isSuperAdmin && userBusinesses.length >= 1)) &&
+    Boolean(onSwitchBusiness);
 
   return (
     <div className="flex-1 w-full bg-[#0C0F12] text-[#F3F4F6] flex flex-col pb-22 overflow-x-hidden">

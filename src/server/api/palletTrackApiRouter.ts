@@ -131,7 +131,14 @@ export async function handlePalletTrackApiRequest(
     return null;
   }
 
-  const service = new PalletTrackDbService(db);
+  const defaultSuperAdminPin =
+    (env && typeof env === 'object' && 'SUPER_ADMIN_PIN' in env
+      ? String(env.SUPER_ADMIN_PIN ?? '').trim()
+      : typeof process !== 'undefined' && process.env?.SUPER_ADMIN_PIN
+      ? String(process.env.SUPER_ADMIN_PIN).trim()
+      : '');
+
+  const service = new PalletTrackDbService(db, { defaultSuperAdminPin });
   const userAgent = request.headers.get('user-agent') || undefined;
   const ipAddress =
     request.headers.get('cf-connecting-ip') ||
@@ -418,7 +425,8 @@ export async function handlePalletTrackApiRequest(
       return jsonResponse({
         authenticated: true,
         user,
-        requiresBusinessSelection: !user.activeBusinessId && user.businesses.length > 0,
+        requiresBusinessSelection:
+          !user.activeBusinessId && (user.globalRole === 'super_admin' || user.businesses.length > 0),
       });
     }
 
@@ -468,6 +476,28 @@ export async function handlePalletTrackApiRequest(
     // -------------------------------------------------------------------------
     // 2b. Authenticated Multi-Business Switching & Workspace Listing
     // -------------------------------------------------------------------------
+
+    // POST /api/auth/change-pin (Self-service passcode update — first login with 0000 or Settings)
+    if (path === '/api/auth/change-pin' && method === 'POST') {
+      const auth = await authenticateSession();
+      if (auth instanceof Response) return auth;
+      const body: any = await request.json().catch(() => ({}));
+      try {
+        const result = await service.changeOwnPin(
+          auth.user,
+          {
+            currentPin: typeof body.currentPin === 'string' ? body.currentPin : undefined,
+            newPin: typeof body.newPin === 'string' ? body.newPin : '',
+            isFirstLoginSetup: Boolean(body.isFirstLoginSetup),
+          },
+          auth.token
+        );
+        return jsonResponse(result, 200);
+      } catch (err: any) {
+        const { status, code } = resolveErrorStatus(err, 400);
+        return errorResponse(err?.message || 'Failed to update passcode', status, code);
+      }
+    }
 
     // POST /api/auth/switch-business
     if (path === '/api/auth/switch-business' && method === 'POST') {

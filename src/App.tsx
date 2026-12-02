@@ -45,9 +45,9 @@ import { PdfExportFallbackModal } from './components/PdfExportFallbackModal';
 import { CreateBusinessModal } from './components/CreateBusinessModal';
 import { AcceptInviteModal } from './components/AcceptInviteModal';
 import { BusinessSelectorView } from './components/BusinessSelectorView';
+import { FirstLoginPasscodeView } from './components/FirstLoginPasscodeView';
 import {
   apiGetSession,
-  apiLogin,
   apiLogout,
   apiSwitchBusiness,
   apiCheckProvisionStatus,
@@ -78,6 +78,7 @@ export function App() {
   // Phase 2 Multi-User & RBAC State
   const [currentUser, setCurrentUser] = useState<UserAccount | null>(() => getStoredUser());
   const [requiresBusinessSelection, setRequiresBusinessSelection] = useState<boolean>(false);
+  const [dismissedFirstLoginPin, setDismissedFirstLoginPin] = useState<boolean>(false);
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
   const [hasAdmin, setHasAdmin] = useState(true);
   const [isFirstTimeSetupOpen, setIsFirstTimeSetupOpen] = useState(false);
@@ -183,7 +184,10 @@ export function App() {
         setCurrentUser(session.user);
         const needsSelection =
           Boolean(session.requiresBusinessSelection) ||
-          (!session.user?.activeBusinessId && (session.user?.businesses?.length || 0) > 0);
+          (!session.user?.activeBusinessId &&
+            (session.user?.globalRole === 'super_admin' ||
+              session.user?.role === 'super_admin' ||
+              (session.user?.businesses?.length || 0) > 0));
         setRequiresBusinessSelection(needsSelection);
       } catch (err: any) {
         if (isStale()) return;
@@ -196,39 +200,17 @@ export function App() {
         if (!isExplicitUnauthorized && cachedUser && cachedToken) {
           setCurrentUser(cachedUser);
           setRequiresBusinessSelection(
-            !cachedUser.activeBusinessId && (cachedUser.businesses?.length || 0) > 0
+            !cachedUser.activeBusinessId &&
+              (cachedUser.globalRole === 'super_admin' ||
+                cachedUser.role === 'super_admin' ||
+                (cachedUser.businesses?.length || 0) > 0)
           );
           return;
         }
 
-        // In development/preview environment, if no active session exists and the user
-        // has not explicitly signed out, auto-authenticate the default terminal account
-        // so the preview opens directly into the working workspace.
-        let restoredUser: UserAccount | null = null;
-        let restoredNeedsSelection = false;
-        try {
-          const explicitLogout =
-            typeof sessionStorage !== 'undefined' &&
-            sessionStorage.getItem('pallettrack_explicit_logout') === 'true';
-          if (import.meta.env.DEV && !explicitLogout) {
-            try {
-              const autoRes = await apiLogin('SUPER-01', '1234');
-              restoredUser = autoRes.user;
-              restoredNeedsSelection = Boolean(autoRes.requiresBusinessSelection);
-            } catch {
-              const fallbackRes = await apiLogin('ADMIN-01', '1111');
-              restoredUser = fallbackRes.user;
-              restoredNeedsSelection = Boolean(fallbackRes.requiresBusinessSelection);
-            }
-          }
-        } catch {
-          restoredUser = null;
-          restoredNeedsSelection = false;
-        }
-
         if (!isStale()) {
-          setCurrentUser(restoredUser);
-          setRequiresBusinessSelection(restoredNeedsSelection);
+          setCurrentUser(null);
+          setRequiresBusinessSelection(false);
         }
       } finally {
         if (!isStale()) {
@@ -244,8 +226,15 @@ export function App() {
     };
   }, []);
 
+  const isAwaitingFirstLoginPasscode = Boolean(
+    currentUser && currentUser.mustChangePin && !dismissedFirstLoginPin
+  );
+
   const hasActiveBusinessWorkspace = Boolean(
-    currentUser && currentUser.activeBusinessId && !requiresBusinessSelection
+    currentUser &&
+      currentUser.activeBusinessId &&
+      !requiresBusinessSelection &&
+      !isAwaitingFirstLoginPasscode
   );
 
   useEffect(() => {
@@ -447,14 +436,19 @@ export function App() {
     setIsFirstTimeSetupOpen(false);
     setIsCreateBusinessOpen(false);
     setIsAcceptInviteOpen(false);
+    setDismissedFirstLoginPin(false);
     setHasAdmin(true);
     setCurrentUser(user);
     const shouldSelectBusiness =
-      Boolean(needsSelection) || (!user.activeBusinessId && (user.businesses?.length || 0) > 0);
+      Boolean(needsSelection) ||
+      (!user.activeBusinessId &&
+        (user.globalRole === 'super_admin' ||
+          user.role === 'super_admin' ||
+          (user.businesses?.length || 0) > 0));
     setRequiresBusinessSelection(shouldSelectBusiness);
     setActiveTab('dashboard');
     notifyScanningSessionsScopeChanged();
-    if (!shouldSelectBusiness && user.activeBusinessId) {
+    if (!shouldSelectBusiness && user.activeBusinessId && !user.mustChangePin) {
       reloadDelivery();
       syncDeliveriesFromCentralDatabase()
         .then(() => reloadDelivery())
@@ -477,6 +471,7 @@ export function App() {
     setIsCheckingAuth(false);
     setCurrentUser(null);
     setRequiresBusinessSelection(false);
+    setDismissedFirstLoginPin(false);
     setActiveDelivery(null);
     setDeliveries([]);
     setGroups([]);
@@ -635,7 +630,26 @@ export function App() {
     );
   }
 
-  // If logged in and user belongs to multiple businesses without an active workspace selected yet
+  // If signed in with the default 0000 passcode, allow the user to set their own passcode first
+  if (!isCheckingAuth && currentUser && currentUser.mustChangePin && !dismissedFirstLoginPin) {
+    return (
+      <div className="pt-app-shell pt-safe min-h-dvh bg-[var(--pt-bg)]">
+        <FirstLoginPasscodeView
+          currentUser={currentUser}
+          onPasscodeSaved={() => {
+            const updated: UserAccount = { ...currentUser, mustChangePin: false };
+            setCurrentUser(updated);
+            setStoredUser(updated);
+            setDismissedFirstLoginPin(true);
+          }}
+          onSkip={() => setDismissedFirstLoginPin(true)}
+          onLogout={handleLogout}
+        />
+      </div>
+    );
+  }
+
+  // Second menu: Super Admin business dropdown or multi-business workspace selector
   if (!isCheckingAuth && currentUser && (requiresBusinessSelection || !currentUser.activeBusinessId)) {
     return (
       <div className="pt-app-shell pt-safe min-h-dvh bg-[var(--pt-bg)]">
@@ -923,6 +937,14 @@ export function App() {
           onOpenCreateBusiness={() => {
             setIsSettingsOpen(false);
             setIsCreateBusinessOpen(true);
+          }}
+          onPasscodeChanged={() => {
+            if (currentUser) {
+              const updated: UserAccount = { ...currentUser, mustChangePin: false };
+              setCurrentUser(updated);
+              setStoredUser(updated);
+              setDismissedFirstLoginPin(true);
+            }
           }}
         />
       )}

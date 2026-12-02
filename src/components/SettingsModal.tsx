@@ -21,6 +21,12 @@ import {
   Save,
   Plus,
   ArrowLeftRight,
+  KeyRound,
+  Lock,
+  Eye,
+  EyeOff,
+  CheckCircle2,
+  ShieldCheck,
 } from 'lucide-react';
 import { AppSettings, BusinessProfile, SupplierRuleId, UserAccount } from '../types/delivery';
 import {
@@ -50,6 +56,7 @@ import {
   checkBackendConnection,
   apiGetCurrentBusiness,
   apiUpdateCurrentBusiness,
+  apiChangeOwnPin,
 } from '../services/palletTrackApi';
 
 interface SettingsModalProps {
@@ -61,6 +68,7 @@ interface SettingsModalProps {
   onSwitchBusiness?: (businessId: string) => void | Promise<void>;
   onBusinessProfileUpdated?: (business: BusinessProfile) => void;
   onOpenCreateBusiness?: () => void;
+  onPasscodeChanged?: () => void;
   currentUser?: UserAccount | null;
 }
 
@@ -73,6 +81,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSwitchBusiness,
   onBusinessProfileUpdated,
   onOpenCreateBusiness,
+  onPasscodeChanged,
   currentUser,
 }) => {
   const canManageDeletion =
@@ -123,6 +132,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [bizEmail, setBizEmail] = useState('');
   const [bizPhone, setBizPhone] = useState('');
   const [bizAddress, setBizAddress] = useState('');
+
+  // Personal 4-Digit Passcode Change state (available to every signed-in user)
+  const [currentPinInput, setCurrentPinInput] = useState('');
+  const [newPinInput, setNewPinInput] = useState('');
+  const [confirmNewPinInput, setConfirmNewPinInput] = useState('');
+  const [showPinFields, setShowPinFields] = useState(false);
+  const [isSavingPin, setIsSavingPin] = useState(false);
+  const [pinError, setPinError] = useState<string | null>(null);
+  const [pinSuccess, setPinSuccess] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -176,6 +194,51 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setBusinessError(err?.message || 'Could not update business details.');
     } finally {
       setIsSavingBusiness(false);
+    }
+  };
+
+  const handleChangeOwnPin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPinError(null);
+    setPinSuccess(null);
+
+    if (!/^\d{4}$/.test(currentPinInput)) {
+      setPinError('Enter your current 4-digit numeric passcode.');
+      return;
+    }
+    if (!/^\d{4}$/.test(newPinInput)) {
+      setPinError('Your new passcode must be exactly 4 numeric digits.');
+      return;
+    }
+    if (newPinInput === '0000') {
+      setPinError('Please choose a personal passcode other than the default 0000.');
+      return;
+    }
+    if (newPinInput === currentPinInput) {
+      setPinError('New passcode must be different from your current passcode.');
+      return;
+    }
+    if (newPinInput !== confirmNewPinInput) {
+      setPinError('New passcode and confirmation do not match.');
+      return;
+    }
+
+    setIsSavingPin(true);
+    try {
+      await apiChangeOwnPin({
+        currentPin: currentPinInput,
+        newPin: newPinInput,
+        isFirstLoginSetup: false,
+      });
+      setCurrentPinInput('');
+      setNewPinInput('');
+      setConfirmNewPinInput('');
+      setPinSuccess('Your 4-digit passcode has been updated.');
+      onPasscodeChanged?.();
+    } catch (err: any) {
+      setPinError(err?.message || 'Could not update passcode. Please check your current code.');
+    } finally {
+      setIsSavingPin(false);
     }
   };
 
@@ -292,8 +355,157 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
         </div>
 
-        {/* Scrollable 8-Section Settings Body */}
+        {/* Scrollable Settings Body */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-5 text-xs">
+          {/* =================================================================
+           * ACCOUNT SECURITY & PASSCODE (Available to all logged-in users)
+           * ================================================================= */}
+          {currentUser && (
+            <section className="p-4 rounded-2xl bg-[var(--pt-card,#15182A)] border border-[var(--pt-border,#29243D)] space-y-3.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2 font-mono font-bold uppercase tracking-wider text-[var(--pt-text,#FFFFFF)]">
+                  <KeyRound className="w-4 h-4 text-[#00D979]" />
+                  <span>Account Security &amp; Passcode</span>
+                </div>
+                <span className="px-2 py-0.5 rounded bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] font-mono text-[10px] font-bold text-[var(--pt-text-secondary,#A3A8BD)]">
+                  {currentUser.employeeCode}
+                </span>
+              </div>
+
+              {currentUser.mustChangePin && (
+                <div className="p-2.5 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-200 text-[11px] flex items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-amber-400 shrink-0" />
+                  <span>
+                    You are currently using the default passcode (<span className="font-mono font-bold">0000</span>). Set your personal 4-digit passcode below.
+                  </span>
+                </div>
+              )}
+
+              {pinError && (
+                <div className="p-2.5 rounded-xl bg-[#EF4444]/15 border border-[#EF4444]/40 text-red-200 text-[11px]">
+                  {pinError}
+                </div>
+              )}
+
+              {pinSuccess && (
+                <div className="p-2.5 rounded-xl bg-[#00D979]/15 border border-[#00D979]/40 text-[#00D979] text-[11px] flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>{pinSuccess}</span>
+                </div>
+              )}
+
+              <form
+                onSubmit={handleChangeOwnPin}
+                className="p-3 rounded-xl bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] space-y-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="font-bold text-[var(--pt-text,#FFFFFF)] text-xs">
+                      Change Your 4-Digit Passcode
+                    </div>
+                    <div className="text-[11px] text-[var(--pt-text-secondary,#A3A8BD)]">
+                      Signed in as {currentUser.employeeName} ({currentUser.employeeCode})
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowPinFields((prev) => !prev)}
+                    className="h-7 px-2.5 rounded-lg bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)] text-[10px] font-mono font-bold text-[var(--pt-text-secondary,#A3A8BD)] hover:text-white inline-flex items-center gap-1 cursor-pointer shrink-0"
+                  >
+                    {showPinFields ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                    <span>{showPinFields ? 'Hide' : 'Show'}</span>
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div>
+                    <label className="block text-[10px] font-mono uppercase text-[var(--pt-text-muted,#737B94)] mb-1">
+                      Current Passcode *
+                    </label>
+                    <input
+                      type={showPinFields ? 'text' : 'password'}
+                      inputMode="numeric"
+                      autoComplete="current-password"
+                      maxLength={4}
+                      required
+                      value={currentPinInput}
+                      onChange={(e) => {
+                        setCurrentPinInput(e.target.value.replace(/\D/g, '').slice(0, 4));
+                        setPinError(null);
+                        setPinSuccess(null);
+                      }}
+                      placeholder="••••"
+                      className="w-full h-9 px-3 rounded-lg bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)] text-white font-mono text-sm tracking-[0.25em] focus:outline-none focus:border-[#00D979]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-mono uppercase text-[var(--pt-text-muted,#737B94)] mb-1">
+                      New Passcode *
+                    </label>
+                    <input
+                      type={showPinFields ? 'text' : 'password'}
+                      inputMode="numeric"
+                      autoComplete="new-password"
+                      maxLength={4}
+                      required
+                      value={newPinInput}
+                      onChange={(e) => {
+                        setNewPinInput(e.target.value.replace(/\D/g, '').slice(0, 4));
+                        setPinError(null);
+                        setPinSuccess(null);
+                      }}
+                      placeholder="••••"
+                      className="w-full h-9 px-3 rounded-lg bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)] text-white font-mono text-sm tracking-[0.25em] focus:outline-none focus:border-[#00D979]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-mono uppercase text-[var(--pt-text-muted,#737B94)] mb-1">
+                      Confirm New *
+                    </label>
+                    <input
+                      type={showPinFields ? 'text' : 'password'}
+                      inputMode="numeric"
+                      autoComplete="new-password"
+                      maxLength={4}
+                      required
+                      value={confirmNewPinInput}
+                      onChange={(e) => {
+                        setConfirmNewPinInput(e.target.value.replace(/\D/g, '').slice(0, 4));
+                        setPinError(null);
+                        setPinSuccess(null);
+                      }}
+                      placeholder="••••"
+                      className="w-full h-9 px-3 rounded-lg bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)] text-white font-mono text-sm tracking-[0.25em] focus:outline-none focus:border-[#00D979]"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 pt-0.5">
+                  <span className="text-[10px] font-mono text-[var(--pt-text-muted,#737B94)]">
+                    4 digits · Default 0000 is not permitted
+                  </span>
+                  <button
+                    type="submit"
+                    disabled={
+                      isSavingPin ||
+                      currentPinInput.length !== 4 ||
+                      newPinInput.length !== 4 ||
+                      confirmNewPinInput.length !== 4
+                    }
+                    className="h-8 px-3.5 rounded-lg bg-[#00D979] hover:bg-[#00C06B] text-[#071510] font-mono font-bold text-[11px] uppercase inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition-colors"
+                  >
+                    {isSavingPin ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Lock className="w-3.5 h-3.5" />
+                    )}
+                    <span>{isSavingPin ? 'Saving...' : 'Update Passcode'}</span>
+                  </button>
+                </div>
+              </form>
+            </section>
+          )}
+
           {/* =================================================================
            * SECTION 1: THEMES & APPEARANCE (Dark/Light Mode + 4 Colour Themes)
            * ================================================================= */}

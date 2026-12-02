@@ -313,6 +313,7 @@ export interface UserAccount {
   failedLoginAttempts?: number;
   lockedUntil?: string | null;
   lastLoginAt?: string | null;
+  mustChangePin?: boolean;
   createdBy?: string | null;
   createdAt?: string;
   updatedAt?: string;

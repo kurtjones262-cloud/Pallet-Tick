@@ -652,6 +652,37 @@ export async function apiGetSession(): Promise<{
   }
 }
 
+export async function apiChangeOwnPin(data: {
+  currentPin?: string;
+  newPin: string;
+  isFirstLoginSetup?: boolean;
+}): Promise<{ success: boolean; mustChangePin: boolean; message: string }> {
+  const url = resolveApiUrl('/api/auth/change-pin');
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: getAuthHeaders({
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    }),
+    body: JSON.stringify(data),
+  });
+
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err: any = new Error(body?.error || `Could not update passcode (HTTP ${res.status})`);
+    err.status = res.status;
+    err.code = body?.code;
+    throw err;
+  }
+
+  const cached = getStoredUser();
+  if (cached) {
+    setStoredUser({ ...cached, mustChangePin: false });
+  }
+  markBackendSynced();
+  return body;
+}
+
 // ==========================================
 // MULTI-BUSINESS WORKSPACE & INVITE API
 // ==========================================

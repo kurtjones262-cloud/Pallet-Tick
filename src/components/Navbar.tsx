@@ -67,7 +67,11 @@ export const Navbar: React.FC<NavbarProps> = ({
   }, []);
 
   const businesses = currentUser?.businesses || [];
-  const canSwitchBusinesses = businesses.length > 1 && Boolean(onSwitchBusiness);
+  const isSuperAdmin =
+    currentUser?.globalRole === 'super_admin' || currentUser?.role === 'super_admin';
+  const canSwitchBusinesses =
+    (businesses.length > 1 || (isSuperAdmin && businesses.length >= 1)) &&
+    Boolean(onSwitchBusiness);
   const parts = activeDelivery?.parts || [];
 
   const total = (activeDelivery as any)?.stats?.totalParts ?? parts.length;

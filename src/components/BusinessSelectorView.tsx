@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import {
   Building2,
-  ChevronRight,
+  ChevronDown,
+  ArrowRight,
   LogOut,
   Plus,
   Loader2,
@@ -11,6 +12,9 @@ import {
   Crown,
   UserCheck,
   HardHat,
+  Check,
+  Search,
+  Users,
 } from 'lucide-react';
 import { BusinessSummary, UserAccount, UserRole } from '../types/delivery';
 import {
@@ -69,11 +73,11 @@ export const BusinessSelectorView: React.FC<BusinessSelectorViewProps> = ({
   onOpenCreateBusiness,
   onLogout,
 }) => {
-  const [selectingId, setSelectingId] = useState<string | null>(null);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const isSuperAdmin =
+    currentUser.role === 'super_admin' || currentUser.globalRole === 'super_admin';
 
   const lastSelectedBizId = getLastBusinessIdForEmployee(currentUser.employeeCode);
-  const orderedBusinesses = React.useMemo(() => {
+  const orderedBusinesses = useMemo(() => {
     if (!lastSelectedBizId) return businesses;
     const idx = businesses.findIndex((b) => b.id === lastSelectedBizId);
     if (idx <= 0) return businesses;
@@ -82,18 +86,79 @@ export const BusinessSelectorView: React.FC<BusinessSelectorViewProps> = ({
     return [remembered, ...copy];
   }, [businesses, lastSelectedBizId]);
 
-  const handleSelect = async (businessId: string) => {
-    setSelectingId(businessId);
+  const [selectedBusinessId, setSelectedBusinessId] = useState<string>(
+    () => orderedBusinesses[0]?.id || ''
+  );
+  const [isDropdownOpen, setIsDropdownOpen] = useState(false);
+  const [dropdownFilter, setDropdownFilter] = useState('');
+  const [isOpening, setIsOpening] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const dropdownRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!selectedBusinessId && orderedBusinesses.length > 0) {
+      setSelectedBusinessId(orderedBusinesses[0].id);
+    } else if (
+      selectedBusinessId &&
+      orderedBusinesses.length > 0 &&
+      !orderedBusinesses.some((b) => b.id === selectedBusinessId)
+    ) {
+      setSelectedBusinessId(orderedBusinesses[0].id);
+    }
+  }, [orderedBusinesses, selectedBusinessId]);
+
+  useEffect(() => {
+    const handleOutside = (e: MouseEvent | TouchEvent) => {
+      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
+        setIsDropdownOpen(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsDropdownOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('touchstart', handleOutside);
+    document.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('touchstart', handleOutside);
+      document.removeEventListener('keydown', handleKey);
+    };
+  }, []);
+
+  const selectedBusiness =
+    orderedBusinesses.find((b) => b.id === selectedBusinessId) || orderedBusinesses[0] || null;
+
+  const filteredBusinesses = useMemo(() => {
+    const q = dropdownFilter.trim().toLowerCase();
+    if (!q) return orderedBusinesses;
+    return orderedBusinesses.filter(
+      (b) =>
+        b.name.toLowerCase().includes(q) ||
+        (b.siteName || '').toLowerCase().includes(q) ||
+        (b.siteCode || '').toLowerCase().includes(q)
+    );
+  }, [orderedBusinesses, dropdownFilter]);
+
+  const handleOpenSelected = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const targetId = selectedBusiness?.id;
+    if (!targetId) return;
+    setIsOpening(true);
     setErrorMessage(null);
     try {
-      const res = await apiSwitchBusiness(businessId);
+      const res = await apiSwitchBusiness(targetId);
       onBusinessSelected(res.user);
     } catch (err: any) {
       setErrorMessage(err?.message || 'Could not open business workspace.');
     } finally {
-      setSelectingId(null);
+      setIsOpening(false);
     }
   };
+
+  const selectedBadge = selectedBusiness ? getRoleBadgeMeta(selectedBusiness.role) : null;
+  const SelectedRoleIcon = selectedBadge?.icon || Shield;
 
   return (
     <div className="min-h-dvh w-full bg-[var(--pt-bg,#080B12)] text-white flex flex-col justify-between p-4 sm:p-6">
@@ -110,18 +175,31 @@ export const BusinessSelectorView: React.FC<BusinessSelectorViewProps> = ({
         </button>
       </div>
 
-      {/* Main Selector Card */}
+      {/* Second Menu: Business Dropdown Selector */}
       <div className="w-full max-w-md mx-auto my-auto py-6">
-        <div className="bg-[var(--pt-card,#15182A)] border border-[var(--pt-border,#29243D)] rounded-2xl p-5 shadow-2xl space-y-4">
-          <div>
-            <div className="text-[11px] font-mono uppercase tracking-wider text-[var(--pt-primary-light,#C084FC)]">
-              {currentUser.employeeName} · {currentUser.employeeCode}
+        <form
+          onSubmit={handleOpenSelected}
+          className="bg-[var(--pt-card,#15182A)] border border-[var(--pt-border,#29243D)] rounded-2xl p-5 sm:p-6 shadow-2xl space-y-5"
+        >
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span className="text-[11px] font-mono uppercase tracking-wider text-[var(--pt-primary-light,#C084FC)]">
+                {currentUser.employeeName} · {currentUser.employeeCode}
+              </span>
+              {isSuperAdmin && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-950/80 border border-amber-500/40 text-amber-300 text-[10px] font-mono font-bold uppercase">
+                  <ShieldAlert className="w-3 h-3" />
+                  <span>Unlimited Access</span>
+                </span>
+              )}
             </div>
-            <h1 className="text-lg font-bold text-white mt-0.5">
-              Select a Business Workspace
+            <h1 className="text-lg font-bold text-white">
+              Select Business Workspace
             </h1>
-            <p className="text-xs text-[var(--pt-text-secondary,#A3A8BD)] mt-1">
-              Showing only businesses authorised for your account.
+            <p className="text-xs text-[var(--pt-text-secondary,#A3A8BD)] leading-relaxed">
+              {isSuperAdmin
+                ? 'Choose any business from the dropdown below to open with full Super Admin access.'
+                : 'Choose one of your authorised businesses from the dropdown below to continue.'}
             </p>
           </div>
 
@@ -133,74 +211,199 @@ export const BusinessSelectorView: React.FC<BusinessSelectorViewProps> = ({
           )}
 
           {orderedBusinesses.length === 0 ? (
-            <div className="p-6 rounded-xl bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] text-center space-y-3">
+            <div className="p-6 rounded-xl bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] text-center space-y-2.5">
               <Building2 className="w-8 h-8 mx-auto text-[var(--pt-text-muted,#737B94)]" />
               <div className="text-xs text-[var(--pt-text-secondary,#A3A8BD)]">
-                No active business memberships were found for your account.
+                No active businesses found yet. Register a new business below to get started.
               </div>
             </div>
           ) : (
-            <div className="space-y-2.5 max-h-[48dvh] overflow-y-auto pr-0.5">
-              {orderedBusinesses.map((biz) => {
-                const badge = getRoleBadgeMeta(biz.role);
-                const RoleIcon = badge.icon;
-                const isBusy = selectingId === biz.id;
-                const isLastUsed = Boolean(lastSelectedBizId && biz.id === lastSelectedBizId);
-                return (
-                  <button
-                    key={biz.id}
-                    type="button"
-                    disabled={selectingId !== null}
-                    onClick={() => handleSelect(biz.id)}
-                    className={`w-full p-3.5 rounded-xl bg-[var(--pt-bg,#080B12)] hover:bg-[var(--pt-bg-secondary,#101321)] border transition-all cursor-pointer flex items-center justify-between gap-3 text-left disabled:opacity-50 ${
-                      isLastUsed
-                        ? 'border-[#00D979]/50 hover:border-[#00D979]'
-                        : 'border-[var(--pt-border,#29243D)] hover:border-[var(--pt-primary,#A020F0)]/60'
-                    }`}
+            <div className="space-y-4">
+              {/* Business Dropdown Menu */}
+              <div className="relative" ref={dropdownRef}>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label
+                    htmlFor="business-workspace-dropdown"
+                    className="text-[11px] font-mono uppercase tracking-wider text-[var(--pt-text-secondary,#A3A8BD)]"
                   >
+                    Business Menu
+                  </label>
+                  <span className="text-[10px] font-mono text-[var(--pt-text-muted,#737B94)]">
+                    {orderedBusinesses.length}{' '}
+                    {orderedBusinesses.length === 1 ? 'business' : 'businesses'}
+                  </span>
+                </div>
+
+                <button
+                  id="business-workspace-dropdown"
+                  type="button"
+                  aria-haspopup="listbox"
+                  aria-expanded={isDropdownOpen}
+                  disabled={isOpening}
+                  onClick={() => setIsDropdownOpen((prev) => !prev)}
+                  className={`w-full p-3.5 rounded-xl bg-[var(--pt-bg,#080B12)] border transition-all cursor-pointer flex items-center justify-between gap-3 text-left ${
+                    isDropdownOpen
+                      ? 'border-[var(--pt-primary,#A020F0)] ring-2 ring-[var(--pt-primary,#A020F0)]/20'
+                      : 'border-[var(--pt-border,#29243D)] hover:border-[var(--pt-primary,#A020F0)]/60'
+                  }`}
+                >
+                  {selectedBusiness && (
                     <div className="flex items-center gap-3 min-w-0">
                       <div className="w-10 h-10 rounded-xl bg-[var(--pt-card,#15182A)] border border-[var(--pt-border,#29243D)] flex items-center justify-center shrink-0">
                         <Building2 className="w-5 h-5 text-[#00D979]" />
                       </div>
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
-                          <span className="text-sm font-bold text-white truncate">{biz.name}</span>
-                          {isLastUsed && (
+                          <span className="text-sm font-bold text-white truncate">
+                            {selectedBusiness.name}
+                          </span>
+                          {lastSelectedBizId === selectedBusiness.id && (
                             <span className="shrink-0 text-[10px] font-mono font-semibold uppercase tracking-wider text-[#00D979]">
                               Last Used
                             </span>
                           )}
                         </div>
                         <div className="flex items-center gap-2 mt-1 flex-wrap">
-                          <span
-                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-mono font-bold uppercase ${badge.cls}`}
-                          >
-                            <RoleIcon className="w-3 h-3" />
-                            <span>{badge.label}</span>
-                          </span>
-                          {(biz.siteName || biz.siteCode) && (
+                          {selectedBadge && (
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-mono font-bold uppercase ${selectedBadge.cls}`}
+                            >
+                              <SelectedRoleIcon className="w-3 h-3" />
+                              <span>{selectedBadge.label}</span>
+                            </span>
+                          )}
+                          {(selectedBusiness.siteName || selectedBusiness.siteCode) && (
                             <span className="text-[10px] font-mono text-[var(--pt-text-muted,#737B94)] truncate">
-                              {[biz.siteName, biz.siteCode].filter(Boolean).join(' · ')}
+                              {[selectedBusiness.siteName, selectedBusiness.siteCode]
+                                .filter(Boolean)
+                                .join(' · ')}
                             </span>
                           )}
                         </div>
                       </div>
                     </div>
+                  )}
 
-                    <div className="shrink-0 text-[var(--pt-text-secondary,#A3A8BD)]">
-                      {isBusy ? (
-                        <Loader2 className="w-4 h-4 animate-spin text-[#00D979]" />
+                  <ChevronDown
+                    className={`w-4 h-4 shrink-0 text-[var(--pt-text-secondary,#A3A8BD)] transition-transform ${
+                      isDropdownOpen ? 'rotate-180 text-[var(--pt-primary-light,#C084FC)]' : ''
+                    }`}
+                  />
+                </button>
+
+                {/* Dropdown Options Panel */}
+                {isDropdownOpen && (
+                  <div
+                    role="listbox"
+                    aria-label="Available businesses"
+                    className="absolute left-0 right-0 top-full mt-2 z-50 rounded-xl bg-[#0D111A] border border-[var(--pt-border,#29243D)] shadow-2xl overflow-hidden"
+                  >
+                    {orderedBusinesses.length >= 5 && (
+                      <div className="p-2 border-b border-[var(--pt-border,#29243D)]">
+                        <div className="relative">
+                          <Search className="absolute left-2.5 top-2.5 w-3.5 h-3.5 text-[var(--pt-text-muted,#737B94)]" />
+                          <input
+                            type="text"
+                            value={dropdownFilter}
+                            onChange={(e) => setDropdownFilter(e.target.value)}
+                            placeholder="Filter businesses..."
+                            className="w-full h-8 pl-8 pr-2.5 rounded-lg bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] text-xs text-white focus:outline-none focus:border-[var(--pt-primary,#A020F0)]"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="max-h-60 overflow-y-auto py-1 divide-y divide-[var(--pt-border,#29243D)]/40">
+                      {filteredBusinesses.length === 0 ? (
+                        <div className="px-3.5 py-4 text-center text-xs font-mono text-[var(--pt-text-muted,#737B94)]">
+                          No businesses matching "{dropdownFilter}"
+                        </div>
                       ) : (
-                        <ChevronRight className="w-4 h-4" />
+                        filteredBusinesses.map((biz) => {
+                          const isSelected = biz.id === selectedBusiness?.id;
+                          const badge = getRoleBadgeMeta(biz.role);
+                          const RoleIcon = badge.icon;
+                          const isLastUsed = Boolean(lastSelectedBizId && biz.id === lastSelectedBizId);
+
+                          return (
+                            <button
+                              key={biz.id}
+                              type="button"
+                              role="option"
+                              aria-selected={isSelected}
+                              onClick={() => {
+                                setSelectedBusinessId(biz.id);
+                                setIsDropdownOpen(false);
+                                setDropdownFilter('');
+                              }}
+                              className={`w-full px-3.5 py-2.5 text-left flex items-center justify-between gap-2.5 cursor-pointer transition-colors ${
+                                isSelected
+                                  ? 'bg-[#00D979]/10 text-white'
+                                  : 'text-[#E5E7EB] hover:bg-white/[0.06]'
+                              }`}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-2">
+                                  <span className="text-xs font-bold truncate">{biz.name}</span>
+                                  {isLastUsed && (
+                                    <span className="shrink-0 text-[9px] font-mono uppercase text-[#00D979]">
+                                      Last Used
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-2 mt-1 flex-wrap">
+                                  <span
+                                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[9px] font-mono font-bold uppercase ${badge.cls}`}
+                                  >
+                                    <RoleIcon className="w-2.5 h-2.5" />
+                                    <span>{badge.label}</span>
+                                  </span>
+                                  {typeof biz.memberCount === 'number' && (
+                                    <span className="inline-flex items-center gap-1 text-[10px] font-mono text-[var(--pt-text-muted,#737B94)]">
+                                      <Users className="w-2.5 h-2.5" />
+                                      <span>{biz.memberCount}</span>
+                                    </span>
+                                  )}
+                                  {(biz.siteName || biz.siteCode) && (
+                                    <span className="text-[10px] font-mono text-[var(--pt-text-muted,#737B94)] truncate">
+                                      {[biz.siteName, biz.siteCode].filter(Boolean).join(' · ')}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                              {isSelected && (
+                                <Check className="w-4 h-4 shrink-0 text-[#00D979]" />
+                              )}
+                            </button>
+                          );
+                        })
                       )}
                     </div>
-                  </button>
-                );
-              })}
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="submit"
+                disabled={isOpening || !selectedBusiness}
+                className="w-full h-11 rounded-xl pt-btn-primary text-white font-mono font-bold text-xs uppercase tracking-wider inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40"
+              >
+                {isOpening ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Opening Workspace...</span>
+                  </>
+                ) : (
+                  <>
+                    <span>Open Business Workspace</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </>
+                )}
+              </button>
             </div>
           )}
 
-          <div className="pt-2 border-t border-[var(--pt-border,#29243D)]">
+          <div className="pt-3 border-t border-[var(--pt-border,#29243D)]">
             <button
               type="button"
               onClick={onOpenCreateBusiness}
@@ -210,11 +413,13 @@ export const BusinessSelectorView: React.FC<BusinessSelectorViewProps> = ({
               <span>Register a New Business</span>
             </button>
           </div>
-        </div>
+        </form>
       </div>
 
       <div className="w-full max-w-md mx-auto text-center pb-2 text-[10px] text-[var(--pt-text-muted,#737B94)] font-mono">
-        Multi-Business Isolated Workspace · {currentUser.employeeCode}
+        {isSuperAdmin
+          ? `Super Admin Platform Access · ${currentUser.employeeCode}`
+          : `Multi-Business Isolated Workspace · ${currentUser.employeeCode}`}
       </div>
     </div>
   );

@@ -53,6 +53,7 @@ export interface AuthenticatedUser {
   businesses: BusinessSummaryDto[];
   active: boolean;
   lastLoginAt?: string | null;
+  mustChangePin?: boolean;
   createdAt?: string;
 }
 
@@ -166,7 +167,11 @@ export class PalletTrackDbService {
   public static readonly DEFAULT_BUSINESS_ID = 'biz_default';
   public static readonly DEFAULT_BUSINESS_NAME = 'Default Workshop';
 
-  constructor(private db: D1Database) {}
+  private defaultSuperAdminPin?: string;
+
+  constructor(private db: D1Database, options?: { defaultSuperAdminPin?: string }) {
+    this.defaultSuperAdminPin = options?.defaultSuperAdminPin;
+  }
 
   private requireBusinessId(businessId?: string | null): string {
     const clean = (businessId || '').trim();
@@ -2961,6 +2966,7 @@ export class PalletTrackDbService {
           failed_login_attempts INTEGER NOT NULL DEFAULT 0,
           locked_until TEXT,
           last_login_at TEXT,
+          must_change_pin INTEGER NOT NULL DEFAULT 0,
           business_id TEXT,
           created_by TEXT,
           created_at TEXT NOT NULL,
@@ -3161,6 +3167,7 @@ export class PalletTrackDbService {
         { table: 'users', col: 'employee_code', sql: 'ALTER TABLE users ADD COLUMN employee_code TEXT' },
         { table: 'users', col: 'pin_salt', sql: 'ALTER TABLE users ADD COLUMN pin_salt TEXT' },
         { table: 'users', col: 'last_login_at', sql: 'ALTER TABLE users ADD COLUMN last_login_at TEXT' },
+        { table: 'users', col: 'must_change_pin', sql: 'ALTER TABLE users ADD COLUMN must_change_pin INTEGER NOT NULL DEFAULT 0' },
         { table: 'users', col: 'failed_login_attempts', sql: 'ALTER TABLE users ADD COLUMN failed_login_attempts INTEGER NOT NULL DEFAULT 0' },
         { table: 'users', col: 'locked_until', sql: 'ALTER TABLE users ADD COLUMN locked_until TEXT' },
         { table: 'users', col: 'business_id', sql: 'ALTER TABLE users ADD COLUMN business_id TEXT' },
@@ -3289,7 +3296,79 @@ export class PalletTrackDbService {
     // Non-destructively migrate any legacy single-tenant data into the default business
     await this.migrateLegacyDataToDefaultBusiness();
 
+    // Ensure platform Super Admin account (SUPER-01) is provisioned with unlimited access
+    await this.ensureSuperAdminAccount();
+
     PalletTrackDbService.verifiedDbs.add(this.db);
+  }
+
+  /**
+   * Provision the global platform Super Admin account (SUPER-01) with unlimited access
+   * across all businesses. Uses server-configured SUPER_ADMIN_PIN (defaulting to '0000'
+   * with must_change_pin = 1 so the Super Admin can personalize their passcode on first sign-in).
+   * Once customized, an existing Super Admin's chosen passcode is never overwritten on restart.
+   */
+  private async ensureSuperAdminAccount(): Promise<void> {
+    const rawEnvPin =
+      (this.defaultSuperAdminPin || '').trim() ||
+      (typeof process !== 'undefined' && process.env?.SUPER_ADMIN_PIN
+        ? String(process.env.SUPER_ADMIN_PIN).trim()
+        : '');
+    const initialPin = /^\d{4}$/.test(rawEnvPin) ? rawEnvPin : '0000';
+    const now = new Date().toISOString();
+
+    const existing = await this.db
+      .prepare("SELECT * FROM users WHERE UPPER(TRIM(employee_code)) = 'SUPER-01' LIMIT 1")
+      .first<UserRow>();
+
+    if (!existing) {
+      const userId = 'usr_super_admin_primary';
+      const { hash, salt } = await hashPin(initialPin);
+      const requireInitialChange = initialPin === '0000' ? 1 : 0;
+
+      await this.db
+        .prepare(
+          `INSERT INTO users (
+            id, employee_name, employee_code, pin_hash, pin_salt, role, active,
+            failed_login_attempts, locked_until, must_change_pin, business_id, created_by, created_at, updated_at
+          ) VALUES (?, ?, 'SUPER-01', ?, ?, 'super_admin', 1, 0, NULL, ?, NULL, 'SUPER_ADMIN_DEFAULT', ?, ?)`
+        )
+        .bind(userId, 'Super Admin', hash, salt, requireInitialChange, now, now)
+        .run();
+
+      await this.recordAllocatedEmployeeId('SUPER-01', userId);
+      return;
+    }
+
+    await this.recordAllocatedEmployeeId('SUPER-01', existing.id);
+
+    // Ensure role/active/global scope remain intact
+    if (existing.role !== 'super_admin' || !existing.active || existing.business_id !== null) {
+      await this.db
+        .prepare(
+          `UPDATE users
+           SET role = 'super_admin', active = 1, business_id = NULL, updated_at = ?
+           WHERE id = ?`
+        )
+        .bind(now, existing.id)
+        .run();
+    }
+
+    // One-time upgrade for legacy seeded SUPER-01 account (INITIAL_SETUP) to the default 0000 passcode
+    // with must_change_pin = 1, without ever overwriting a passcode customized by the user later.
+    if (existing.created_by === 'INITIAL_SETUP') {
+      const { hash, salt } = await hashPin(initialPin);
+      const requireInitialChange = initialPin === '0000' ? 1 : 0;
+      await this.db
+        .prepare(
+          `UPDATE users
+           SET pin_hash = ?, pin_salt = ?, must_change_pin = ?, failed_login_attempts = 0,
+               locked_until = NULL, created_by = 'SUPER_ADMIN_DEFAULT', updated_at = ?
+           WHERE id = ?`
+        )
+        .bind(hash, salt, requireInitialChange, now, existing.id)
+        .run();
+    }
   }
 
   /**
@@ -4116,6 +4195,7 @@ export class PalletTrackDbService {
         businesses: boundBusinesses,
         active: Boolean(boundUser.active),
         lastLoginAt: boundUser.last_login_at || now,
+        mustChangePin: Boolean(boundUser.must_change_pin),
         createdAt: boundUser.created_at,
       };
     }
@@ -5009,14 +5089,19 @@ export class PalletTrackDbService {
     }
 
     // Determine active business:
-    // - 1 authorised business -> automatically select it and open dashboard
-    // - >1 authorised businesses -> show business selection screen displaying only authorised businesses
+    // - Super Admin -> ALWAYS show the business selection dropdown menu upon sign-in (with unlimited access to all businesses)
+    // - Regular user with 1 authorised business -> automatically select it and open dashboard
+    // - Regular user with >1 authorised businesses -> show business selection displaying only authorised businesses
     let activeBusiness: BusinessSummaryDto | null = null;
     let requiresBusinessSelection = false;
     let sessionUser: UserRow = verifiedSuperAdmin || verifiedCandidates[0];
     let pendingBindingsJson: string | null = null;
 
-    if (businesses.length === 1) {
+    if (verifiedSuperAdmin) {
+      sessionUser = verifiedSuperAdmin;
+      requiresBusinessSelection = true;
+      activeBusiness = null;
+    } else if (businesses.length === 1) {
       activeBusiness = businesses[0];
       const matchedEntry = businessAccessMap.get(activeBusiness.id);
       if (matchedEntry) {
@@ -5089,6 +5174,17 @@ export class PalletTrackDbService {
       )
       .run();
 
+    const isFirstLoginWithDefaultPin =
+      Boolean(sessionUser.must_change_pin) ||
+      (cleanPin === '0000' && !sessionUser.last_login_at);
+
+    if (isFirstLoginWithDefaultPin && !sessionUser.must_change_pin) {
+      await this.db
+        .prepare('UPDATE users SET must_change_pin = 1, updated_at = ? WHERE id = ?')
+        .bind(now, sessionUser.id)
+        .run();
+    }
+
     const authenticatedUser: AuthenticatedUser = {
       id: sessionUser.id,
       employeeName: sessionUser.employee_name,
@@ -5100,6 +5196,7 @@ export class PalletTrackDbService {
       businesses,
       active: Boolean(sessionUser.active),
       lastLoginAt: now,
+      mustChangePin: isFirstLoginWithDefaultPin,
       createdAt: sessionUser.created_at,
     };
 
@@ -5128,7 +5225,7 @@ export class PalletTrackDbService {
         `SELECT s.id as session_id, s.active_business_id, s.pending_account_bindings_json,
                 s.expires_at, s.last_activity_at,
                 u.id as user_id, u.employee_name, u.employee_code, u.role, u.active,
-                u.locked_until, u.last_login_at, u.created_at
+                u.locked_until, u.last_login_at, u.must_change_pin, u.created_at
          FROM sessions s
          JOIN users u ON s.user_id = u.id
          WHERE s.id = ?`
@@ -5216,7 +5313,7 @@ export class PalletTrackDbService {
     }
 
     let activeBiz = businesses.find((b) => b.id === row.active_business_id) || null;
-    if (!activeBiz && businesses.length === 1) {
+    if (!activeBiz && globalRole !== 'super_admin' && businesses.length === 1) {
       activeBiz = businesses[0];
       await this.db
         .prepare('UPDATE sessions SET active_business_id = ? WHERE id = ?')
@@ -5254,7 +5351,126 @@ export class PalletTrackDbService {
       businesses,
       active: Boolean(row.active),
       lastLoginAt: row.last_login_at,
+      mustChangePin: Boolean(row.must_change_pin),
       createdAt: row.created_at,
+    };
+  }
+
+  /**
+   * Allow an authenticated user to change their own 4-digit passcode.
+   * - During first sign-in with default passcode '0000' (must_change_pin = 1), allows setting a new personal passcode directly.
+   * - During normal in-app usage (Settings), verifies the user's current 4-digit passcode before updating.
+   */
+  async changeOwnPin(
+    actor: AuthenticatedUser,
+    input: {
+      currentPin?: string;
+      newPin: string;
+      isFirstLoginSetup?: boolean;
+    },
+    currentSessionToken?: string
+  ): Promise<{ success: boolean; mustChangePin: boolean; message: string }> {
+    await this.ensureSchemaReady();
+
+    const newPin = (input.newPin || '').trim();
+    const currentPin = (input.currentPin || '').trim();
+
+    if (!/^\d{4}$/.test(newPin)) {
+      const err: any = new Error('New passcode must be exactly 4 numeric digits.');
+      err.status = 400;
+      throw err;
+    }
+
+    if (newPin === '0000') {
+      const err: any = new Error('Please choose a personal 4-digit passcode other than the default 0000.');
+      err.status = 400;
+      throw err;
+    }
+
+    const userRow = await this.db
+      .prepare(
+        'SELECT id, employee_code, pin_hash, pin_salt, active, must_change_pin FROM users WHERE id = ?'
+      )
+      .bind(actor.id)
+      .first<{
+        id: string;
+        employee_code: string;
+        pin_hash: string | null;
+        pin_salt: string | null;
+        active: number;
+        must_change_pin?: number;
+      }>();
+
+    if (!userRow || !userRow.active) {
+      const err: any = new Error('User account is not active.');
+      err.status = 403;
+      throw err;
+    }
+
+    const isDefaultFirstLogin =
+      Boolean(userRow.must_change_pin) && Boolean(input.isFirstLoginSetup);
+
+    if (isDefaultFirstLogin) {
+      // Confirm the stored credential is still the default '0000' (or verify currentPin if supplied)
+      const checkPin = currentPin || '0000';
+      if (userRow.pin_hash && userRow.pin_salt) {
+        const matches = await verifyPin(checkPin, userRow.pin_hash, userRow.pin_salt);
+        if (!matches) {
+          const err: any = new Error('Current passcode verification failed.');
+          err.status = 401;
+          throw err;
+        }
+      }
+    } else {
+      if (!/^\d{4}$/.test(currentPin)) {
+        const err: any = new Error('Enter your current 4-digit passcode to make changes.');
+        err.status = 400;
+        throw err;
+      }
+      if (!userRow.pin_hash || !userRow.pin_salt) {
+        const err: any = new Error('Passcode is not configured for this account.');
+        err.status = 400;
+        throw err;
+      }
+      const matchesCurrent = await verifyPin(currentPin, userRow.pin_hash, userRow.pin_salt);
+      if (!matchesCurrent) {
+        const err: any = new Error('Current 4-digit passcode is incorrect.');
+        err.status = 401;
+        throw err;
+      }
+      if (newPin === currentPin) {
+        const err: any = new Error('New passcode must be different from your current passcode.');
+        err.status = 400;
+        throw err;
+      }
+    }
+
+    const { hash, salt } = await hashPin(newPin);
+    const now = new Date().toISOString();
+
+    await this.db
+      .prepare(
+        `UPDATE users
+         SET pin_hash = ?, pin_salt = ?, must_change_pin = 0,
+             failed_login_attempts = 0, locked_until = NULL, updated_at = ?
+         WHERE id = ?`
+      )
+      .bind(hash, salt, now, actor.id)
+      .run();
+
+    // Revoke any other sessions for this user while keeping their active session intact
+    if (currentSessionToken) {
+      const currentTokenHash = await hashSessionToken(currentSessionToken);
+      await this.db
+        .prepare('DELETE FROM sessions WHERE user_id = ? AND id != ?')
+        .bind(actor.id, currentTokenHash)
+        .run();
+    }
+
+    return {
+      success: true,
+      mustChangePin: false,
+      message: 'Your 4-digit passcode has been updated.',
     };
   }
 
@@ -5497,15 +5713,17 @@ export class PalletTrackDbService {
     // Employee IDs are never manually supplied during normal employee creation
     const code = await this.allocateNextEmployeeId(userId);
 
+    const mustChangePinFlag = pin === '0000' ? 1 : 0;
+
     const stmts: any[] = [
       this.db
         .prepare(
           `INSERT INTO users (
             id, employee_name, employee_code, pin_hash, pin_salt, role, active,
-            failed_login_attempts, locked_until, business_id, created_by, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, ?, ?, ?)`
+            failed_login_attempts, locked_until, must_change_pin, business_id, created_by, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, ?, ?, ?, ?)`
         )
-        .bind(userId, name, code, hash, salt, role, assignedBusinessId, createdBy, now, now),
+        .bind(userId, name, code, hash, salt, role, mustChangePinFlag, assignedBusinessId, createdBy, now, now),
     ];
 
     if (role !== 'super_admin') {
@@ -5950,14 +6168,15 @@ export class PalletTrackDbService {
 
     const { hash, salt } = await hashPin(pin);
     const now = new Date().toISOString();
+    const mustChangePinFlag = pin === '0000' ? 1 : 0;
 
     await this.db
       .prepare(
         `UPDATE users
-         SET pin_hash = ?, pin_salt = ?, failed_login_attempts = 0, locked_until = NULL, updated_at = ?
+         SET pin_hash = ?, pin_salt = ?, must_change_pin = ?, failed_login_attempts = 0, locked_until = NULL, updated_at = ?
          WHERE id = ?`
       )
-      .bind(hash, salt, now, userId)
+      .bind(hash, salt, mustChangePinFlag, now, userId)
       .run();
 
     await this.db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(userId).run();

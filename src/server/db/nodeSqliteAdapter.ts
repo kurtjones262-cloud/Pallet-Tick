@@ -99,6 +99,7 @@ export class NodeSqliteD1Adapter implements D1Database {
       safeAddCol('users', 'locked_until TEXT');
       safeAddCol('users', 'business_id TEXT');
       safeAddCol('users', 'created_by TEXT');
+      safeAddCol('users', 'must_change_pin INTEGER NOT NULL DEFAULT 0');
 
       safeAddCol('sessions', 'active_business_id TEXT');
       safeAddCol('sessions', 'pending_account_bindings_json TEXT');
@@ -271,6 +272,11 @@ export class NodeSqliteD1Adapter implements D1Database {
         tblInfo?.sql && !/employee_code\s+TEXT\s+UNIQUE/i.test(tblInfo.sql)
       );
 
+      const userCols = this.db
+        .prepare('PRAGMA table_info(users)')
+        .all() as Array<{ name: string }>;
+      const hasMustChangePin = userCols.some((c) => c.name === 'must_change_pin');
+
       if (needsRoleUpgrade || missingGlobalUniqueCol) {
         this.db.exec('PRAGMA foreign_keys = OFF;');
         this.db.exec(`
@@ -285,6 +291,7 @@ export class NodeSqliteD1Adapter implements D1Database {
             failed_login_attempts INTEGER NOT NULL DEFAULT 0,
             locked_until TEXT,
             last_login_at TEXT,
+            must_change_pin INTEGER NOT NULL DEFAULT 0 CHECK (must_change_pin IN (0, 1)),
             business_id TEXT,
             created_by TEXT,
             created_at TEXT NOT NULL,
@@ -292,14 +299,16 @@ export class NodeSqliteD1Adapter implements D1Database {
           );
           INSERT INTO users_new (
             id, employee_name, employee_code, pin_hash, pin_salt, role, active,
-            failed_login_attempts, locked_until, last_login_at, business_id, created_by, created_at, updated_at
+            failed_login_attempts, locked_until, last_login_at, must_change_pin, business_id, created_by, created_at, updated_at
           )
           SELECT
             id, employee_name,
             CASE WHEN employee_code IS NOT NULL THEN UPPER(TRIM(employee_code)) ELSE NULL END,
             pin_hash, pin_salt,
             CASE WHEN role IN ('receiver', 'operator') THEN 'employee' ELSE role END,
-            active, COALESCE(failed_login_attempts, 0), locked_until, last_login_at, business_id, created_by, created_at, updated_at
+            active, COALESCE(failed_login_attempts, 0), locked_until, last_login_at,
+            ${hasMustChangePin ? 'COALESCE(must_change_pin, 0)' : '0'},
+            business_id, created_by, created_at, updated_at
           FROM users;
           DROP TABLE users;
           ALTER TABLE users_new RENAME TO users;

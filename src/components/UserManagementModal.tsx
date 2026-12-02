@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   Users,
   UserPlus,
@@ -26,6 +26,7 @@ import {
   EyeOff,
   UserX,
   Hash,
+  RotateCcw,
 } from 'lucide-react';
 import {
   apiGetUsers,
@@ -38,6 +39,8 @@ import {
   apiListBusinessInvites,
   apiCreateBusinessInvite,
   apiRevokeBusinessInvite,
+  apiCheckEmployeeIdAvailability,
+  type EmployeeIdAvailabilityResult,
 } from '../services/palletTrackApi';
 import {
   BusinessInvite,
@@ -102,6 +105,14 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
 
   // Form states for Add / Edit
   const [formName, setFormName] = useState('');
+  const [employeeIdMode, setEmployeeIdMode] = useState<'auto' | 'manual'>('auto');
+  const [formEmployeeCode, setFormEmployeeCode] = useState('');
+  const [idCheckStatus, setIdCheckStatus] = useState<
+    'idle' | 'checking' | 'available' | 'conflict' | 'invalid'
+  >('idle');
+  const [idCheckResult, setIdCheckResult] = useState<EmployeeIdAvailabilityResult | null>(null);
+  const [formModalError, setFormModalError] = useState<string | null>(null);
+  const idCheckSeqRef = useRef(0);
   const [formRole, setFormRole] = useState<UserRole>('employee');
   const [formPin, setFormPin] = useState('');
   const [showFormPin, setShowFormPin] = useState(false);
@@ -188,8 +199,81 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
     return true;
   };
 
+  useEffect(() => {
+    const isManualCreate = isAddUserOpen && employeeIdMode === 'manual';
+    const isEditingEditableId =
+      Boolean(editingUser) &&
+      editingUser?.role !== 'super_admin' &&
+      formEmployeeCode.trim().toUpperCase() !==
+        (editingUser?.employeeCode || '').trim().toUpperCase();
+
+    if (!isManualCreate && !isEditingEditableId) {
+      idCheckSeqRef.current += 1;
+      setIdCheckStatus('idle');
+      setIdCheckResult(null);
+      return;
+    }
+
+    const trimmed = formEmployeeCode.trim().toUpperCase();
+    if (!trimmed) {
+      idCheckSeqRef.current += 1;
+      setIdCheckStatus('idle');
+      setIdCheckResult(null);
+      return;
+    }
+
+    if (!/^[A-Z0-9][A-Z0-9_-]{1,31}$/.test(trimmed)) {
+      idCheckSeqRef.current += 1;
+      setIdCheckStatus('invalid');
+      setIdCheckResult({
+        available: false,
+        normalizedCode: trimmed,
+        conflictScope: 'invalid_format',
+        message:
+          'Employee ID must be 2–32 characters using letters, numbers, hyphens (-), or underscores (_), with no spaces.',
+      });
+      return;
+    }
+
+    const reqId = ++idCheckSeqRef.current;
+    setIdCheckStatus('checking');
+    const excludeId = editingUser?.id;
+
+    const timer = window.setTimeout(async () => {
+      try {
+        const result = await apiCheckEmployeeIdAvailability(trimmed, excludeId);
+        if (idCheckSeqRef.current !== reqId) return;
+        setIdCheckResult(result);
+        if (result.available) {
+          setIdCheckStatus('available');
+        } else if (result.conflictScope === 'invalid_format' || result.conflictScope === 'empty') {
+          setIdCheckStatus('invalid');
+        } else {
+          setIdCheckStatus('conflict');
+        }
+      } catch (err: any) {
+        if (idCheckSeqRef.current !== reqId) return;
+        setIdCheckStatus('conflict');
+        setIdCheckResult({
+          available: false,
+          normalizedCode: trimmed,
+          message: err?.message || 'Unable to verify Employee ID availability.',
+        });
+      }
+    }, 220);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [isAddUserOpen, employeeIdMode, editingUser, formEmployeeCode]);
+
   const handleOpenAdd = () => {
     setFormName('');
+    setEmployeeIdMode('auto');
+    setFormEmployeeCode('');
+    setIdCheckStatus('idle');
+    setIdCheckResult(null);
+    setFormModalError(null);
     setFormRole('employee');
     setFormPin('');
     setShowFormPin(false);
@@ -203,6 +287,10 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
   const handleOpenEdit = (user: UserAccount) => {
     setEditingUser(user);
     setFormName(user.employeeName);
+    setFormEmployeeCode(user.employeeCode);
+    setIdCheckStatus('idle');
+    setIdCheckResult(null);
+    setFormModalError(null);
     setFormRole(user.role === 'operator' ? 'employee' : user.role);
     setFormPin('');
     setShowFormPin(false);
@@ -288,6 +376,7 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
     e.preventDefault();
     setFormSubmitting(true);
     setErrorMessage(null);
+    setFormModalError(null);
     setLastCreatedCode(null);
 
     try {
@@ -295,20 +384,66 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
         throw new Error('PIN must be exactly 4 numeric digits');
       }
 
+      let manualCodeToSend: string | undefined;
+      if (employeeIdMode === 'manual') {
+        const trimmedCode = formEmployeeCode.trim().toUpperCase();
+        if (!trimmedCode) {
+          throw new Error('Enter an Employee ID or switch back to Auto-Assign.');
+        }
+        if (!/^[A-Z0-9][A-Z0-9_-]{1,31}$/.test(trimmedCode)) {
+          throw new Error(
+            'Employee ID must be 2–32 characters using letters, numbers, hyphens (-), or underscores (_), with no spaces.'
+          );
+        }
+        const availability = await apiCheckEmployeeIdAvailability(trimmedCode);
+        setIdCheckResult(availability);
+        if (!availability.available) {
+          setIdCheckStatus(
+            availability.conflictScope === 'invalid_format' || availability.conflictScope === 'empty'
+              ? 'invalid'
+              : 'conflict'
+          );
+          throw new Error(
+            availability.message ||
+              `Flagged: Employee ID "${trimmedCode}" already exists in another business and is not allowed.`
+          );
+        }
+        setIdCheckStatus('available');
+        manualCodeToSend = availability.normalizedCode;
+      }
+
       const created = await apiCreateUser({
         employeeName: formName.trim(),
+        employeeCode: manualCodeToSend,
         role: formRole,
         pin: formPin.trim(),
       });
 
       setLastCreatedCode(created.employeeCode);
       setSuccessMessage(
-        `Account ${created.employeeName} created with auto-assigned Employee ID ${created.employeeCode} (${created.role.replace('_', ' ').toUpperCase()}).`
+        manualCodeToSend
+          ? `Account ${created.employeeName} created with manually assigned Employee ID ${created.employeeCode} (${created.role.replace('_', ' ').toUpperCase()}).`
+          : `Account ${created.employeeName} created with auto-assigned Employee ID ${created.employeeCode} (${created.role.replace('_', ' ').toUpperCase()}).`
       );
       setIsAddUserOpen(false);
       await loadData();
     } catch (err: any) {
-      setErrorMessage(err?.message || 'Failed to create account.');
+      const msg = err?.message || 'Failed to create account.';
+      setFormModalError(msg);
+      if (err?.status === 409 || String(err?.code || '').startsWith('EMPLOYEE_ID')) {
+        setIdCheckStatus('conflict');
+        setIdCheckResult({
+          available: false,
+          normalizedCode: formEmployeeCode.trim().toUpperCase(),
+          conflictScope:
+            err?.code === 'EMPLOYEE_ID_EXISTS_IN_OTHER_BUSINESS'
+              ? 'other_business'
+              : err?.code === 'EMPLOYEE_ID_ALREADY_EXISTS'
+              ? 'current_business'
+              : 'reserved',
+          message: msg,
+        });
+      }
     } finally {
       setFormSubmitting(false);
     }
@@ -320,6 +455,7 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
 
     setFormSubmitting(true);
     setErrorMessage(null);
+    setFormModalError(null);
     setLastCreatedCode(null);
 
     try {
@@ -328,8 +464,40 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
         throw new Error('New PIN must be exactly 4 numeric digits (or leave blank to keep current PIN).');
       }
 
-      await apiUpdateUser(editingUser.id, {
+      let updatedEmployeeCode: string | undefined;
+      if (editingUser.role !== 'super_admin') {
+        const trimmedCode = formEmployeeCode.trim().toUpperCase();
+        const originalCode = (editingUser.employeeCode || '').trim().toUpperCase();
+        if (!trimmedCode) {
+          throw new Error('Employee ID cannot be empty.');
+        }
+        if (trimmedCode !== originalCode) {
+          if (!/^[A-Z0-9][A-Z0-9_-]{1,31}$/.test(trimmedCode)) {
+            throw new Error(
+              'Employee ID must be 2–32 characters using letters, numbers, hyphens (-), or underscores (_), with no spaces.'
+            );
+          }
+          const availability = await apiCheckEmployeeIdAvailability(trimmedCode, editingUser.id);
+          setIdCheckResult(availability);
+          if (!availability.available) {
+            setIdCheckStatus(
+              availability.conflictScope === 'invalid_format' || availability.conflictScope === 'empty'
+                ? 'invalid'
+                : 'conflict'
+            );
+            throw new Error(
+              availability.message ||
+                `Flagged: Employee ID "${trimmedCode}" already exists in another business and is not allowed.`
+            );
+          }
+          setIdCheckStatus('available');
+          updatedEmployeeCode = availability.normalizedCode;
+        }
+      }
+
+      const updated = await apiUpdateUser(editingUser.id, {
         employeeName: formName.trim(),
+        employeeCode: updatedEmployeeCode,
         role: formRole,
         active: formActive,
       });
@@ -338,15 +506,31 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
         await apiResetUserPin(editingUser.id, optionalPin);
       }
 
+      const finalCode = updated?.employeeCode || updatedEmployeeCode || editingUser.employeeCode;
       setSuccessMessage(
         optionalPin
-          ? `Updated ${formName} (${editingUser.employeeCode}) and set a new 4-digit PIN (lockouts cleared).`
-          : `Updated account ${formName} (${editingUser.employeeCode}).`
+          ? `Updated ${formName.trim()} (${finalCode}) and set a new 4-digit PIN (lockouts cleared).`
+          : `Updated account ${formName.trim()} (${finalCode}).`
       );
       setEditingUser(null);
       await loadData();
     } catch (err: any) {
-      setErrorMessage(err?.message || 'Failed to update account.');
+      const msg = err?.message || 'Failed to update account.';
+      setFormModalError(msg);
+      if (err?.status === 409 || String(err?.code || '').startsWith('EMPLOYEE_ID')) {
+        setIdCheckStatus('conflict');
+        setIdCheckResult({
+          available: false,
+          normalizedCode: formEmployeeCode.trim().toUpperCase(),
+          conflictScope:
+            err?.code === 'EMPLOYEE_ID_EXISTS_IN_OTHER_BUSINESS'
+              ? 'other_business'
+              : err?.code === 'EMPLOYEE_ID_ALREADY_EXISTS'
+              ? 'current_business'
+              : 'reserved',
+          message: msg,
+        });
+      }
     } finally {
       setFormSubmitting(false);
     }
@@ -1062,7 +1246,7 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
         {/* SUB-MODAL: Add Account Form */}
         {isAddUserOpen && canManageAccounts && (
           <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm animate-fade-in">
-            <div className="w-full max-w-md bg-[var(--pt-surface)] border border-[var(--pt-border)] rounded-2xl p-5 shadow-2xl">
+            <div className="w-full max-w-md max-h-[90vh] overflow-y-auto bg-[var(--pt-surface)] border border-[var(--pt-border)] rounded-2xl p-5 shadow-2xl">
               <div className="flex items-center justify-between pb-3 mb-4 border-b border-[var(--pt-border)]">
                 <h3 className="text-sm font-bold text-white font-mono uppercase flex items-center gap-2">
                   <UserPlus className="w-4 h-4 text-[var(--pt-accent-bright)]" />
@@ -1077,6 +1261,13 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
               </div>
 
               <form onSubmit={handleCreateSubmit} className="space-y-4">
+                {formModalError && (
+                  <div className="p-3 rounded-xl bg-red-950/70 border border-red-500/60 text-red-200 text-xs flex items-start gap-2.5">
+                    <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                    <span>{formModalError}</span>
+                  </div>
+                )}
+
                 <div>
                   <label className="block text-[11px] font-mono uppercase text-[#9E97B8] mb-1">
                     Full Name
@@ -1092,20 +1283,139 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-mono uppercase text-[#9E97B8] mb-1">
-                    Employee ID
-                  </label>
-                  <div className="px-3 py-2.5 bg-[var(--pt-bg)]/70 border border-[var(--pt-border)] rounded-xl flex items-start gap-2.5">
-                    <Hash className="w-4 h-4 text-[#00D979] shrink-0 mt-0.5" />
-                    <div className="space-y-0.5">
-                      <div className="text-xs font-mono font-semibold text-white">
-                        Auto-assigned sequentially (EMP-001, EMP-002, ...)
-                      </div>
-                      <div className="text-[10px] text-[#9E97B8]">
-                        Globally unique across PartTrack · Permanently allocated &amp; never reused
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <label className="block text-[11px] font-mono uppercase text-[#9E97B8]">
+                      Employee ID Assignment
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5 p-1 bg-[var(--pt-bg)] border border-[var(--pt-border)] rounded-xl mb-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEmployeeIdMode('auto');
+                        setFormModalError(null);
+                      }}
+                      className={`px-3 py-1.5 rounded-lg text-[11px] font-mono font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                        employeeIdMode === 'auto'
+                          ? 'bg-[rgba(var(--pt-accent-rgb),0.22)] text-white border border-[var(--pt-accent)]'
+                          : 'text-[#9E97B8] hover:text-white border border-transparent'
+                      }`}
+                    >
+                      Auto-Assign
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEmployeeIdMode('manual');
+                        setFormModalError(null);
+                      }}
+                      className={`px-3 py-1.5 rounded-lg text-[11px] font-mono font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                        employeeIdMode === 'manual'
+                          ? 'bg-[rgba(var(--pt-accent-rgb),0.22)] text-white border border-[var(--pt-accent)]'
+                          : 'text-[#9E97B8] hover:text-white border border-transparent'
+                      }`}
+                    >
+                      Manual ID
+                    </button>
+                  </div>
+
+                  {employeeIdMode === 'auto' ? (
+                    <div className="px-3 py-2.5 bg-[var(--pt-bg)]/70 border border-[var(--pt-border)] rounded-xl flex items-start gap-2.5">
+                      <Hash className="w-4 h-4 text-[#00D979] shrink-0 mt-0.5" />
+                      <div className="space-y-0.5">
+                        <div className="text-xs font-mono font-semibold text-white">
+                          Auto-assigned sequentially (EMP-001, EMP-002, ...)
+                        </div>
+                        <div className="text-[10px] text-[#9E97B8]">
+                          Globally unique across all businesses · Permanently allocated &amp; never reused
+                        </div>
                       </div>
                     </div>
-                  </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <div className="relative">
+                        <input
+                          type="text"
+                          required
+                          maxLength={32}
+                          value={formEmployeeCode}
+                          onChange={(e) => {
+                            setFormEmployeeCode(e.target.value.toUpperCase());
+                            setFormModalError(null);
+                          }}
+                          placeholder="e.g. EMP-105 or WH-04"
+                          aria-label="Manual Employee ID"
+                          className={`w-full pl-9 pr-8 py-2 bg-[var(--pt-bg)] border rounded-xl text-white font-mono text-xs tracking-wider uppercase focus:outline-none ${
+                            idCheckStatus === 'conflict'
+                              ? 'border-red-500 focus:border-red-400'
+                              : idCheckStatus === 'invalid'
+                              ? 'border-[#F59E0B] focus:border-[#F59E0B]'
+                              : idCheckStatus === 'available'
+                              ? 'border-[#00D979] focus:border-[#00D979]'
+                              : 'border-[var(--pt-border)] focus:border-[var(--pt-accent)]'
+                          }`}
+                        />
+                        <Hash className="absolute left-3 top-2.5 w-3.5 h-3.5 text-[#9E97B8] pointer-events-none" />
+                        {formEmployeeCode && (
+                          <button
+                            type="button"
+                            onClick={() => setFormEmployeeCode('')}
+                            className="absolute right-2.5 top-2 p-0.5 text-[#9E97B8] hover:text-white cursor-pointer"
+                            aria-label="Clear Employee ID"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+
+                      {idCheckStatus === 'checking' && (
+                        <div className="px-3 py-2 rounded-xl bg-[var(--pt-bg)] border border-[var(--pt-border)] text-[11px] text-[#9E97B8] flex items-center gap-2">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--pt-accent-bright)] shrink-0" />
+                          <span>Checking availability across all businesses...</span>
+                        </div>
+                      )}
+
+                      {idCheckStatus === 'available' && idCheckResult && (
+                        <div className="px-3 py-2 rounded-xl bg-[#00D979]/10 border border-[#00D979]/40 text-[11px] text-emerald-200 flex items-start gap-2">
+                          <CheckCircle2 className="w-3.5 h-3.5 text-[#00D979] shrink-0 mt-0.5" />
+                          <span>
+                            Available · <strong className="font-mono">{idCheckResult.normalizedCode}</strong> is unique across all businesses.
+                          </span>
+                        </div>
+                      )}
+
+                      {idCheckStatus === 'conflict' && idCheckResult && (
+                        <div
+                          role="alert"
+                          className="px-3 py-2.5 rounded-xl bg-red-950/75 border border-red-500/60 text-xs text-red-100 flex items-start gap-2.5"
+                        >
+                          <Ban className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                          <div className="space-y-0.5">
+                            <div className="font-mono font-bold text-[11px] uppercase text-red-300">
+                              Flagged · Not Allowed
+                            </div>
+                            <div className="text-[11px] leading-snug">
+                              {idCheckResult.message}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {idCheckStatus === 'invalid' && idCheckResult && (
+                        <div className="px-3 py-2 rounded-xl bg-[#F59E0B]/15 border border-[#F59E0B]/40 text-[11px] text-amber-200 flex items-start gap-2">
+                          <AlertTriangle className="w-3.5 h-3.5 text-[#F59E0B] shrink-0 mt-0.5" />
+                          <span>{idCheckResult.message}</span>
+                        </div>
+                      )}
+
+                      {idCheckStatus === 'idle' && (
+                        <p className="text-[10px] text-[#9E97B8]">
+                          Checked globally across every business. IDs used by any other business are flagged and blocked.
+                        </p>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 <div>
@@ -1168,7 +1478,15 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
                   </button>
                   <button
                     type="submit"
-                    disabled={formSubmitting || formPin.length !== 4}
+                    disabled={
+                      formSubmitting ||
+                      formPin.length !== 4 ||
+                      (employeeIdMode === 'manual' &&
+                        (!formEmployeeCode.trim() ||
+                          idCheckStatus === 'checking' ||
+                          idCheckStatus === 'conflict' ||
+                          idCheckStatus === 'invalid'))
+                    }
                     className="px-4 py-1.5 rounded-xl pt-btn-primary font-bold font-mono text-xs uppercase cursor-pointer disabled:opacity-40"
                   >
                     {formSubmitting ? 'Creating...' : 'Create Account'}
@@ -1182,7 +1500,7 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
         {/* SUB-MODAL: Edit Account */}
         {editingUser && canManageAccounts && (
           <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm animate-fade-in">
-            <div className="w-full max-w-md bg-[var(--pt-surface)] border border-[var(--pt-border)] rounded-2xl p-5 shadow-2xl">
+            <div className="w-full max-w-md max-h-[90vh] overflow-y-auto bg-[var(--pt-surface)] border border-[var(--pt-border)] rounded-2xl p-5 shadow-2xl">
               <div className="flex items-center justify-between pb-3 mb-4 border-b border-[var(--pt-border)]">
                 <h3 className="text-sm font-bold text-white font-mono uppercase flex items-center gap-2">
                   <Edit2 className="w-4 h-4 text-[var(--pt-accent-bright)]" />
@@ -1197,6 +1515,13 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
               </div>
 
               <form onSubmit={handleEditSubmit} className="space-y-4">
+                {formModalError && (
+                  <div className="p-3 rounded-xl bg-red-950/70 border border-red-500/60 text-red-200 text-xs flex items-start gap-2.5">
+                    <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                    <span>{formModalError}</span>
+                  </div>
+                )}
+
                 <div>
                   <label className="block text-[11px] font-mono uppercase text-[#9E97B8] mb-1">
                     Full Name
@@ -1211,34 +1536,122 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-mono uppercase text-[#9E97B8] mb-1">
-                    Employee ID (Permanently Assigned)
-                  </label>
-                  <div className="px-3 py-2 bg-[var(--pt-bg)]/70 border border-[var(--pt-border)] rounded-xl flex items-center justify-between gap-2">
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="block text-[11px] font-mono uppercase text-[#9E97B8]">
+                      {editingUser.role === 'super_admin'
+                        ? 'Employee ID (System Reserved)'
+                        : 'Employee ID'}
+                    </label>
                     <div className="flex items-center gap-2">
+                      {editingUser.role !== 'super_admin' &&
+                        formEmployeeCode.trim().toUpperCase() !==
+                          editingUser.employeeCode.trim().toUpperCase() && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setFormEmployeeCode(editingUser.employeeCode);
+                              setFormModalError(null);
+                            }}
+                            className="text-[10px] font-mono text-[#9E97B8] hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            <span>Revert</span>
+                          </button>
+                        )}
+                      <button
+                        type="button"
+                        onClick={() => handleCopyInviteCode(editingUser.employeeCode)}
+                        className="text-[10px] font-mono text-[#9E97B8] hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        {copiedCode === editingUser.employeeCode ? (
+                          <>
+                            <Check className="w-3 h-3 text-[#00D979]" />
+                            <span className="text-[#00D979]">Copied</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" />
+                            <span>Copy</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  {editingUser.role === 'super_admin' ? (
+                    <div className="px-3 py-2 bg-[var(--pt-bg)]/70 border border-[var(--pt-border)] rounded-xl flex items-center gap-2">
                       <Hash className="w-3.5 h-3.5 text-[#00D979]" />
                       <span className="font-mono font-bold text-xs text-white tracking-wider">
                         {editingUser.employeeCode}
                       </span>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => handleCopyInviteCode(editingUser.employeeCode)}
-                      className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[#9E97B8] hover:text-white font-mono text-[10px] inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      {copiedCode === editingUser.employeeCode ? (
-                        <>
-                          <Check className="w-3 h-3 text-[#00D979]" />
-                          <span className="text-[#00D979]">Copied</span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="w-3 h-3" />
-                          <span>Copy</span>
-                        </>
+                  ) : (
+                    <div className="space-y-2">
+                      <div className="relative">
+                        <input
+                          type="text"
+                          required
+                          maxLength={32}
+                          value={formEmployeeCode}
+                          onChange={(e) => {
+                            setFormEmployeeCode(e.target.value.toUpperCase());
+                            setFormModalError(null);
+                          }}
+                          aria-label="Employee ID"
+                          className={`w-full pl-9 pr-3 py-2 bg-[var(--pt-bg)] border rounded-xl text-white font-mono font-bold text-xs tracking-wider uppercase focus:outline-none ${
+                            idCheckStatus === 'conflict'
+                              ? 'border-red-500 focus:border-red-400'
+                              : idCheckStatus === 'invalid'
+                              ? 'border-[#F59E0B] focus:border-[#F59E0B]'
+                              : idCheckStatus === 'available'
+                              ? 'border-[#00D979] focus:border-[#00D979]'
+                              : 'border-[var(--pt-border)] focus:border-[var(--pt-accent)]'
+                          }`}
+                        />
+                        <Hash className="absolute left-3 top-2.5 w-3.5 h-3.5 text-[#00D979] pointer-events-none" />
+                      </div>
+
+                      {idCheckStatus === 'checking' && (
+                        <div className="px-3 py-2 rounded-xl bg-[var(--pt-bg)] border border-[var(--pt-border)] text-[11px] text-[#9E97B8] flex items-center gap-2">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--pt-accent-bright)] shrink-0" />
+                          <span>Checking availability across all businesses...</span>
+                        </div>
                       )}
-                    </button>
-                  </div>
+
+                      {idCheckStatus === 'available' && idCheckResult && (
+                        <div className="px-3 py-2 rounded-xl bg-[#00D979]/10 border border-[#00D979]/40 text-[11px] text-emerald-200 flex items-start gap-2">
+                          <CheckCircle2 className="w-3.5 h-3.5 text-[#00D979] shrink-0 mt-0.5" />
+                          <span>
+                            Available · <strong className="font-mono">{idCheckResult.normalizedCode}</strong> is unique across all businesses.
+                          </span>
+                        </div>
+                      )}
+
+                      {idCheckStatus === 'conflict' && idCheckResult && (
+                        <div
+                          role="alert"
+                          className="px-3 py-2.5 rounded-xl bg-red-950/75 border border-red-500/60 text-xs text-red-100 flex items-start gap-2.5"
+                        >
+                          <Ban className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                          <div className="space-y-0.5">
+                            <div className="font-mono font-bold text-[11px] uppercase text-red-300">
+                              Flagged · Not Allowed
+                            </div>
+                            <div className="text-[11px] leading-snug">
+                              {idCheckResult.message}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {idCheckStatus === 'invalid' && idCheckResult && (
+                        <div className="px-3 py-2 rounded-xl bg-[#F59E0B]/15 border border-[#F59E0B]/40 text-[11px] text-amber-200 flex items-start gap-2">
+                          <AlertTriangle className="w-3.5 h-3.5 text-[#F59E0B] shrink-0 mt-0.5" />
+                          <span>{idCheckResult.message}</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 <div>
@@ -1313,7 +1726,15 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
                   </button>
                   <button
                     type="submit"
-                    disabled={formSubmitting || (formPin.length > 0 && formPin.length !== 4)}
+                    disabled={
+                      formSubmitting ||
+                      (formPin.length > 0 && formPin.length !== 4) ||
+                      (editingUser.role !== 'super_admin' &&
+                        (!formEmployeeCode.trim() ||
+                          idCheckStatus === 'checking' ||
+                          idCheckStatus === 'conflict' ||
+                          idCheckStatus === 'invalid'))
+                    }
                     className="px-4 py-1.5 rounded-xl pt-btn-primary font-bold font-mono text-xs uppercase cursor-pointer disabled:opacity-40"
                   >
                     {formSubmitting ? 'Saving...' : 'Save Changes'}

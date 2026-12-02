@@ -924,6 +924,44 @@ export async function apiGetUsers(): Promise<UserAccount[]> {
   return await res.json();
 }
 
+export interface EmployeeIdAvailabilityResult {
+  available: boolean;
+  normalizedCode: string;
+  conflictScope?:
+    | 'empty'
+    | 'invalid_format'
+    | 'protected'
+    | 'other_business'
+    | 'current_business'
+    | 'reserved';
+  message?: string;
+}
+
+export async function apiCheckEmployeeIdAvailability(
+  code: string,
+  excludeUserId?: string
+): Promise<EmployeeIdAvailabilityResult> {
+  const params = new URLSearchParams({ code });
+  if (excludeUserId) {
+    params.set('excludeUserId', excludeUserId);
+  }
+  const url = resolveApiUrl(`/api/users/check-employee-id?${params.toString()}`);
+  const res = await fetch(url, {
+    method: 'GET',
+    headers: getAuthHeaders({ Accept: 'application/json' }),
+  });
+
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err: any = new Error(body.error || `Failed to verify Employee ID (HTTP ${res.status})`);
+    err.status = res.status;
+    err.code = body.code;
+    throw err;
+  }
+
+  return body;
+}
+
 export async function apiCreateUser(data: {
   employeeName: string;
   employeeCode?: string;
@@ -942,7 +980,10 @@ export async function apiCreateUser(data: {
 
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(body.error || `Failed to create employee (HTTP ${res.status})`);
+    const err: any = new Error(body.error || `Failed to create employee (HTTP ${res.status})`);
+    err.status = res.status;
+    err.code = body.code;
+    throw err;
   }
 
   return body;
@@ -964,7 +1005,10 @@ export async function apiUpdateUser(
 
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(body.error || `Failed to update employee (HTTP ${res.status})`);
+    const err: any = new Error(body.error || `Failed to update employee (HTTP ${res.status})`);
+    err.status = res.status;
+    err.code = body.code;
+    throw err;
   }
 
   return body;

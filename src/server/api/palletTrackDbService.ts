@@ -57,6 +57,19 @@ export interface AuthenticatedUser {
   createdAt?: string;
 }
 
+export interface EmployeeIdAvailabilityResult {
+  available: boolean;
+  normalizedCode: string;
+  conflictScope?:
+    | 'empty'
+    | 'invalid_format'
+    | 'protected'
+    | 'other_business'
+    | 'current_business'
+    | 'reserved';
+  message?: string;
+}
+
 export interface CreateDeliveryInput {
   id?: string;
   docketNumber: string;
@@ -3503,6 +3516,312 @@ export class PalletTrackDbService {
   }
 
   /**
+   * Normalize and validate a manually entered Employee ID.
+   */
+  public static normalizeManualEmployeeId(rawCode: string): {
+    normalizedCode: string;
+    compactCode: string;
+    valid: boolean;
+    errorMessage?: string;
+  } {
+    const normalizedCode = (rawCode || '').trim().toUpperCase();
+    if (!normalizedCode) {
+      return {
+        normalizedCode: '',
+        compactCode: '',
+        valid: false,
+        errorMessage: 'Employee ID is required when assigning manually.',
+      };
+    }
+
+    if (!/^[A-Z0-9][A-Z0-9_-]{1,31}$/.test(normalizedCode)) {
+      return {
+        normalizedCode,
+        compactCode: normalizedCode.replace(/[-_\s]/g, ''),
+        valid: false,
+        errorMessage:
+          'Employee ID must be 2–32 characters using letters, numbers, hyphens (-), or underscores (_), with no spaces.',
+      };
+    }
+
+    const compactCode = normalizedCode.replace(/[-_\s]/g, '');
+    return {
+      normalizedCode,
+      compactCode,
+      valid: true,
+    };
+  }
+
+  /**
+   * Check whether a manual Employee ID is available globally across ALL businesses
+   * and the permanent never-reuse allocation ledger.
+   *
+   * Flags and disallows:
+   * - IDs already registered in another business (`conflictScope: 'other_business'`)
+   * - IDs already existing in the current business (`conflictScope: 'current_business'`)
+   * - System-reserved Super Admin IDs (`conflictScope: 'protected'`)
+   * - Previously allocated IDs in `allocated_employee_ids` (`conflictScope: 'reserved'`)
+   *
+   * Security note: conflict messages intentionally omit private names/details of other businesses.
+   */
+  async checkEmployeeIdAvailability(
+    rawCode: string,
+    businessId: string,
+    excludeUserId?: string
+  ): Promise<EmployeeIdAvailabilityResult> {
+    await this.ensureSchemaReady();
+    const bizId = this.requireBusinessId(businessId);
+
+    const parsed = PalletTrackDbService.normalizeManualEmployeeId(rawCode);
+    if (!parsed.normalizedCode) {
+      return {
+        available: false,
+        normalizedCode: '',
+        conflictScope: 'empty',
+        message: parsed.errorMessage,
+      };
+    }
+
+    if (!parsed.valid) {
+      return {
+        available: false,
+        normalizedCode: parsed.normalizedCode,
+        conflictScope: 'invalid_format',
+        message: parsed.errorMessage,
+      };
+    }
+
+    const { normalizedCode, compactCode } = parsed;
+    const cleanExcludeId = (excludeUserId || '').trim();
+
+    if (compactCode === 'SUPER01' && cleanExcludeId !== 'usr_super_admin_01') {
+      return {
+        available: false,
+        normalizedCode,
+        conflictScope: 'protected',
+        message: `Flagged: Employee ID "${normalizedCode}" is reserved for the Super Admin account and cannot be assigned.`,
+      };
+    }
+
+    const matchingUsersRes = await this.db
+      .prepare(
+        `SELECT id, role, business_id, employee_code
+         FROM users
+         WHERE id != ?
+           AND (? = '' OR id != ?)
+           AND (
+             UPPER(TRIM(employee_code)) = ?
+             OR REPLACE(REPLACE(REPLACE(UPPER(TRIM(employee_code)), '-', ''), ' ', ''), '_', '') = ?
+           )
+         LIMIT 5`
+      )
+      .bind(
+        PalletTrackDbService.SETUP_GUARD_ID,
+        cleanExcludeId,
+        cleanExcludeId,
+        normalizedCode,
+        compactCode
+      )
+      .all<{
+        id: string;
+        role: string;
+        business_id: string | null;
+        employee_code: string;
+      }>();
+
+    const matchingUsers = matchingUsersRes.results || [];
+    if (matchingUsers.length > 0) {
+      let belongsToCurrentBusiness = false;
+      let belongsToOtherBusiness = false;
+
+      for (const matched of matchingUsers) {
+        if (this.normalizeRole(matched.role) === 'super_admin') {
+          return {
+            available: false,
+            normalizedCode,
+            conflictScope: 'protected',
+            message: `Flagged: Employee ID "${normalizedCode}" is reserved for a Super Admin account and is not allowed.`,
+          };
+        }
+
+        const membershipsRes = await this.db
+          .prepare('SELECT DISTINCT business_id FROM business_memberships WHERE user_id = ?')
+          .bind(matched.id)
+          .all<{ business_id: string }>();
+
+        const memberBizIds = (membershipsRes.results || []).map((m) => m.business_id);
+        if (memberBizIds.length === 0 && matched.business_id) {
+          memberBizIds.push(matched.business_id);
+        }
+
+        if (memberBizIds.some((id) => id !== bizId) || memberBizIds.length === 0) {
+          belongsToOtherBusiness = true;
+        }
+        if (memberBizIds.includes(bizId)) {
+          belongsToCurrentBusiness = true;
+        }
+      }
+
+      if (belongsToOtherBusiness) {
+        return {
+          available: false,
+          normalizedCode,
+          conflictScope: 'other_business',
+          message: `Flagged: Employee ID "${normalizedCode}" already exists in another business and is not allowed.`,
+        };
+      }
+
+      if (belongsToCurrentBusiness) {
+        return {
+          available: false,
+          normalizedCode,
+          conflictScope: 'current_business',
+          message: `Employee ID "${normalizedCode}" already exists in this business.`,
+        };
+      }
+
+      return {
+        available: false,
+        normalizedCode,
+        conflictScope: 'other_business',
+        message: `Flagged: Employee ID "${normalizedCode}" already exists in another business and is not allowed.`,
+      };
+    }
+
+    const allocatedRow = await this.db
+      .prepare(
+        `SELECT employee_code, user_id
+         FROM allocated_employee_ids
+         WHERE UPPER(TRIM(employee_code)) = ?
+            OR REPLACE(REPLACE(REPLACE(UPPER(TRIM(employee_code)), '-', ''), ' ', ''), '_', '') = ?
+         LIMIT 1`
+      )
+      .bind(normalizedCode, compactCode)
+      .first<{ employee_code: string; user_id: string | null }>();
+
+    if (allocatedRow && (!cleanExcludeId || allocatedRow.user_id !== cleanExcludeId)) {
+      return {
+        available: false,
+        normalizedCode,
+        conflictScope: 'reserved',
+        message: `Flagged: Employee ID "${normalizedCode}" was previously assigned to another employee or business and cannot be reused.`,
+      };
+    }
+
+    return {
+      available: true,
+      normalizedCode,
+    };
+  }
+
+  /**
+   * Atomically claim a manually supplied Employee ID in `allocated_employee_ids`
+   * and advance the sequential counter if the code follows `EMP-NNN`.
+   */
+  private async reserveManualEmployeeId(
+    rawCode: string,
+    bizId: string,
+    userId: string,
+    excludeUserId?: string
+  ): Promise<{ code: string; insertedAllocation: boolean }> {
+    const availability = await this.checkEmployeeIdAvailability(rawCode, bizId, excludeUserId);
+    if (!availability.available) {
+      const err: any = new Error(
+        availability.message || `Employee ID "${availability.normalizedCode}" is not allowed.`
+      );
+      err.status =
+        availability.conflictScope === 'invalid_format' || availability.conflictScope === 'empty'
+          ? 400
+          : 409;
+      err.code =
+        availability.conflictScope === 'other_business'
+          ? 'EMPLOYEE_ID_EXISTS_IN_OTHER_BUSINESS'
+          : availability.conflictScope === 'current_business'
+          ? 'EMPLOYEE_ID_ALREADY_EXISTS'
+          : availability.conflictScope === 'reserved' || availability.conflictScope === 'protected'
+          ? 'EMPLOYEE_ID_RESERVED'
+          : 'INVALID_EMPLOYEE_ID';
+      throw err;
+    }
+
+    const code = availability.normalizedCode;
+    const now = new Date().toISOString();
+    const seqNum = PalletTrackDbService.extractEmployeeSequenceNumber(code);
+
+    await this.db
+      .prepare(
+        'INSERT OR IGNORE INTO employee_id_sequence (id, last_allocated_number, updated_at) VALUES (1, 0, ?)'
+      )
+      .bind(now)
+      .run();
+
+    let insertedAllocation = false;
+    if (excludeUserId) {
+      const ownedAllocation = await this.db
+        .prepare('SELECT employee_code, user_id FROM allocated_employee_ids WHERE employee_code = ? LIMIT 1')
+        .bind(code)
+        .first<{ employee_code: string; user_id: string | null }>();
+      if (ownedAllocation && ownedAllocation.user_id === excludeUserId) {
+        // Already permanently reserved for this exact user (e.g., reverting an earlier rename)
+        insertedAllocation = false;
+      } else {
+        try {
+          await this.db
+            .prepare(
+              'INSERT INTO allocated_employee_ids (employee_code, sequence_number, user_id, allocated_at) VALUES (?, ?, ?, ?)'
+            )
+            .bind(code, seqNum, userId, now)
+            .run();
+          insertedAllocation = true;
+        } catch (err: any) {
+          const msg = String(err?.message || '');
+          if (/UNIQUE|PRIMARY KEY|constraint/i.test(msg)) {
+            const conflictErr: any = new Error(
+              `Flagged: Employee ID "${code}" is already registered in another business or account and is not allowed.`
+            );
+            conflictErr.status = 409;
+            conflictErr.code = 'EMPLOYEE_ID_EXISTS_IN_OTHER_BUSINESS';
+            throw conflictErr;
+          }
+          throw err;
+        }
+      }
+    } else {
+      try {
+        await this.db
+          .prepare(
+            'INSERT INTO allocated_employee_ids (employee_code, sequence_number, user_id, allocated_at) VALUES (?, ?, ?, ?)'
+          )
+          .bind(code, seqNum, userId, now)
+          .run();
+        insertedAllocation = true;
+      } catch (err: any) {
+        const msg = String(err?.message || '');
+        if (/UNIQUE|PRIMARY KEY|constraint/i.test(msg)) {
+          const conflictErr: any = new Error(
+            `Flagged: Employee ID "${code}" is already registered in another business or account and is not allowed.`
+          );
+          conflictErr.status = 409;
+          conflictErr.code = 'EMPLOYEE_ID_EXISTS_IN_OTHER_BUSINESS';
+          throw conflictErr;
+        }
+        throw err;
+      }
+    }
+
+    if (seqNum !== null) {
+      await this.db
+        .prepare(
+          'UPDATE employee_id_sequence SET last_allocated_number = ?, updated_at = ? WHERE id = 1 AND last_allocated_number < ?'
+        )
+        .bind(seqNum, now, seqNum)
+        .run();
+    }
+
+    return { code, insertedAllocation };
+  }
+
+  /**
    * Audit existing users across all businesses for duplicate Employee IDs,
    * safely resolve any duplicates by assigning the next sequential EMP-XXX ID
    * without breaking accounts/PINs/memberships, seed the monotonic sequence and never-reuse ledger,
@@ -5729,9 +6048,11 @@ export class PalletTrackDbService {
     const createdBy = `${actor.employeeName} (${actor.employeeCode})`;
     const assignedBusinessId = role === 'super_admin' ? null : bizId;
 
-    // Atomically allocate the next globally unique sequential Employee ID (EMP-001, EMP-002, ...)
-    // Employee IDs are never manually supplied during normal employee creation
-    const code = await this.allocateNextEmployeeId(userId);
+    const manualCodeRaw = (input.employeeCode || '').trim();
+    const isManualAssignment = manualCodeRaw.length > 0;
+    const code = isManualAssignment
+      ? (await this.reserveManualEmployeeId(manualCodeRaw, bizId, userId)).code
+      : await this.allocateNextEmployeeId(userId);
 
     const mustChangePinFlag = pin === '0000' ? 1 : 0;
 
@@ -5759,7 +6080,27 @@ export class PalletTrackDbService {
       );
     }
 
-    await this.db.batch(stmts);
+    try {
+      await this.db.batch(stmts);
+    } catch (err: any) {
+      if (isManualAssignment) {
+        await this.db
+          .prepare('DELETE FROM allocated_employee_ids WHERE employee_code = ? AND user_id = ?')
+          .bind(code, userId)
+          .run()
+          .catch(() => {});
+      }
+      const msg = String(err?.message || '');
+      if (/UNIQUE|constraint/i.test(msg)) {
+        const conflictErr: any = new Error(
+          `Flagged: Employee ID "${code}" already exists in another business or account and is not allowed.`
+        );
+        conflictErr.status = 409;
+        conflictErr.code = 'EMPLOYEE_ID_EXISTS_IN_OTHER_BUSINESS';
+        throw conflictErr;
+      }
+      throw err;
+    }
 
     return {
       id: userId,
@@ -5878,69 +6219,114 @@ export class PalletTrackDbService {
       }
     }
 
-    // Employee IDs are globally immutable across the platform (never reassigned or reused)
-    const newCode = existing.employee_code;
-    if (
-      updates.employeeCode !== undefined &&
-      updates.employeeCode.trim().toUpperCase() !== (existing.employee_code || '').trim().toUpperCase()
-    ) {
-      const err: any = new Error(
-        'Employee IDs are automatically allocated and permanently assigned. They cannot be manually edited.'
-      );
-      err.status = 400;
-      throw err;
+    const otherMembershipsRes =
+      targetGlobalRole === 'super_admin'
+        ? { count: 0 }
+        : await this.db
+            .prepare('SELECT COUNT(*) as count FROM business_memberships WHERE user_id = ? AND business_id != ?')
+            .bind(userId, bizId)
+            .first<{ count: number }>();
+    const belongsToOtherBusinesses = Number(otherMembershipsRes?.count || 0) > 0;
+
+    // Allow manual Employee ID updates only when globally unique across all businesses & never-reuse ledger
+    let newCode = existing.employee_code;
+    let newlyReservedCode: string | null = null;
+    if (updates.employeeCode !== undefined) {
+      const requestedCode = updates.employeeCode.trim().toUpperCase();
+      const currentCode = (existing.employee_code || '').trim().toUpperCase();
+      if (requestedCode !== currentCode) {
+        if (targetGlobalRole === 'super_admin') {
+          const err: any = new Error(
+            'The Super Admin Employee ID (SUPER-01) is system-reserved and cannot be modified.'
+          );
+          err.status = 403;
+          err.code = 'EMPLOYEE_ID_RESERVED';
+          throw err;
+        }
+        if (belongsToOtherBusinesses && actor.globalRole !== 'super_admin') {
+          const err: any = new Error(
+            'Cannot change Employee ID because this account also belongs to another business.'
+          );
+          err.status = 403;
+          err.code = 'FORBIDDEN';
+          throw err;
+        }
+        const reservation = await this.reserveManualEmployeeId(
+          updates.employeeCode,
+          bizId,
+          userId,
+          userId
+        );
+        newlyReservedCode = reservation.insertedAllocation ? reservation.code : null;
+        newCode = reservation.code;
+      }
     }
 
     const now = new Date().toISOString();
     const newName = updates.employeeName !== undefined ? updates.employeeName.trim() : existing.employee_name;
     const newActiveInt = updates.active !== undefined ? (updates.active ? 1 : 0) : (membership ? membership.active : existing.active);
 
-    if (targetGlobalRole === 'super_admin') {
-      await this.db
-        .prepare(
-          'UPDATE users SET employee_name = ?, employee_code = ?, role = ?, active = ?, updated_at = ? WHERE id = ?'
-        )
-        .bind(newName, newCode, requestedRole, newActiveInt, now, userId)
-        .run();
-      if (newActiveInt === 0) {
-        await this.db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(userId).run();
-      }
-    } else {
-      const memberRole = this.normalizeMemberRole(requestedRole);
-      const otherMembershipsRes = await this.db
-        .prepare('SELECT COUNT(*) as count FROM business_memberships WHERE user_id = ? AND business_id != ?')
-        .bind(userId, bizId)
-        .first<{ count: number }>();
-      const belongsToOtherBusinesses = Number(otherMembershipsRes?.count || 0) > 0;
-
-      await this.db
-        .prepare(
-          'UPDATE business_memberships SET role = ?, active = ?, updated_at = ? WHERE business_id = ? AND user_id = ?'
-        )
-        .bind(memberRole, newActiveInt, now, bizId, userId)
-        .run();
-
-      // Update user profile fields; only toggle global users.active if this is their sole business
-      if (belongsToOtherBusinesses) {
-        await this.db
-          .prepare('UPDATE users SET employee_name = ?, employee_code = ?, updated_at = ? WHERE id = ?')
-          .bind(newName, newCode, now, userId)
-          .run();
-      } else {
+    try {
+      if (targetGlobalRole === 'super_admin') {
         await this.db
           .prepare(
             'UPDATE users SET employee_name = ?, employee_code = ?, role = ?, active = ?, updated_at = ? WHERE id = ?'
           )
-          .bind(newName, newCode, memberRole, newActiveInt, now, userId)
+          .bind(newName, newCode, requestedRole, newActiveInt, now, userId)
           .run();
-      }
+        if (newActiveInt === 0) {
+          await this.db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(userId).run();
+        }
+      } else {
+        const memberRole = this.normalizeMemberRole(requestedRole);
 
-      if (newActiveInt === 0) {
         await this.db
-          .prepare('DELETE FROM sessions WHERE user_id = ? AND active_business_id = ?')
-          .bind(userId, bizId)
+          .prepare(
+            'UPDATE business_memberships SET role = ?, active = ?, updated_at = ? WHERE business_id = ? AND user_id = ?'
+          )
+          .bind(memberRole, newActiveInt, now, bizId, userId)
           .run();
+
+        // Update user profile fields; only toggle global users.active if this is their sole business
+        if (belongsToOtherBusinesses) {
+          await this.db
+            .prepare('UPDATE users SET employee_name = ?, employee_code = ?, updated_at = ? WHERE id = ?')
+            .bind(newName, newCode, now, userId)
+            .run();
+        } else {
+          await this.db
+            .prepare(
+              'UPDATE users SET employee_name = ?, employee_code = ?, role = ?, active = ?, updated_at = ? WHERE id = ?'
+            )
+            .bind(newName, newCode, memberRole, newActiveInt, now, userId)
+            .run();
+        }
+
+        if (newActiveInt === 0) {
+          await this.db
+            .prepare('DELETE FROM sessions WHERE user_id = ? AND active_business_id = ?')
+            .bind(userId, bizId)
+            .run();
+        }
       }
+    } catch (err: any) {
+      if (newlyReservedCode) {
+        await this.db
+          .prepare('DELETE FROM allocated_employee_ids WHERE employee_code = ? AND user_id = ?')
+          .bind(newlyReservedCode, userId)
+          .run()
+          .catch(() => {});
+      }
+      const msg = String(err?.message || '');
+      if (/UNIQUE|constraint/i.test(msg)) {
+        const conflictErr: any = new Error(
+          `Flagged: Employee ID "${newCode}" already exists in another business or account and is not allowed.`
+        );
+        conflictErr.status = 409;
+        conflictErr.code = 'EMPLOYEE_ID_EXISTS_IN_OTHER_BUSINESS';
+        throw conflictErr;
+      }
+      throw err;
     }
 
     return {

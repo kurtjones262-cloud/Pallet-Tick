@@ -646,6 +646,27 @@ export async function handlePalletTrackApiRequest(
         }
       }
 
+      // GET /api/users/check-employee-id?code=...&excludeUserId=...
+      // Allowed for Admin, Business Owner, and Super Admin
+      if (path === '/api/users/check-employee-id' && method === 'GET') {
+        if (!isAdminRole(currentUser.role)) {
+          return errorResponse(
+            'Forbidden: Business Owner or Administrator privileges required to validate Employee IDs.',
+            403,
+            'FORBIDDEN'
+          );
+        }
+        const codeParam = url.searchParams.get('code') || '';
+        const excludeUserId = url.searchParams.get('excludeUserId') || undefined;
+        try {
+          const result = await service.checkEmployeeIdAvailability(codeParam, businessId, excludeUserId);
+          return jsonResponse(result);
+        } catch (err: any) {
+          const { status, code } = resolveErrorStatus(err, 400);
+          return errorResponse(err?.message || 'Failed to check Employee ID availability', status, code);
+        }
+      }
+
       const userMatch = path.match(/^\/api\/users\/([^/]+)(.*)$/);
       if (userMatch) {
         const targetUserId = decodeURIComponent(userMatch[1]);

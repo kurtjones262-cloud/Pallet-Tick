@@ -25,6 +25,7 @@ import {
   Eye,
   EyeOff,
   UserX,
+  Hash,
 } from 'lucide-react';
 import {
   apiGetUsers,
@@ -89,6 +90,7 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
   const [unlockingUserId, setUnlockingUserId] = useState<string | null>(null);
   const [togglingActiveUserId, setTogglingActiveUserId] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
+  const [lastCreatedCode, setLastCreatedCode] = useState<string | null>(null);
 
   // Sub-modal states
   const [isAddUserOpen, setIsAddUserOpen] = useState(false);
@@ -100,7 +102,6 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
 
   // Form states for Add / Edit
   const [formName, setFormName] = useState('');
-  const [formCode, setFormCode] = useState('');
   const [formRole, setFormRole] = useState<UserRole>('employee');
   const [formPin, setFormPin] = useState('');
   const [showFormPin, setShowFormPin] = useState(false);
@@ -114,7 +115,6 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
   // Invite form state
   const [inviteRole, setInviteRole] = useState<BusinessMemberRole>('employee');
   const [inviteNameHint, setInviteNameHint] = useState('');
-  const [inviteCodeHint, setInviteCodeHint] = useState('');
   const [isCreatingInvite, setIsCreatingInvite] = useState(false);
 
   const isCurrentUserSuperAdmin =
@@ -190,26 +190,26 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
 
   const handleOpenAdd = () => {
     setFormName('');
-    setFormCode(`EMP-${Math.floor(100 + Math.random() * 900)}`);
     setFormRole('employee');
     setFormPin('');
     setShowFormPin(false);
     setFormActive(true);
     setErrorMessage(null);
     setSuccessMessage(null);
+    setLastCreatedCode(null);
     setIsAddUserOpen(true);
   };
 
   const handleOpenEdit = (user: UserAccount) => {
     setEditingUser(user);
     setFormName(user.employeeName);
-    setFormCode(user.employeeCode);
     setFormRole(user.role === 'operator' ? 'employee' : user.role);
     setFormPin('');
     setShowFormPin(false);
     setFormActive(user.active);
     setErrorMessage(null);
     setSuccessMessage(null);
+    setLastCreatedCode(null);
   };
 
   const handleOpenResetPin = (user: UserAccount) => {
@@ -288,21 +288,22 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
     e.preventDefault();
     setFormSubmitting(true);
     setErrorMessage(null);
+    setLastCreatedCode(null);
 
     try {
       if (!/^\d{4}$/.test(formPin.trim())) {
         throw new Error('PIN must be exactly 4 numeric digits');
       }
 
-      await apiCreateUser({
+      const created = await apiCreateUser({
         employeeName: formName.trim(),
-        employeeCode: formCode.trim().toUpperCase(),
         role: formRole,
         pin: formPin.trim(),
       });
 
+      setLastCreatedCode(created.employeeCode);
       setSuccessMessage(
-        `Account ${formName} (${formCode.toUpperCase()}) created with role ${formRole.replace('_', ' ').toUpperCase()}.`
+        `Account ${created.employeeName} created with auto-assigned Employee ID ${created.employeeCode} (${created.role.replace('_', ' ').toUpperCase()}).`
       );
       setIsAddUserOpen(false);
       await loadData();
@@ -319,6 +320,7 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
 
     setFormSubmitting(true);
     setErrorMessage(null);
+    setLastCreatedCode(null);
 
     try {
       const optionalPin = formPin.trim();
@@ -328,7 +330,6 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
 
       await apiUpdateUser(editingUser.id, {
         employeeName: formName.trim(),
-        employeeCode: formCode.trim().toUpperCase(),
         role: formRole,
         active: formActive,
       });
@@ -339,8 +340,8 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
 
       setSuccessMessage(
         optionalPin
-          ? `Updated ${formName} and set a new 4-digit PIN (lockouts cleared).`
-          : `Updated account ${formName}.`
+          ? `Updated ${formName} (${editingUser.employeeCode}) and set a new 4-digit PIN (lockouts cleared).`
+          : `Updated account ${formName} (${editingUser.employeeCode}).`
       );
       setEditingUser(null);
       await loadData();
@@ -400,14 +401,13 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
     setIsCreatingInvite(true);
     setErrorMessage(null);
     setSuccessMessage(null);
+    setLastCreatedCode(null);
     try {
       const created = await apiCreateBusinessInvite({
         role: inviteRole,
         employeeNameHint: inviteNameHint.trim() || undefined,
-        employeeCodeHint: inviteCodeHint.trim().toUpperCase() || undefined,
       });
       setInviteNameHint('');
-      setInviteCodeHint('');
       setSuccessMessage(
         `Invite code ${created.inviteCode} created for ${created.role.replace('_', ' ').toUpperCase()}.`
       );
@@ -563,9 +563,30 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
           </div>
         )}
         {successMessage && (
-          <div className="mx-4 sm:mx-5 mt-3 p-3 rounded-xl bg-[#00D979]/15 border border-[#00D979]/40 text-emerald-200 text-xs flex items-center gap-2">
-            <CheckCircle2 className="w-4 h-4 shrink-0 text-[#00D979]" />
-            <span>{successMessage}</span>
+          <div className="mx-4 sm:mx-5 mt-3 p-3 rounded-xl bg-[#00D979]/15 border border-[#00D979]/40 text-emerald-200 text-xs flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <CheckCircle2 className="w-4 h-4 shrink-0 text-[#00D979]" />
+              <span>{successMessage}</span>
+            </div>
+            {lastCreatedCode && (
+              <button
+                type="button"
+                onClick={() => handleCopyInviteCode(lastCreatedCode)}
+                className="px-2.5 py-1 rounded-lg bg-[#00D979]/20 hover:bg-[#00D979]/30 border border-[#00D979]/50 text-[#00D979] font-mono font-bold text-[11px] inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+              >
+                {copiedCode === lastCreatedCode ? (
+                  <>
+                    <Check className="w-3.5 h-3.5" />
+                    <span>Copied {lastCreatedCode}</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Copy ID ({lastCreatedCode})</span>
+                  </>
+                )}
+              </button>
+            )}
           </div>
         )}
 
@@ -884,11 +905,13 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
                 <span>Generate Employee Invite Code</span>
               </div>
               <p className="text-[11px] text-[#9E97B8]">
-                Share an invite code so a new or existing SlipTrack user can join{' '}
-                <strong className="text-white">{activeBusinessLabel}</strong> with their own individual account.
+                Share an invite code so a new or existing PartTrack user can join{' '}
+                <strong className="text-white">{activeBusinessLabel}</strong>. New accounts
+                automatically receive the next sequential Employee ID; existing accounts retain
+                their current Employee ID.
               </p>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <div>
                   <label className="block text-[10px] font-mono uppercase text-[#9E97B8] mb-1">
                     Assigned Role
@@ -915,18 +938,6 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
                     onChange={(e) => setInviteNameHint(e.target.value)}
                     placeholder="e.g. Sam Lee"
                     className="w-full h-9 px-3 rounded-xl bg-[var(--pt-card)] border border-[var(--pt-border)] text-white text-xs focus:outline-none focus:border-[var(--pt-accent)]"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[10px] font-mono uppercase text-[#9E97B8] mb-1">
-                    Suggested ID (Optional)
-                  </label>
-                  <input
-                    type="text"
-                    value={inviteCodeHint}
-                    onChange={(e) => setInviteCodeHint(e.target.value.toUpperCase())}
-                    placeholder="e.g. EMP-210"
-                    className="w-full h-9 px-3 rounded-xl bg-[var(--pt-card)] border border-[var(--pt-border)] text-white font-mono uppercase text-xs focus:outline-none focus:border-[var(--pt-accent)]"
                   />
                 </div>
               </div>
@@ -1082,16 +1093,19 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
 
                 <div>
                   <label className="block text-[11px] font-mono uppercase text-[#9E97B8] mb-1">
-                    Unique Employee Identifier
+                    Employee ID
                   </label>
-                  <input
-                    type="text"
-                    required
-                    value={formCode}
-                    onChange={(e) => setFormCode(e.target.value.toUpperCase())}
-                    placeholder="e.g. EMP-105 or SUP-02"
-                    className="w-full px-3 py-2 bg-[var(--pt-bg)] border border-[var(--pt-border)] rounded-xl text-white font-mono text-xs uppercase focus:outline-none focus:border-[var(--pt-accent)]"
-                  />
+                  <div className="px-3 py-2.5 bg-[var(--pt-bg)]/70 border border-[var(--pt-border)] rounded-xl flex items-start gap-2.5">
+                    <Hash className="w-4 h-4 text-[#00D979] shrink-0 mt-0.5" />
+                    <div className="space-y-0.5">
+                      <div className="text-xs font-mono font-semibold text-white">
+                        Auto-assigned sequentially (EMP-001, EMP-002, ...)
+                      </div>
+                      <div className="text-[10px] text-[#9E97B8]">
+                        Globally unique across PartTrack · Permanently allocated &amp; never reused
+                      </div>
+                    </div>
+                  </div>
                 </div>
 
                 <div>
@@ -1198,15 +1212,33 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
 
                 <div>
                   <label className="block text-[11px] font-mono uppercase text-[#9E97B8] mb-1">
-                    Employee Identifier
+                    Employee ID (Permanently Assigned)
                   </label>
-                  <input
-                    type="text"
-                    required
-                    value={formCode}
-                    onChange={(e) => setFormCode(e.target.value.toUpperCase())}
-                    className="w-full px-3 py-2 bg-[var(--pt-bg)] border border-[var(--pt-border)] rounded-xl text-white font-mono text-xs uppercase focus:outline-none focus:border-[var(--pt-accent)]"
-                  />
+                  <div className="px-3 py-2 bg-[var(--pt-bg)]/70 border border-[var(--pt-border)] rounded-xl flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Hash className="w-3.5 h-3.5 text-[#00D979]" />
+                      <span className="font-mono font-bold text-xs text-white tracking-wider">
+                        {editingUser.employeeCode}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyInviteCode(editingUser.employeeCode)}
+                      className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[#9E97B8] hover:text-white font-mono text-[10px] inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      {copiedCode === editingUser.employeeCode ? (
+                        <>
+                          <Check className="w-3 h-3 text-[#00D979]" />
+                          <span className="text-[#00D979]">Copied</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3 h-3" />
+                          <span>Copy</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
                 </div>
 
                 <div>

@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS businesses (
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
   employee_name TEXT NOT NULL,
-  employee_code TEXT,
+  employee_code TEXT UNIQUE,
   pin_hash TEXT,
   pin_salt TEXT,
   role TEXT NOT NULL DEFAULT 'employee' CHECK (role IN ('super_admin', 'business_owner', 'admin', 'supervisor', 'employee', 'operator')),
@@ -37,6 +37,20 @@ CREATE TABLE IF NOT EXISTS users (
   created_by TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
+);
+
+-- 1A. Global Employee ID Monotonic Sequence & Never-Reuse Ledger
+CREATE TABLE IF NOT EXISTS employee_id_sequence (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  last_allocated_number INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS allocated_employee_ids (
+  employee_code TEXT PRIMARY KEY,
+  sequence_number INTEGER,
+  user_id TEXT,
+  allocated_at TEXT NOT NULL
 );
 
 -- 1B. Business Memberships Table (Per-Business Roles & Isolation)
@@ -244,7 +258,7 @@ CREATE INDEX IF NOT EXISTS idx_memberships_user ON business_memberships(user_id,
 CREATE INDEX IF NOT EXISTS idx_invites_business ON business_invites(business_id, status);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_invites_code ON business_invites(code);
 CREATE INDEX IF NOT EXISTS idx_users_active ON users(active);
-CREATE INDEX IF NOT EXISTS idx_users_employee_code ON users(employee_code);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_employee_code ON users(UPPER(TRIM(employee_code))) WHERE employee_code IS NOT NULL AND TRIM(employee_code) != '';
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_business ON sessions(active_business_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);

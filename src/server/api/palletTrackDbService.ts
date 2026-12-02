@@ -2912,6 +2912,8 @@ export class PalletTrackDbService {
             (SELECT COUNT(*) FROM (SELECT id, business_id, user_id, role, active FROM business_memberships LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT id, business_id, code, role, status FROM business_invites LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT id, employee_code, role, active, business_id FROM users LIMIT 1)) +
+            (SELECT COUNT(*) FROM (SELECT id, last_allocated_number FROM employee_id_sequence LIMIT 1)) +
+            (SELECT COUNT(*) FROM (SELECT employee_code, sequence_number FROM allocated_employee_ids LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT id, active_business_id, pending_account_bindings_json FROM sessions LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT id, business_id, revision, manually_edited, original_ocr_values, last_edited_by, last_edited_at, version, last_scanned_by_id, last_scanned_by_name FROM delivery_parts LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT id, business_id, version, needs_review, review_reason FROM deliveries LIMIT 1)) +
@@ -2951,7 +2953,7 @@ export class PalletTrackDbService {
         `CREATE TABLE IF NOT EXISTS users (
           id TEXT PRIMARY KEY,
           employee_name TEXT NOT NULL,
-          employee_code TEXT,
+          employee_code TEXT UNIQUE,
           pin_hash TEXT,
           pin_salt TEXT,
           role TEXT NOT NULL DEFAULT 'employee',
@@ -2963,6 +2965,17 @@ export class PalletTrackDbService {
           created_by TEXT,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL
+        )`,
+        `CREATE TABLE IF NOT EXISTS employee_id_sequence (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          last_allocated_number INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL
+        )`,
+        `CREATE TABLE IF NOT EXISTS allocated_employee_ids (
+          employee_code TEXT PRIMARY KEY,
+          sequence_number INTEGER,
+          user_id TEXT,
+          allocated_at TEXT NOT NULL
         )`,
         `CREATE TABLE IF NOT EXISTS business_memberships (
           id TEXT PRIMARY KEY,
@@ -3230,7 +3243,6 @@ export class PalletTrackDbService {
         'CREATE INDEX IF NOT EXISTS idx_memberships_user ON business_memberships(user_id, active)',
         'CREATE INDEX IF NOT EXISTS idx_invites_business ON business_invites(business_id, status)',
         'CREATE INDEX IF NOT EXISTS idx_users_active ON users(active)',
-        'CREATE INDEX IF NOT EXISTS idx_users_employee_code ON users(employee_code)',
         'CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)',
         'CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at)',
         'CREATE INDEX IF NOT EXISTS idx_deliveries_business ON deliveries(business_id, created_at DESC)',
@@ -3270,8 +3282,9 @@ export class PalletTrackDbService {
       }
     }
 
-    // Ensure legacy global UNIQUE constraints/indexes on users.employee_code are migrated to per-business uniqueness
-    await this.migrateUsersPerBusinessEmployeeCode();
+    // Ensure global sequential Employee ID allocator exists, audit & safely resolve any legacy duplicates,
+    // and enforce global uniqueness at the database level
+    await this.ensureGlobalEmployeeIdAllocatorAndAudit();
 
     // Non-destructively migrate any legacy single-tenant data into the default business
     await this.migrateLegacyDataToDefaultBusiness();
@@ -3280,164 +3293,316 @@ export class PalletTrackDbService {
   }
 
   /**
-   * Non-destructively relax any legacy global UNIQUE constraint/index on users.employee_code
-   * so different businesses can have employees with identical Employee IDs while uniqueness
-   * is strictly enforced within each business.
+   * Format a sequential integer as EMP-001, EMP-002, ..., EMP-999, EMP-1000, ...
    */
-  private async migrateUsersPerBusinessEmployeeCode(): Promise<void> {
+  public static formatSequentialEmployeeId(sequenceNumber: number): string {
+    const safeNum = Math.max(1, Math.floor(sequenceNumber));
+    return `EMP-${String(safeNum).padStart(3, '0')}`;
+  }
+
+  /**
+   * Extract numeric suffix from EMP-NNN / EMP-NN identifiers so sequence stays ahead of existing records.
+   */
+  private static extractEmployeeSequenceNumber(code: string | null | undefined): number | null {
+    const clean = (code || '').trim().toUpperCase();
+    const match = /^EMP-(\d+)$/.exec(clean);
+    if (!match) return null;
+    const parsed = parseInt(match[1], 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+
+  /**
+   * Atomically allocate the next globally unique sequential Employee ID (EMP-001, EMP-002, ...)
+   * across ALL businesses on the platform.
+   *
+   * Guarantees:
+   * - Uses atomic SQLite/D1 `UPDATE ... RETURNING` on `employee_id_sequence` to handle concurrent creation safely.
+   * - Permanently records every allocated ID in `allocated_employee_ids` so IDs are NEVER reused even after deletion.
+   * - Double-checks `users` across the entire platform before returning.
+   */
+  async allocateNextEmployeeId(userId?: string | null): Promise<string> {
+    const now = new Date().toISOString();
+
+    await this.db
+      .prepare(
+        'INSERT OR IGNORE INTO employee_id_sequence (id, last_allocated_number, updated_at) VALUES (1, 0, ?)'
+      )
+      .bind(now)
+      .run();
+
+    for (let attempt = 0; attempt < 50; attempt++) {
+      const seqRow = await this.db
+        .prepare(
+          'UPDATE employee_id_sequence SET last_allocated_number = last_allocated_number + 1, updated_at = ? WHERE id = 1 RETURNING last_allocated_number'
+        )
+        .bind(now)
+        .first<{ last_allocated_number: number }>();
+
+      const nextNum = Number(seqRow?.last_allocated_number || 0);
+      if (!Number.isFinite(nextNum) || nextNum <= 0) {
+        throw new Error('Failed to advance global Employee ID sequence.');
+      }
+
+      const candidate = PalletTrackDbService.formatSequentialEmployeeId(nextNum);
+
+      // Check global users table across all businesses
+      const existingUser = await this.db
+        .prepare(
+          'SELECT id FROM users WHERE UPPER(TRIM(employee_code)) = ? AND id != ? LIMIT 1'
+        )
+        .bind(candidate, PalletTrackDbService.SETUP_GUARD_ID)
+        .first<{ id: string }>();
+
+      if (existingUser) {
+        // Ensure existing user's ID is recorded in ledger and continue to next sequential number
+        await this.db
+          .prepare(
+            'INSERT OR IGNORE INTO allocated_employee_ids (employee_code, sequence_number, user_id, allocated_at) VALUES (?, ?, ?, ?)'
+          )
+          .bind(candidate, nextNum, existingUser.id, now)
+          .run();
+        continue;
+      }
+
+      // Atomically claim the candidate in the permanent never-reuse ledger
+      try {
+        await this.db
+          .prepare(
+            'INSERT INTO allocated_employee_ids (employee_code, sequence_number, user_id, allocated_at) VALUES (?, ?, ?, ?)'
+          )
+          .bind(candidate, nextNum, userId || null, now)
+          .run();
+        return candidate;
+      } catch (err: any) {
+        const msg = String(err?.message || '');
+        if (/UNIQUE|PRIMARY KEY|constraint/i.test(msg)) {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    throw new Error('Unable to allocate a globally unique Employee ID after repeated attempts.');
+  }
+
+  /**
+   * Record an existing or system-provisioned Employee ID in the permanent never-reuse ledger
+   * and advance the global sequence past its numeric value if applicable.
+   */
+  private async recordAllocatedEmployeeId(code: string, userId?: string | null): Promise<void> {
+    const clean = (code || '').trim().toUpperCase();
+    if (!clean) return;
+    const now = new Date().toISOString();
+    const seqNum = PalletTrackDbService.extractEmployeeSequenceNumber(clean);
+
+    await this.db
+      .prepare(
+        'INSERT OR IGNORE INTO employee_id_sequence (id, last_allocated_number, updated_at) VALUES (1, 0, ?)'
+      )
+      .bind(now)
+      .run();
+
+    if (seqNum !== null) {
+      await this.db
+        .prepare(
+          'UPDATE employee_id_sequence SET last_allocated_number = ?, updated_at = ? WHERE id = 1 AND last_allocated_number < ?'
+        )
+        .bind(seqNum, now, seqNum)
+        .run();
+    }
+
+    await this.db
+      .prepare(
+        'INSERT OR IGNORE INTO allocated_employee_ids (employee_code, sequence_number, user_id, allocated_at) VALUES (?, ?, ?, ?)'
+      )
+      .bind(clean, seqNum, userId || null, now)
+      .run();
+  }
+
+  /**
+   * Audit existing users across all businesses for duplicate Employee IDs,
+   * safely resolve any duplicates by assigning the next sequential EMP-XXX ID
+   * without breaking accounts/PINs/memberships, seed the monotonic sequence and never-reuse ledger,
+   * and enforce global uniqueness at the database level.
+   */
+  async ensureGlobalEmployeeIdAllocatorAndAudit(): Promise<{
+    totalUsersAudited: number;
+    duplicatesFound: number;
+    resolutions: Array<{
+      userId: string;
+      employeeName: string;
+      businessId: string | null;
+      previousEmployeeCode: string;
+      newEmployeeCode: string;
+    }>;
+  }> {
+    const now = new Date().toISOString();
+
+    await this.db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS employee_id_sequence (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          last_allocated_number INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL
+        )`
+      )
+      .run();
+
+    await this.db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS allocated_employee_ids (
+          employee_code TEXT PRIMARY KEY,
+          sequence_number INTEGER,
+          user_id TEXT,
+          allocated_at TEXT NOT NULL
+        )`
+      )
+      .run();
+
+    await this.db
+      .prepare(
+        'INSERT OR IGNORE INTO employee_id_sequence (id, last_allocated_number, updated_at) VALUES (1, 0, ?)'
+      )
+      .bind(now)
+      .run();
+
+    const userColsRes = await this.db
+      .prepare('PRAGMA table_info(users)')
+      .all<{ name: string }>();
+    const hasUsersBusinessIdCol = (userColsRes.results || []).some(
+      (c) => c.name === 'business_id'
+    );
+
+    const usersRes = await this.db
+      .prepare(
+        hasUsersBusinessIdCol
+          ? `SELECT id, employee_name, employee_code, role, business_id, created_at
+             FROM users
+             WHERE id != ?
+               AND employee_code IS NOT NULL
+               AND TRIM(employee_code) != ''
+             ORDER BY
+               CASE WHEN role = 'super_admin' THEN 0 WHEN business_id = 'biz_default' THEN 1 ELSE 2 END ASC,
+               created_at ASC,
+               id ASC`
+          : `SELECT id, employee_name, employee_code, role, NULL as business_id, created_at
+             FROM users
+             WHERE id != ?
+               AND employee_code IS NOT NULL
+               AND TRIM(employee_code) != ''
+             ORDER BY
+               CASE WHEN role = 'super_admin' THEN 0 ELSE 1 END ASC,
+               created_at ASC,
+               id ASC`
+      )
+      .bind(PalletTrackDbService.SETUP_GUARD_ID)
+      .all<{
+        id: string;
+        employee_name: string;
+        employee_code: string;
+        role: string;
+        business_id: string | null;
+        created_at: string;
+      }>();
+
+    const allUsers = usersRes.results || [];
+
+    // Seed global sequence to at least the highest existing EMP-N number across all users & ledger
+    const currentSeqRow = await this.db
+      .prepare('SELECT last_allocated_number FROM employee_id_sequence WHERE id = 1')
+      .first<{ last_allocated_number: number }>();
+    const ledgerMaxRow = await this.db
+      .prepare('SELECT MAX(sequence_number) as max_seq FROM allocated_employee_ids')
+      .first<{ max_seq: number | null }>();
+
+    let maxSeq = Math.max(
+      Number(currentSeqRow?.last_allocated_number || 0),
+      Number(ledgerMaxRow?.max_seq || 0)
+    );
+    for (const u of allUsers) {
+      const seqNum = PalletTrackDbService.extractEmployeeSequenceNumber(u.employee_code);
+      if (seqNum !== null && seqNum > maxSeq) {
+        maxSeq = seqNum;
+      }
+    }
+
+    await this.db
+      .prepare(
+        'UPDATE employee_id_sequence SET last_allocated_number = ?, updated_at = ? WHERE id = 1 AND last_allocated_number < ?'
+      )
+      .bind(maxSeq, now, maxSeq)
+      .run();
+
+    // Audit and safely resolve any duplicate Employee IDs across businesses
+    const seenCodes = new Set<string>();
+    const resolutions: Array<{
+      userId: string;
+      employeeName: string;
+      businessId: string | null;
+      previousEmployeeCode: string;
+      newEmployeeCode: string;
+    }> = [];
+
+    for (const u of allUsers) {
+      const normalizedCode = u.employee_code.trim().toUpperCase();
+      if (!seenCodes.has(normalizedCode)) {
+        seenCodes.add(normalizedCode);
+        // Normalize casing/whitespace in-place if needed without changing the actual ID
+        if (u.employee_code !== normalizedCode) {
+          await this.db
+            .prepare('UPDATE users SET employee_code = ?, updated_at = ? WHERE id = ?')
+            .bind(normalizedCode, now, u.id)
+            .run();
+        }
+        await this.recordAllocatedEmployeeId(normalizedCode, u.id);
+      } else {
+        // Duplicate detected across accounts: allocate next sequential EMP-XXX ID safely
+        const nextCode = await this.allocateNextEmployeeId(u.id);
+        seenCodes.add(nextCode);
+        await this.db
+          .prepare('UPDATE users SET employee_code = ?, updated_at = ? WHERE id = ?')
+          .bind(nextCode, now, u.id)
+          .run();
+        resolutions.push({
+          userId: u.id,
+          employeeName: u.employee_name,
+          businessId: u.business_id || null,
+          previousEmployeeCode: normalizedCode,
+          newEmployeeCode: nextCode,
+        });
+        console.info(
+          `[EmployeeID Audit] Resolved duplicate Employee ID "${normalizedCode}" for ${u.employee_name} (${u.id}) -> "${nextCode}"`
+        );
+      }
+    }
+
+    // Enforce global case-insensitive uniqueness directly at the database level
     try {
-      const tblInfo = await this.db
-        .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'")
-        .first<{ sql?: string }>();
       const idxInfo = await this.db
         .prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_users_employee_code'")
         .first<{ sql?: string }>();
-
-      const hasGlobalUniqueCol = Boolean(
-        tblInfo?.sql && /employee_code\s+TEXT\s+UNIQUE/i.test(tblInfo.sql)
+      const hasGlobalUniqueIdx = Boolean(
+        idxInfo?.sql &&
+          /CREATE\s+UNIQUE\s+INDEX/i.test(idxInfo.sql) &&
+          /UPPER\(TRIM\(employee_code\)\)/i.test(idxInfo.sql)
       );
-      const hasUniqueIdx = Boolean(
-        idxInfo?.sql && /CREATE\s+UNIQUE\s+INDEX/i.test(idxInfo.sql)
-      );
-
-      if (hasGlobalUniqueCol) {
-        await this.db.exec('PRAGMA foreign_keys = OFF;');
-        try {
-          await this.db.exec(`
-            CREATE TABLE users_migrated (
-              id TEXT PRIMARY KEY,
-              employee_name TEXT NOT NULL,
-              employee_code TEXT,
-              pin_hash TEXT,
-              pin_salt TEXT,
-              role TEXT NOT NULL DEFAULT 'employee',
-              active INTEGER NOT NULL DEFAULT 1,
-              failed_login_attempts INTEGER NOT NULL DEFAULT 0,
-              locked_until TEXT,
-              last_login_at TEXT,
-              business_id TEXT,
-              created_by TEXT,
-              created_at TEXT NOT NULL,
-              updated_at TEXT NOT NULL
-            );
-            INSERT INTO users_migrated (
-              id, employee_name, employee_code, pin_hash, pin_salt, role, active,
-              failed_login_attempts, locked_until, last_login_at, business_id, created_by, created_at, updated_at
-            )
-            SELECT
-              id, employee_name, employee_code, pin_hash, pin_salt, role, active,
-              COALESCE(failed_login_attempts, 0), locked_until, last_login_at, business_id, created_by, created_at, updated_at
-            FROM users;
-            DROP TABLE users;
-            ALTER TABLE users_migrated RENAME TO users;
-            CREATE INDEX IF NOT EXISTS idx_users_active ON users(active);
-            CREATE INDEX IF NOT EXISTS idx_users_employee_code ON users(employee_code);
-          `);
-        } finally {
-          await this.db.exec('PRAGMA foreign_keys = ON;');
-        }
-      } else if (hasUniqueIdx) {
+      if (!hasGlobalUniqueIdx) {
         await this.db.prepare('DROP INDEX IF EXISTS idx_users_employee_code').run();
         await this.db
-          .prepare('CREATE INDEX IF NOT EXISTS idx_users_employee_code ON users(employee_code)')
+          .prepare(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_employee_code ON users(UPPER(TRIM(employee_code))) WHERE employee_code IS NOT NULL AND TRIM(employee_code) != ''"
+          )
           .run();
       }
     } catch (err) {
-      console.warn('Per-business employee_code migration notice:', err);
-    }
-  }
-
-  /**
-   * Check whether an Employee ID is already used by a Super Admin account.
-   */
-  private async findSuperAdminWithEmployeeCode(
-    code: string,
-    excludeUserId?: string
-  ): Promise<{ id: string } | null> {
-    const cleanCode = (code || '').trim().toUpperCase();
-    if (!cleanCode) return null;
-    if (excludeUserId) {
-      return await this.db
-        .prepare(
-          "SELECT id FROM users WHERE UPPER(TRIM(employee_code)) = ? AND role = 'super_admin' AND id != ? AND id != ?"
-        )
-        .bind(cleanCode, excludeUserId, PalletTrackDbService.SETUP_GUARD_ID)
-        .first<{ id: string }>();
-    }
-    return await this.db
-      .prepare(
-        "SELECT id FROM users WHERE UPPER(TRIM(employee_code)) = ? AND role = 'super_admin' AND id != ?"
-      )
-      .bind(cleanCode, PalletTrackDbService.SETUP_GUARD_ID)
-      .first<{ id: string }>();
-  }
-
-  /**
-   * Enforce per-business Employee ID uniqueness.
-   * Returns an existing user ID if another account in `businessId` already uses `code`.
-   */
-  private async findConflictingEmployeeCodeInBusiness(
-    code: string,
-    businessId: string,
-    excludeUserId?: string
-  ): Promise<{ id: string } | null> {
-    const cleanCode = (code || '').trim().toUpperCase();
-    const cleanBiz = (businessId || '').trim();
-    if (!cleanCode || !cleanBiz) return null;
-
-    if (excludeUserId) {
-      const viaMembership = await this.db
-        .prepare(
-          `SELECT u.id
-           FROM business_memberships bm
-           JOIN users u ON bm.user_id = u.id
-           WHERE bm.business_id = ?
-             AND UPPER(TRIM(u.employee_code)) = ?
-             AND u.id != ?
-             AND u.id != ?
-           LIMIT 1`
-        )
-        .bind(cleanBiz, cleanCode, excludeUserId, PalletTrackDbService.SETUP_GUARD_ID)
-        .first<{ id: string }>();
-      if (viaMembership) return viaMembership;
-
-      return await this.db
-        .prepare(
-          `SELECT id FROM users
-           WHERE business_id = ?
-             AND UPPER(TRIM(employee_code)) = ?
-             AND id != ?
-             AND id != ?
-           LIMIT 1`
-        )
-        .bind(cleanBiz, cleanCode, excludeUserId, PalletTrackDbService.SETUP_GUARD_ID)
-        .first<{ id: string }>();
+      console.warn('Global employee_code unique index enforcement notice:', err);
     }
 
-    const viaMembership = await this.db
-      .prepare(
-        `SELECT u.id
-         FROM business_memberships bm
-         JOIN users u ON bm.user_id = u.id
-         WHERE bm.business_id = ?
-           AND UPPER(TRIM(u.employee_code)) = ?
-           AND u.id != ?
-         LIMIT 1`
-      )
-      .bind(cleanBiz, cleanCode, PalletTrackDbService.SETUP_GUARD_ID)
-      .first<{ id: string }>();
-    if (viaMembership) return viaMembership;
-
-    return await this.db
-      .prepare(
-        `SELECT id FROM users
-         WHERE business_id = ?
-           AND UPPER(TRIM(employee_code)) = ?
-           AND id != ?
-         LIMIT 1`
-      )
-      .bind(cleanBiz, cleanCode, PalletTrackDbService.SETUP_GUARD_ID)
-      .first<{ id: string }>();
+    return {
+      totalUsersAudited: allUsers.length,
+      duplicatesFound: resolutions.length,
+      resolutions,
+    };
   }
 
   /**
@@ -3744,7 +3909,7 @@ export class PalletTrackDbService {
     siteName?: string;
     siteCode?: string;
     ownerName: string;
-    ownerCode: string;
+    ownerCode?: string;
     ownerPin: string;
     userAgent?: string;
     ipAddress?: string;
@@ -3753,27 +3918,14 @@ export class PalletTrackDbService {
 
     const businessName = (input.businessName || '').trim();
     const ownerName = (input.ownerName || '').trim();
-    const ownerCode = (input.ownerCode || '').trim().toUpperCase();
     const ownerPin = (input.ownerPin || '').trim();
 
     if (businessName.length < 2 || businessName.length > 100) {
       throw new Error('Business name must be between 2 and 100 characters.');
     }
     if (!ownerName) throw new Error('Business owner full name is required.');
-    if (!ownerCode || ownerCode.length < 2 || ownerCode.length > 40) {
-      throw new Error('Owner Employee ID must be between 2 and 40 characters.');
-    }
     if (!/^\d{4}$/.test(ownerPin)) {
-      throw new Error('Owner PIN must be exactly 4 numeric digits.');
-    }
-
-    // Employee IDs must be unique within each business, while Super Admin codes remain globally reserved
-    const existingSuperAdmin = await this.findSuperAdminWithEmployeeCode(ownerCode);
-
-    if (existingSuperAdmin) {
-      throw new Error(
-        `Employee ID "${ownerCode}" is reserved by a platform administrator. Please choose a different Employee ID.`
-      );
+      throw new Error('Owner passcode must be exactly 4 numeric digits.');
     }
 
     const now = new Date().toISOString();
@@ -3781,6 +3933,9 @@ export class PalletTrackDbService {
     const slug = this.slugifyBusinessName(businessName);
     const userId = `usr_owner_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const membershipId = `mem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+    // Atomically allocate the next globally unique sequential Employee ID (EMP-001, EMP-002, ...)
+    const ownerCode = await this.allocateNextEmployeeId(userId);
     const { hash, salt } = await hashPin(ownerPin);
 
     const settings: BusinessSettingsDto = {
@@ -4291,7 +4446,7 @@ export class PalletTrackDbService {
   async acceptBusinessInvite(input: {
     inviteCode: string;
     employeeName?: string;
-    employeeCode: string;
+    employeeCode?: string;
     pin: string;
     existingAccount?: boolean;
     userAgent?: string;
@@ -4300,13 +4455,15 @@ export class PalletTrackDbService {
     await this.ensureSchemaReady();
 
     const cleanCode = (input.inviteCode || '').trim().toUpperCase();
-    const empCode = (input.employeeCode || '').trim().toUpperCase();
+    const requestedEmpCode = (input.employeeCode || '').trim().toUpperCase();
     const empName = (input.employeeName || '').trim();
     const pin = (input.pin || '').trim();
 
     if (!cleanCode) throw new Error('Invite code is required.');
-    if (!empCode) throw new Error('Employee ID is required.');
-    if (!/^\d{4}$/.test(pin)) throw new Error('PIN must be exactly 4 numeric digits.');
+    if (input.existingAccount && !requestedEmpCode) {
+      throw new Error('Your existing Employee ID is required.');
+    }
+    if (!/^\d{4}$/.test(pin)) throw new Error('Passcode must be exactly 4 numeric digits.');
 
     const invite = await this.db
       .prepare(
@@ -4332,73 +4489,51 @@ export class PalletTrackDbService {
     const memberRole = this.normalizeMemberRole(invite.role);
     let userId = '';
     let finalName = empName;
+    let finalEmpCode = '';
     let globalRole: UserRole = memberRole;
     let matchedExistingUser: UserRow | null = null;
 
     if (input.existingAccount) {
-      const candidateRes = await this.db
+      // Multi-business employee: locate their globally unique account and RETAIN their existing Employee ID
+      const existingUser = await this.db
         .prepare('SELECT * FROM users WHERE UPPER(TRIM(employee_code)) = ? AND id != ?')
-        .bind(empCode, PalletTrackDbService.SETUP_GUARD_ID)
-        .all<UserRow>();
-      const candidates = (candidateRes.results || []).filter((u) => Boolean(u.active));
+        .bind(requestedEmpCode, PalletTrackDbService.SETUP_GUARD_ID)
+        .first<UserRow>();
 
-      if (candidates.length === 0) {
-        throw new Error(`No active account found with Employee ID "${empCode}".`);
+      if (!existingUser || !existingUser.active) {
+        throw new Error(`No active account found with Employee ID "${requestedEmpCode}".`);
       }
 
-      const verifiedMatches: UserRow[] = [];
-      for (const candidate of candidates) {
-        if (candidate.locked_until && new Date(candidate.locked_until).getTime() > Date.now()) {
-          continue;
-        }
-        const pinMatches = await verifyPin(pin, candidate.pin_hash || '', candidate.pin_salt || '');
-        if (pinMatches) {
-          verifiedMatches.push(candidate);
-        }
-      }
-
-      if (verifiedMatches.length === 0) {
-        throw new Error('Invalid Employee ID or 4-digit passcode for your existing account.');
-      }
-
-      matchedExistingUser = verifiedMatches[0];
-
-      // Enforce per-business Employee ID uniqueness inside the invited business
-      const bizConflict = await this.findConflictingEmployeeCodeInBusiness(
-        empCode,
-        invite.business_id,
-        matchedExistingUser.id
-      );
-      if (bizConflict) {
+      if (existingUser.locked_until && new Date(existingUser.locked_until).getTime() > Date.now()) {
+        const remainingMinutes = Math.max(
+          1,
+          Math.ceil((new Date(existingUser.locked_until).getTime() - Date.now()) / 60000)
+        );
         throw new Error(
-          `Employee ID "${empCode}" is already assigned to another employee in "${invite.business_name}".`
+          `Account locked due to failed attempts. Please try again in ${remainingMinutes} minute(s) or ask a supervisor or administrator to unlock your account.`
         );
       }
 
-      userId = matchedExistingUser.id;
-      finalName = matchedExistingUser.employee_name;
-      globalRole = this.normalizeRole(matchedExistingUser.role);
+      const pinMatches = await verifyPin(pin, existingUser.pin_hash || '', existingUser.pin_salt || '');
+      if (!pinMatches) {
+        throw new Error('Invalid Employee ID or 4-digit passcode for your existing account.');
+      }
+
+      matchedExistingUser = existingUser;
+      userId = existingUser.id;
+      finalName = existingUser.employee_name;
+      finalEmpCode = existingUser.employee_code;
+      globalRole = this.normalizeRole(existingUser.role);
     } else {
+      // New employee onboarding: automatically allocate the next globally unique sequential Employee ID (EMP-001, EMP-002, ...)
       if (!empName) {
         throw new Error('Full name is required to create your employee account.');
       }
 
-      const superAdminConflict = await this.findSuperAdminWithEmployeeCode(empCode);
-      if (superAdminConflict) {
-        throw new Error(
-          `Employee ID "${empCode}" is reserved. Please choose a different Employee ID.`
-        );
-      }
-
-      const bizConflict = await this.findConflictingEmployeeCodeInBusiness(empCode, invite.business_id);
-      if (bizConflict) {
-        throw new Error(
-          `Employee ID "${empCode}" is already in use in "${invite.business_name}". Please choose a different Employee ID.`
-        );
-      }
-
       const { hash, salt } = await hashPin(pin);
       userId = `usr_${memberRole}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      finalEmpCode = await this.allocateNextEmployeeId(userId);
+
       await this.db
         .prepare(
           `INSERT INTO users (
@@ -4406,7 +4541,7 @@ export class PalletTrackDbService {
             failed_login_attempts, locked_until, last_login_at, business_id, created_by, created_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, ?, 'INVITE', ?, ?)`
         )
-        .bind(userId, empName, empCode, hash, salt, memberRole, now, invite.business_id, now, now)
+        .bind(userId, empName, finalEmpCode, hash, salt, memberRole, now, invite.business_id, now, now)
         .run();
     }
 
@@ -4450,7 +4585,7 @@ export class PalletTrackDbService {
     const user: AuthenticatedUser = {
       id: userId,
       employeeName: finalName,
-      employeeCode: empCode,
+      employeeCode: finalEmpCode,
       role: globalRole === 'super_admin' ? 'super_admin' : memberRole,
       globalRole,
       activeBusinessId: invite.business_id,
@@ -4657,6 +4792,8 @@ export class PalletTrackDbService {
       )
       .bind(userId, name, code, hash, salt, 'super_admin', 1, 0, null, now, 'INITIAL_SETUP', now, now)
       .run();
+
+    await this.recordAllocatedEmployeeId(code, userId);
 
     const businesses = await this.listUserBusinesses(userId, 'super_admin');
     const initialBusiness = businesses[0] || null;
@@ -5310,7 +5447,7 @@ export class PalletTrackDbService {
   async createUser(
     input: {
       employeeName: string;
-      employeeCode: string;
+      employeeCode?: string;
       role: UserRole;
       pin: string;
     },
@@ -5321,17 +5458,15 @@ export class PalletTrackDbService {
     const bizId = this.requireBusinessId(businessId);
 
     const name = (input.employeeName || '').trim();
-    const code = (input.employeeCode || '').trim().toUpperCase();
     const pin = (input.pin || '').trim();
     const role = this.normalizeRole(input.role || 'employee');
 
     if (!name) throw new Error('Employee name is required');
-    if (!code) throw new Error('Employee identifier is required');
     if (!['super_admin', 'business_owner', 'admin', 'supervisor', 'employee'].includes(role)) {
       throw new Error('Invalid role specified.');
     }
     if (!/^\d{4}$/.test(pin)) {
-      throw new Error('PIN must be exactly 4 numeric digits');
+      throw new Error('Passcode must be exactly 4 numeric digits');
     }
 
     if (!this.isAdminOrOwner(actor.role)) {
@@ -5352,35 +5487,15 @@ export class PalletTrackDbService {
       throw err;
     }
 
-    // Enforce per-business Employee ID uniqueness (Super Admin IDs remain globally unique)
-    if (role === 'super_admin') {
-      const existingGlobal = await this.db
-        .prepare('SELECT id FROM users WHERE UPPER(TRIM(employee_code)) = ? AND id != ?')
-        .bind(code, PalletTrackDbService.SETUP_GUARD_ID)
-        .first();
-      if (existingGlobal) {
-        throw new Error(`Employee ID "${code}" is already in use.`);
-      }
-    } else {
-      const superAdminConflict = await this.findSuperAdminWithEmployeeCode(code);
-      if (superAdminConflict) {
-        throw new Error(
-          `Employee ID "${code}" is reserved by a platform administrator. Please choose a different Employee ID.`
-        );
-      }
-      const existingInBiz = await this.findConflictingEmployeeCodeInBusiness(code, bizId);
-      if (existingInBiz) {
-        throw new Error(
-          `An employee with Employee ID "${code}" already exists in this business.`
-        );
-      }
-    }
-
     const { hash, salt } = await hashPin(pin);
     const now = new Date().toISOString();
     const userId = `usr_${role}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const createdBy = `${actor.employeeName} (${actor.employeeCode})`;
     const assignedBusinessId = role === 'super_admin' ? null : bizId;
+
+    // Atomically allocate the next globally unique sequential Employee ID (EMP-001, EMP-002, ...)
+    // Employee IDs are never manually supplied during normal employee creation
+    const code = await this.allocateNextEmployeeId(userId);
 
     const stmts: any[] = [
       this.db
@@ -5525,47 +5640,21 @@ export class PalletTrackDbService {
       }
     }
 
-    if (updates.employeeCode) {
-      const code = updates.employeeCode.trim().toUpperCase();
-      if (targetGlobalRole === 'super_admin' || requestedRole === 'super_admin') {
-        const duplicate = await this.db
-          .prepare('SELECT id FROM users WHERE UPPER(TRIM(employee_code)) = ? AND id != ? AND id != ?')
-          .bind(code, userId, PalletTrackDbService.SETUP_GUARD_ID)
-          .first();
-        if (duplicate) {
-          throw new Error(`Employee ID "${code}" is already in use.`);
-        }
-      } else {
-        const superAdminConflict = await this.findSuperAdminWithEmployeeCode(code, userId);
-        if (superAdminConflict) {
-          throw new Error(`Employee ID "${code}" is reserved by a platform administrator.`);
-        }
-
-        // Check every business this employee belongs to so IDs stay unique within every business
-        const userBizRes = await this.db
-          .prepare('SELECT business_id FROM business_memberships WHERE user_id = ?')
-          .bind(userId)
-          .all<{ business_id: string }>();
-        const targetBusinessIds = new Set<string>([bizId]);
-        for (const row of userBizRes.results || []) {
-          if (row.business_id) targetBusinessIds.add(row.business_id);
-        }
-        for (const checkBizId of targetBusinessIds) {
-          const duplicateInBiz = await this.findConflictingEmployeeCodeInBusiness(
-            code,
-            checkBizId,
-            userId
-          );
-          if (duplicateInBiz) {
-            throw new Error(`Employee ID "${code}" is already in use in this business.`);
-          }
-        }
-      }
+    // Employee IDs are globally immutable across the platform (never reassigned or reused)
+    const newCode = existing.employee_code;
+    if (
+      updates.employeeCode !== undefined &&
+      updates.employeeCode.trim().toUpperCase() !== (existing.employee_code || '').trim().toUpperCase()
+    ) {
+      const err: any = new Error(
+        'Employee IDs are automatically allocated and permanently assigned. They cannot be manually edited.'
+      );
+      err.status = 400;
+      throw err;
     }
 
     const now = new Date().toISOString();
     const newName = updates.employeeName !== undefined ? updates.employeeName.trim() : existing.employee_name;
-    const newCode = updates.employeeCode !== undefined ? updates.employeeCode.trim().toUpperCase() : existing.employee_code;
     const newActiveInt = updates.active !== undefined ? (updates.active ? 1 : 0) : (membership ? membership.active : existing.active);
 
     if (targetGlobalRole === 'super_admin') {

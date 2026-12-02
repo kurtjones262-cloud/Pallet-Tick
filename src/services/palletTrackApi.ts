@@ -662,11 +662,10 @@ export async function apiRegisterBusiness(data: {
   abn?: string;
   siteName?: string;
   siteCode?: string;
-  contactEmail?: string;
   contactPhone?: string;
   address?: string;
   ownerName: string;
-  ownerEmployeeCode: string;
+  ownerEmployeeCode?: string;
   ownerPin: string;
 }): Promise<{
   success: boolean;
@@ -683,10 +682,7 @@ export async function apiRegisterBusiness(data: {
     res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({
-        ...data,
-        ownerCode: data.ownerEmployeeCode,
-      }),
+      body: JSON.stringify(data),
     });
   } catch (err: any) {
     throw new Error(
@@ -842,7 +838,7 @@ export async function apiAcceptBusinessInvite(data: {
   inviteCode: string;
   mode: 'new' | 'existing';
   employeeName?: string;
-  employeeCode: string;
+  employeeCode?: string;
   pin: string;
 }): Promise<{
   success: boolean;
@@ -899,7 +895,7 @@ export async function apiGetUsers(): Promise<UserAccount[]> {
 
 export async function apiCreateUser(data: {
   employeeName: string;
-  employeeCode: string;
+  employeeCode?: string;
   role: UserRole;
   pin: string;
 }): Promise<UserAccount> {

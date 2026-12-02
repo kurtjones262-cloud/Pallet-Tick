@@ -135,6 +135,115 @@ export class NodeSqliteD1Adapter implements D1Database {
     // Apply column additions to any pre-existing tables BEFORE schemaSql runs index creations
     runColumnMigrations();
 
+    // Ensure global sequence & permanent never-reuse ledger exist and resolve any legacy duplicates
+    // BEFORE schemaSql creates the global UNIQUE index on users(UPPER(TRIM(employee_code))).
+    try {
+      const hasUsersTable = this.db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='users'")
+        .get() as { name?: string } | undefined;
+
+      const nowIso = new Date().toISOString();
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS employee_id_sequence (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          last_allocated_number INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS allocated_employee_ids (
+          employee_code TEXT PRIMARY KEY,
+          sequence_number INTEGER,
+          user_id TEXT,
+          allocated_at TEXT NOT NULL
+        );
+      `);
+      this.db
+        .prepare(
+          'INSERT OR IGNORE INTO employee_id_sequence (id, last_allocated_number, updated_at) VALUES (1, 0, ?)'
+        )
+        .run(nowIso);
+
+      if (hasUsersTable?.name) {
+        const allUsers = this.db
+          .prepare(
+            "SELECT id, employee_code, role, business_id, created_at FROM users WHERE employee_code IS NOT NULL AND TRIM(employee_code) != '' ORDER BY CASE WHEN role = 'super_admin' THEN 0 WHEN business_id = 'biz_default' THEN 1 ELSE 2 END ASC, created_at ASC, id ASC"
+          )
+          .all() as Array<{
+          id: string;
+          employee_code: string;
+          role: string;
+          business_id: string | null;
+          created_at: string;
+        }>;
+
+        let maxSeq = 0;
+        const seqRow = this.db
+          .prepare('SELECT last_allocated_number FROM employee_id_sequence WHERE id = 1')
+          .get() as { last_allocated_number?: number } | undefined;
+        maxSeq = Number(seqRow?.last_allocated_number || 0);
+
+        for (const u of allUsers) {
+          const m = /^EMP-(\d+)$/i.exec(String(u.employee_code || '').trim());
+          if (m) {
+            const num = parseInt(m[1], 10);
+            if (Number.isFinite(num) && num > maxSeq) maxSeq = num;
+          }
+        }
+        this.db
+          .prepare(
+            'UPDATE employee_id_sequence SET last_allocated_number = ?, updated_at = ? WHERE id = 1 AND last_allocated_number < ?'
+          )
+          .run(maxSeq, nowIso, maxSeq);
+
+        // Safely resolve any duplicate Employee IDs across businesses while preserving primary accounts
+        const seenCodes = new Set<string>();
+        for (const u of allUsers) {
+          const norm = String(u.employee_code || '').trim().toUpperCase();
+          if (!seenCodes.has(norm)) {
+            seenCodes.add(norm);
+            const m = /^EMP-(\d+)$/i.exec(norm);
+            const seqVal = m ? parseInt(m[1], 10) : null;
+            this.db
+              .prepare(
+                'INSERT OR IGNORE INTO allocated_employee_ids (employee_code, sequence_number, user_id, allocated_at) VALUES (?, ?, ?, ?)'
+              )
+              .run(norm, seqVal, u.id, nowIso);
+          } else {
+            let newCode = '';
+            let newSeq = 0;
+            while (true) {
+              const inc = this.db
+                .prepare(
+                  'UPDATE employee_id_sequence SET last_allocated_number = last_allocated_number + 1, updated_at = ? WHERE id = 1 RETURNING last_allocated_number'
+                )
+                .get(nowIso) as { last_allocated_number: number };
+              newSeq = Number(inc.last_allocated_number);
+              newCode = `EMP-${String(newSeq).padStart(3, '0')}`;
+              if (!seenCodes.has(newCode)) {
+                const existsAllocated = this.db
+                  .prepare('SELECT employee_code FROM allocated_employee_ids WHERE employee_code = ?')
+                  .get(newCode);
+                if (!existsAllocated) break;
+              }
+            }
+            seenCodes.add(newCode);
+            this.db
+              .prepare('UPDATE users SET employee_code = ?, updated_at = ? WHERE id = ?')
+              .run(newCode, nowIso, u.id);
+            this.db
+              .prepare(
+                'INSERT OR IGNORE INTO allocated_employee_ids (employee_code, sequence_number, user_id, allocated_at) VALUES (?, ?, ?, ?)'
+              )
+              .run(newCode, newSeq, u.id, nowIso);
+            console.info(
+              `[EmployeeID Migration] Resolved duplicate Employee ID "${norm}" for user ${u.id} -> "${newCode}"`
+            );
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('Pre-schema Employee ID audit notice:', err);
+    }
+
     if (schemaSql) {
       this.db.exec(schemaSql);
     }
@@ -142,7 +251,7 @@ export class NodeSqliteD1Adapter implements D1Database {
     runColumnMigrations();
 
     // Upgrade users table non-destructively if an older local SQLite table has a restrictive role CHECK constraint
-    // or a legacy global UNIQUE constraint on employee_code (Employee IDs are now unique per business)
+    // or lacks the global UNIQUE constraint/index on employee_code
     try {
       const tblInfo = this.db
         .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'")
@@ -158,17 +267,17 @@ export class NodeSqliteD1Adapter implements D1Database {
             !tblInfo.sql.includes('supervisor') ||
             !tblInfo.sql.includes('business_owner'))
       );
-      const hasGlobalUniqueCode = Boolean(
-        tblInfo?.sql && /employee_code\s+TEXT\s+UNIQUE/i.test(tblInfo.sql)
+      const missingGlobalUniqueCol = Boolean(
+        tblInfo?.sql && !/employee_code\s+TEXT\s+UNIQUE/i.test(tblInfo.sql)
       );
 
-      if (needsRoleUpgrade || hasGlobalUniqueCode) {
+      if (needsRoleUpgrade || missingGlobalUniqueCol) {
         this.db.exec('PRAGMA foreign_keys = OFF;');
         this.db.exec(`
           CREATE TABLE users_new (
             id TEXT PRIMARY KEY,
             employee_name TEXT NOT NULL,
-            employee_code TEXT,
+            employee_code TEXT UNIQUE,
             pin_hash TEXT,
             pin_salt TEXT,
             role TEXT NOT NULL DEFAULT 'employee' CHECK (role IN ('super_admin', 'business_owner', 'admin', 'supervisor', 'employee', 'operator')),
@@ -186,20 +295,22 @@ export class NodeSqliteD1Adapter implements D1Database {
             failed_login_attempts, locked_until, last_login_at, business_id, created_by, created_at, updated_at
           )
           SELECT
-            id, employee_name, employee_code, pin_hash, pin_salt,
+            id, employee_name,
+            CASE WHEN employee_code IS NOT NULL THEN UPPER(TRIM(employee_code)) ELSE NULL END,
+            pin_hash, pin_salt,
             CASE WHEN role IN ('receiver', 'operator') THEN 'employee' ELSE role END,
             active, COALESCE(failed_login_attempts, 0), locked_until, last_login_at, business_id, created_by, created_at, updated_at
           FROM users;
           DROP TABLE users;
           ALTER TABLE users_new RENAME TO users;
           CREATE INDEX IF NOT EXISTS idx_users_active ON users(active);
-          CREATE INDEX IF NOT EXISTS idx_users_employee_code ON users(employee_code);
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_users_employee_code ON users(UPPER(TRIM(employee_code))) WHERE employee_code IS NOT NULL AND TRIM(employee_code) != '';
         `);
         this.db.exec('PRAGMA foreign_keys = ON;');
-      } else if (idxInfo?.sql && /CREATE\s+UNIQUE\s+INDEX/i.test(idxInfo.sql)) {
+      } else if (!idxInfo?.sql || !/CREATE\s+UNIQUE\s+INDEX/i.test(idxInfo.sql) || !/UPPER\(TRIM\(employee_code\)\)/i.test(idxInfo.sql)) {
         this.db.exec(`
           DROP INDEX IF EXISTS idx_users_employee_code;
-          CREATE INDEX IF NOT EXISTS idx_users_employee_code ON users(employee_code);
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_users_employee_code ON users(UPPER(TRIM(employee_code))) WHERE employee_code IS NOT NULL AND TRIM(employee_code) != '';
         `);
       }
     } catch (err) {

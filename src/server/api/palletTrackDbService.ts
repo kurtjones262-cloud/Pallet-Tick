@@ -2918,13 +2918,13 @@ export class PalletTrackDbService {
             (SELECT COUNT(*) FROM (SELECT id, name, settings_json, active FROM businesses LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT id, business_id, user_id, role, active FROM business_memberships LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT id, business_id, code, role, status FROM business_invites LIMIT 1)) +
-            (SELECT COUNT(*) FROM (SELECT id, employee_code, role, active, business_id FROM users LIMIT 1)) +
+            (SELECT COUNT(*) FROM (SELECT id, employee_code, pin_salt, role, active, failed_login_attempts, locked_until, last_login_at, must_change_pin, business_id, created_by FROM users LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT id, last_allocated_number FROM employee_id_sequence LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT employee_code, sequence_number FROM allocated_employee_ids LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT id, active_business_id, pending_account_bindings_json FROM sessions LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT id, business_id, revision, manually_edited, original_ocr_values, last_edited_by, last_edited_at, version, last_scanned_by_id, last_scanned_by_name FROM delivery_parts LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT id, business_id, version, needs_review, review_reason FROM deliveries LIMIT 1)) +
-            (SELECT COUNT(*) FROM (SELECT id, business_id, idempotency_key, sequence_number FROM scan_events LIMIT 1)) +
+            (SELECT COUNT(*) FROM (SELECT id, business_id, employee_name, employee_role, event_action, idempotency_key, sequence_number FROM scan_events LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT id, business_id, name FROM docket_groups LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT group_id, delivery_id, business_id FROM docket_group_items LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT seq, id, business_id FROM realtime_events LIMIT 1)) +

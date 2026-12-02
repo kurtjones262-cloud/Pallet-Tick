@@ -1,5 +1,5 @@
-import { D1Database } from '../db/types.ts';
-import { PalletTrackDbService, AuthenticatedUser } from './palletTrackDbService.ts';
+import type { D1Database } from '../db/types.ts';
+import { PalletTrackDbService, type AuthenticatedUser } from './palletTrackDbService.ts';
 import { realtimeBroker } from '../realtime/realtimeHub.ts';
 
 const CORS_HEADERS: Record<string, string> = {

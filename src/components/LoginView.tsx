@@ -51,7 +51,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
   };
 
   const handleEmployeeIdChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    setEmployeeId(e.target.value.toUpperCase());
+    setEmployeeId(e.target.value);
     clearError();
   };
 

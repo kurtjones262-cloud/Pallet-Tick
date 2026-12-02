@@ -1,5 +1,5 @@
-import { D1Database, RealtimeEventRow } from '../db/types.ts';
-import { AuthenticatedUser } from '../api/palletTrackDbService.ts';
+import type { D1Database, RealtimeEventRow } from '../db/types.ts';
+import type { AuthenticatedUser } from '../api/palletTrackDbService.ts';
 
 export type RealtimeEventType =
   | 'delivery:processing'

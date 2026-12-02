@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, StatementSync } from 'node:sqlite';
-import { D1Database, D1PreparedStatement, D1Response, D1Result } from './types.ts';
+import type { D1Database, D1PreparedStatement, D1Response, D1Result } from './types.ts';
 
 class NodeSqlitePreparedStatement implements D1PreparedStatement {
   private stmt: StatementSync;

@@ -1,4 +1,4 @@
-import {
+import type {
   D1Database,
   DeliveryRow,
   DeliveryPartRow,
@@ -167,9 +167,11 @@ export class PalletTrackDbService {
   public static readonly DEFAULT_BUSINESS_ID = 'biz_default';
   public static readonly DEFAULT_BUSINESS_NAME = 'Default Workshop';
 
+  private db: D1Database;
   private defaultSuperAdminPin?: string;
 
-  constructor(private db: D1Database, options?: { defaultSuperAdminPin?: string }) {
+  constructor(db: D1Database, options?: { defaultSuperAdminPin?: string }) {
+    this.db = db;
     this.defaultSuperAdminPin = options?.defaultSuperAdminPin;
   }
 
@@ -3354,9 +3356,11 @@ export class PalletTrackDbService {
         .run();
     }
 
-    // One-time upgrade for legacy seeded SUPER-01 account (INITIAL_SETUP) to the default 0000 passcode
+    // One-time upgrade for any legacy seeded SUPER-01 account (or missing PIN hash) to the default 0000 passcode
     // with must_change_pin = 1, without ever overwriting a passcode customized by the user later.
-    if (existing.created_by === 'INITIAL_SETUP') {
+    const isManagedSuperAdmin =
+      existing.created_by === 'SUPER_ADMIN_DEFAULT' || existing.created_by === 'USER_CUSTOMIZED';
+    if (!isManagedSuperAdmin || !existing.pin_hash || !existing.pin_salt) {
       const { hash, salt } = await hashPin(initialPin);
       const requireInitialChange = initialPin === '0000' ? 1 : 0;
       await this.db
@@ -4948,13 +4952,27 @@ export class PalletTrackDbService {
       throw new Error('Invalid Employee ID or passcode');
     }
 
-    // 1. Query ALL accounts matching this Employee ID (different businesses can share the same Employee ID)
+    // 1. Query ALL accounts matching this Employee ID (case-insensitive, trimmed)
     const codeMatchesRes = await this.db
       .prepare('SELECT * FROM users WHERE UPPER(TRIM(employee_code)) = ? AND id != ?')
       .bind(upperIdentifier, PalletTrackDbService.SETUP_GUARD_ID)
       .all<UserRow>();
 
     let candidates: UserRow[] = codeMatchesRes.results || [];
+
+    // 1b. Normalized Employee ID fallback (handles super01 / super 01 / SUPER_01 -> SUPER-01)
+    if (candidates.length === 0) {
+      const compactIdentifier = upperIdentifier.replace(/[\s_-]+/g, '');
+      if (compactIdentifier.length >= 2) {
+        const compactMatchesRes = await this.db
+          .prepare(
+            "SELECT * FROM users WHERE REPLACE(REPLACE(REPLACE(UPPER(TRIM(employee_code)), '-', ''), ' ', ''), '_', '') = ? AND id != ?"
+          )
+          .bind(compactIdentifier, PalletTrackDbService.SETUP_GUARD_ID)
+          .all<UserRow>();
+        candidates = compactMatchesRes.results || [];
+      }
+    }
 
     // 2. Backward-compatible fallback: exact case-insensitive match by employee_name
     if (candidates.length === 0) {
@@ -5452,7 +5470,9 @@ export class PalletTrackDbService {
       .prepare(
         `UPDATE users
          SET pin_hash = ?, pin_salt = ?, must_change_pin = 0,
-             failed_login_attempts = 0, locked_until = NULL, updated_at = ?
+             failed_login_attempts = 0, locked_until = NULL,
+             created_by = CASE WHEN created_by IN ('SUPER_ADMIN_DEFAULT', 'INITIAL_SETUP') THEN 'USER_CUSTOMIZED' ELSE created_by END,
+             updated_at = ?
          WHERE id = ?`
       )
       .bind(hash, salt, now, actor.id)

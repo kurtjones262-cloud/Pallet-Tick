@@ -1190,7 +1190,7 @@ export async function apiUpdateDelivery(id: string, updates: Partial<Delivery>):
 }
 
 /**
- * Delete a completed docket (Supervisor / Admin / Super Admin only)
+ * Delete a completed docket
  */
 export async function apiDeleteDelivery(id: string): Promise<{ success: boolean; deleted: boolean; id: string }> {
   const url = resolveApiUrl(`/api/deliveries/${encodeURIComponent(id)}?completedOnly=1`);

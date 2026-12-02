@@ -9315,9 +9315,6 @@ async function handlePalletTrackApiRequest(request, db, env) {
       const auth = await authenticateBusinessSession();
       if (auth instanceof Response) return auth;
       const { user: currentUser, businessId } = auth;
-      if (isEmployeeRole(currentUser.role)) {
-        return errorResponse("Forbidden: Employees cannot upload new deliveries.", 403, "FORBIDDEN");
-      }
       const body = await request.json().catch(() => ({}));
       const rtEvent = await realtimeBroker.publishEvent(db, {
         businessId,
@@ -9365,13 +9362,6 @@ async function handlePalletTrackApiRequest(request, db, env) {
         return jsonResponse(list);
       }
       if (method === "POST") {
-        if (isEmployeeRole(currentUser.role)) {
-          return errorResponse(
-            "Forbidden: Employees cannot create new deliveries. Contact your supervisor or administrator.",
-            403,
-            "FORBIDDEN"
-          );
-        }
         const body = await request.json().catch(() => null);
         if (!body || !body.docketNumber) {
           return errorResponse("Missing required delivery docketNumber", 400);
@@ -9497,13 +9487,6 @@ async function handlePalletTrackApiRequest(request, db, env) {
           return jsonResponse(updated);
         }
         if (method === "DELETE") {
-          if (!isSupervisorOrAdminRole(currentUser.role)) {
-            return errorResponse(
-              "Forbidden: Only Super Admin, Business Owner, Admin, or Supervisor roles can delete dockets.",
-              403,
-              "FORBIDDEN"
-            );
-          }
           if (url.searchParams.get("completedOnly") === "1") {
             const targetDel = await service.getDeliveryById(deliveryId, businessId);
             if (!targetDel) {

@@ -34,7 +34,14 @@ export const DeliveriesListModal: React.FC<DeliveriesListModalProps> = ({
   onClose,
   userRole,
 }) => {
-  const canManageDeletion =
+  const canDeleteDocket =
+    userRole === 'super_admin' ||
+    userRole === 'business_owner' ||
+    userRole === 'admin' ||
+    userRole === 'supervisor' ||
+    userRole === 'employee' ||
+    userRole === 'operator';
+  const canClearAllDockets =
     userRole === 'super_admin' ||
     userRole === 'business_owner' ||
     userRole === 'admin' ||
@@ -53,7 +60,7 @@ export const DeliveriesListModal: React.FC<DeliveriesListModalProps> = ({
 
   const handleDelete = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    if (!canManageDeletion) return;
+    if (!canDeleteDocket) return;
     if (!confirm('Delete this completed docket and its scan history?')) return;
     setActionError(null);
     setDeletingId(id);
@@ -72,7 +79,7 @@ export const DeliveriesListModal: React.FC<DeliveriesListModalProps> = ({
   };
 
   const handleClearAllModalAction = async () => {
-    if (!canManageDeletion) return;
+    if (!canClearAllDockets) return;
     if (!confirm('Permanently delete ALL delivery dockets across the system? Users will be preserved.')) {
       return;
     }
@@ -157,20 +164,18 @@ export const DeliveriesListModal: React.FC<DeliveriesListModalProps> = ({
               </button>
             )}
 
-            {userRole !== 'employee' && userRole !== 'operator' && (
-              <button
-                onClick={() => {
-                  onClose();
-                  onOpenNewDelivery();
-                }}
-                className="h-7 px-2.5 inline-flex items-center gap-1 rounded-lg pt-btn-primary text-xs font-mono font-bold cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>New docket</span>
-              </button>
-            )}
+            <button
+              onClick={() => {
+                onClose();
+                onOpenNewDelivery();
+              }}
+              className="h-7 px-2.5 inline-flex items-center gap-1 rounded-lg pt-btn-primary text-xs font-mono font-bold cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>New docket</span>
+            </button>
 
-            {canManageDeletion && deliveries.length > 0 && (
+            {canClearAllDockets && deliveries.length > 0 && (
               <button
                 onClick={handleClearAllModalAction}
                 disabled={deletingId === 'all'}
@@ -307,7 +312,7 @@ export const DeliveriesListModal: React.FC<DeliveriesListModalProps> = ({
                           <Archive className="w-3.5 h-3.5" />
                         )}
                       </button>
-                      {canManageDeletion && isCompleted && (
+                      {canDeleteDocket && isCompleted && (
                         <button
                           onClick={(e) => handleDelete(d.id, e)}
                           disabled={deletingId === d.id}

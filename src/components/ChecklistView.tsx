@@ -74,7 +74,9 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
     userRole === 'super_admin' ||
     userRole === 'business_owner' ||
     userRole === 'admin' ||
-    userRole === 'supervisor';
+    userRole === 'supervisor' ||
+    userRole === 'employee' ||
+    userRole === 'operator';
   const handleBackToOrders = onBackToOrders || onNavigateToOrders;
   const [activeSubTab, setActiveSubTab] = useState<OrderDetailsTab>('parts');
   const [searchQuery, setSearchQuery] = useState('');
@@ -447,7 +449,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                   type="button"
                   onClick={() => setConfirmDeleteOpen(true)}
                   className="h-10 px-3 rounded-xl bg-[#EF4444]/10 hover:bg-[#EF4444]/20 border border-[#EF4444]/40 text-[#EF4444] font-mono font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-                  title="Delete completed docket (Supervisor/Admin only)"
+                  title="Delete completed docket"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                   <span className="hidden sm:inline">Delete Docket</span>

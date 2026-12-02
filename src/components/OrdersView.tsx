@@ -62,7 +62,14 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   onNavigateToChecklist,
   userRole,
 }) => {
-  const canManageDeletion =
+  const canDeleteDocket =
+    userRole === 'super_admin' ||
+    userRole === 'business_owner' ||
+    userRole === 'admin' ||
+    userRole === 'supervisor' ||
+    userRole === 'employee' ||
+    userRole === 'operator';
+  const canClearAllDockets =
     userRole === 'super_admin' ||
     userRole === 'business_owner' ||
     userRole === 'admin' ||
@@ -178,7 +185,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
 
   const handleConfirmDelete = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    if (!canManageDeletion) return;
+    if (!canDeleteDocket) return;
     setActionError(null);
     setIsDeletingId(id);
     try {
@@ -196,7 +203,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   };
 
   const handleConfirmClearAll = async () => {
-    if (!canManageDeletion) return;
+    if (!canClearAllDockets) return;
     setActionError(null);
     setIsClearingAll(true);
     try {
@@ -260,7 +267,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {canManageDeletion && deliveries.length > 0 && (
+            {canClearAllDockets && deliveries.length > 0 && (
               <button
                 type="button"
                 onClick={() => setConfirmClearAllOpen(true)}
@@ -656,8 +663,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                           )}
                         </div>
 
-                        {/* Role-Restricted Delete Action (Completed Dockets Only) */}
-                        {canManageDeletion && category === 'finished' && (
+                        {/* Delete Action (Completed Dockets Only) */}
+                        {canDeleteDocket && category === 'finished' && (
                           confirmDeleteId === del.id ? (
                             <div className="flex items-center gap-1.5">
                               <span className="text-[11px] font-mono text-[#EF4444]">
@@ -691,7 +698,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                                 setConfirmDeleteId(del.id);
                               }}
                               className="h-8 px-2.5 rounded-lg bg-[#EF4444]/10 hover:bg-[#EF4444]/20 border border-[#EF4444]/30 text-[#EF4444] text-xs font-mono inline-flex items-center gap-1 cursor-pointer transition-colors"
-                              title="Delete completed docket (Supervisor/Admin only)"
+                              title="Delete completed docket"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                               <span>Delete</span>

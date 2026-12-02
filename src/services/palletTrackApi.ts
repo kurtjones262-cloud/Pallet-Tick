@@ -182,6 +182,35 @@ export function setStoredUser(user: UserAccount | null) {
   }
 }
 
+const BUSINESS_PROFILE_CACHE_PREFIX = 'parttrack_business_profile_v1::';
+
+export function getStoredBusinessProfile(businessId?: string | null): BusinessProfile | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const targetId = (businessId || getActiveBusinessId() || '').trim();
+    if (!targetId) return null;
+    const raw = localStorage.getItem(`${BUSINESS_PROFILE_CACHE_PREFIX}${targetId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as BusinessProfile;
+    if (!parsed || parsed.id !== targetId) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredBusinessProfile(profile: BusinessProfile | null): void {
+  try {
+    if (typeof localStorage === 'undefined' || !profile?.id) return;
+    localStorage.setItem(
+      `${BUSINESS_PROFILE_CACHE_PREFIX}${profile.id}`,
+      JSON.stringify(profile)
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export function getLastSyncedAt(): string | undefined {
   if (!inMemoryLastSyncedAt) {
     try {
@@ -785,6 +814,7 @@ export async function apiGetCurrentBusiness(): Promise<BusinessProfile> {
   if (!res.ok) {
     throw new Error(body.error || `Failed to load business settings (HTTP ${res.status})`);
   }
+  setStoredBusinessProfile(body);
   return body;
 }
 
@@ -812,6 +842,7 @@ export async function apiUpdateCurrentBusiness(updates: {
   if (!res.ok) {
     throw new Error(body.error || `Failed to update business settings (HTTP ${res.status})`);
   }
+  setStoredBusinessProfile(body);
   markBackendSynced();
   return body;
 }

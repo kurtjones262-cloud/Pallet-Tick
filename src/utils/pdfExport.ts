@@ -1,19 +1,228 @@
 import { jsPDF } from 'jspdf';
-import { Delivery, DeliveryPart, DocketGroup, ScanEvent } from '../types/delivery';
-import { getPartVerificationState, getDeliverySupplierRule } from './storage';
-import { PARTTRACK_LOGO_BASE64 } from './logoBase64';
+import {
+  BusinessProfile,
+  Delivery,
+  DeliveryPart,
+  DocketGroup,
+  ScanEvent,
+} from '../types/delivery';
+import { getDeliverySupplierRule } from './storage';
 import { BRANDING } from '../config/branding';
-import { getStoredUser } from '../services/palletTrackApi';
+import {
+  getStoredBusinessProfile,
+  getStoredUser,
+} from '../services/palletTrackApi';
+
+// ============================================================================
+// Design System Constants (A4 Portrait: 210mm x 297mm)
+// ============================================================================
+const PAGE_W = 210;
+const PAGE_H = 297;
+const MARGIN_X = 14;
+const RIGHT_X = PAGE_W - MARGIN_X; // 196
+const CONTENT_W = PAGE_W - MARGIN_X * 2; // 182
+const TOP_START_Y = 12;
+const CONT_BODY_START_Y = 23;
+const BOTTOM_SAFE_Y = 274; // Keeps generous clearance above footer at y=281..291
+
+type RgbColor = [number, number, number];
+
+const PALETTE = {
+  white: [255, 255, 255] as RgbColor,
+  ink: [15, 23, 42] as RgbColor, // #0F172A
+  slateDark: [30, 41, 59] as RgbColor, // #1E293B
+  slateBody: [51, 65, 85] as RgbColor, // #334155
+  slateMuted: [100, 116, 139] as RgbColor, // #64748B
+  slateLight: [148, 163, 184] as RgbColor, // #94A3B8
+  surfaceZebra: [248, 250, 252] as RgbColor, // #F8FAFC
+  surfaceHeader: [241, 245, 249] as RgbColor, // #F1F5F9
+  borderLight: [226, 232, 240] as RgbColor, // #E2E8F0
+  borderMedium: [203, 213, 225] as RgbColor, // #CBD5E1
+
+  // Semantic Indicators:
+  // Green = Completed, Amber = Partial, Neutral Slate = Outstanding, Red = Genuine Discrepancy ONLY
+  completedText: [21, 128, 61] as RgbColor, // #15803D
+  completedFill: [220, 252, 231] as RgbColor, // #DCFCE7
+  completedBorder: [134, 239, 172] as RgbColor, // #86EFAC
+  completedAccent: [22, 163, 74] as RgbColor, // #16A34A
+
+  partialText: [180, 83, 9] as RgbColor, // #B45309
+  partialFill: [254, 243, 199] as RgbColor, // #FEF3C7
+  partialBorder: [252, 211, 77] as RgbColor, // #FCD34D
+  partialAccent: [217, 119, 6] as RgbColor, // #D97706
+
+  outstandingText: [71, 85, 105] as RgbColor, // #475569
+  outstandingFill: [241, 245, 249] as RgbColor, // #F1F5F9
+  outstandingBorder: [203, 213, 225] as RgbColor, // #CBD5E1
+  outstandingAccent: [203, 213, 225] as RgbColor, // #CBD5E1
+
+  discrepancyText: [185, 28, 28] as RgbColor, // #B91C1C
+  discrepancyFill: [254, 226, 226] as RgbColor, // #FEE2E2
+  discrepancyRowTint: [254, 247, 247] as RgbColor, // Ultra-subtle rose tint
+  discrepancyBorder: [252, 165, 165] as RgbColor, // #FCA5A5
+  discrepancyAccent: [220, 38, 38] as RgbColor, // #DC2626
+};
+
+export type PdfPartClassification =
+  | 'completed'
+  | 'partial'
+  | 'outstanding'
+  | 'discrepancy';
+
+export interface ClassifiedPdfPart {
+  part: DeliveryPart;
+  classification: PdfPartClassification;
+  requiredQty: number;
+  receivedQty: number;
+  remainingQty: number;
+  overQty: number;
+  statusLabel: string;
+}
+
+interface ResolvedBusinessBranding {
+  businessName: string;
+  siteLabel: string;
+  abn: string;
+  address: string;
+  contactEmail: string;
+  contactPhone: string;
+  logoDataUrl: string | null;
+}
+
+interface PageContinuationMeta {
+  left: string;
+  right: string;
+}
+
+// ============================================================================
+// Business Branding & Quantity Classification Helpers
+// ============================================================================
+function resolveActiveBusinessBranding(explicitBusiness?: BusinessProfile | null): ResolvedBusinessBranding {
+  const cached = explicitBusiness ?? getStoredBusinessProfile();
+  const user = getStoredUser();
+
+  const businessName = (
+    cached?.name ||
+    user?.activeBusinessName ||
+    BRANDING.appName
+  ).trim();
+
+  const siteParts = [
+    cached?.siteName?.trim(),
+    cached?.siteCode?.trim(),
+  ].filter(Boolean);
+
+  return {
+    businessName,
+    siteLabel: siteParts.join(' · '),
+    abn: (cached?.abn || '').trim(),
+    address: (cached?.address || '').trim(),
+    contactEmail: (cached?.contactEmail || cached?.email || '').trim(),
+    contactPhone: (cached?.contactPhone || cached?.phone || '').trim(),
+    logoDataUrl: cached?.settings?.logoDataUrl || null,
+  };
+}
 
 function getActiveBusinessLabel(): string {
-  const user = getStoredUser();
-  return (user?.activeBusinessName || '').trim();
+  const branding = resolveActiveBusinessBranding();
+  return branding.businessName !== BRANDING.appName ? branding.businessName : '';
 }
 
 function getSafeBusinessFilenameSlug(): string {
   const biz = getActiveBusinessLabel();
   if (!biz) return '';
   return biz.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 28);
+}
+
+/**
+ * Classifies each part strictly for commercial PDF presentation:
+ * - Green: Completed (receivedQty === requiredQty)
+ * - Amber: Partial (0 < receivedQty < requiredQty)
+ * - Neutral Slate: Outstanding (receivedQty === 0 and not anomalously marked received)
+ * - Red ONLY for genuine discrepancies (over-received, negative qty, or received with 0 qty)
+ */
+export function classifyPartForPdf(part: DeliveryPart): ClassifiedPdfPart {
+  const requiredQty = Math.max(1, Math.round(Number(part.quantity ?? 1)) || 1);
+  const rawReceived =
+    typeof part.receivedQuantity === 'number' && !Number.isNaN(part.receivedQuantity)
+      ? Math.round(part.receivedQuantity)
+      : part.status === 'received'
+      ? requiredQty
+      : 0;
+
+  const receivedQty = rawReceived;
+  const remainingQty = Math.max(0, requiredQty - Math.max(0, receivedQty));
+  const overQty = Math.max(0, receivedQty - requiredQty);
+
+  if (receivedQty < 0) {
+    return {
+      part,
+      classification: 'discrepancy',
+      requiredQty,
+      receivedQty,
+      remainingQty,
+      overQty: 0,
+      statusLabel: 'QTY ERROR',
+    };
+  }
+
+  if (receivedQty > requiredQty) {
+    return {
+      part,
+      classification: 'discrepancy',
+      requiredQty,
+      receivedQty,
+      remainingQty: 0,
+      overQty,
+      statusLabel: `OVER (+${overQty})`,
+    };
+  }
+
+  if (part.status === 'received' && receivedQty === 0) {
+    return {
+      part,
+      classification: 'discrepancy',
+      requiredQty,
+      receivedQty: 0,
+      remainingQty: requiredQty,
+      overQty: 0,
+      statusLabel: 'ZERO QTY',
+    };
+  }
+
+  if (receivedQty === requiredQty) {
+    return {
+      part,
+      classification: 'completed',
+      requiredQty,
+      receivedQty,
+      remainingQty: 0,
+      overQty: 0,
+      statusLabel: 'COMPLETED',
+    };
+  }
+
+  if (receivedQty > 0 && receivedQty < requiredQty) {
+    return {
+      part,
+      classification: 'partial',
+      requiredQty,
+      receivedQty,
+      remainingQty,
+      overQty: 0,
+      statusLabel: 'PARTIAL',
+    };
+  }
+
+  return {
+    part,
+    classification: 'outstanding',
+    requiredQty,
+    receivedQty: 0,
+    remainingQty: requiredQty,
+    overQty: 0,
+    statusLabel: 'OUTSTANDING',
+  };
 }
 
 export function formatPartScannersSummary(part: DeliveryPart, fallbackHistory?: ScanEvent[]): string {
@@ -49,399 +258,1166 @@ export function formatPartScannersSummary(part: DeliveryPart, fallbackHistory?: 
   return '—';
 }
 
-function renderBannerHeader(
-  doc: jsPDF,
-  titleText: string,
-  subtitleText: string,
-  badgeText: string,
-  badgeColor: [number, number, number]
-): void {
-  doc.setFillColor(18, 22, 30);
-  doc.rect(0, 0, 210, 38, 'F');
-
-  try {
-    doc.addImage(PARTTRACK_LOGO_BASE64, 'PNG', 12, 6, 26, 26);
-  } catch {
-    // ignore logo load failure in headless environments
+function formatReportDate(dateStr?: string | null): string {
+  if (!dateStr || !dateStr.trim()) return '—';
+  const trimmed = dateStr.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const [y, m, d] = trimmed.split('-').map(Number);
+    const dt = new Date(y, m - 1, d);
+    if (!Number.isNaN(dt.getTime())) {
+      return dt.toLocaleDateString('en-AU', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+      });
+    }
   }
-
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(18);
-  doc.setTextColor(255, 255, 255);
-  doc.text(titleText, 42, 18);
-
-  doc.setFontSize(8.5);
-  doc.setFont('helvetica', 'normal');
-  doc.setTextColor(156, 163, 175);
-  doc.text(subtitleText, 42, 25);
-
-  doc.setFillColor(badgeColor[0], badgeColor[1], badgeColor[2]);
-  doc.roundedRect(142, 10, 54, 18, 3, 3, 'F');
-  doc.setTextColor(255, 255, 255);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(10);
-  doc.text(badgeText, 169, 21, { align: 'center' });
+  const parsed = new Date(trimmed);
+  if (!Number.isNaN(parsed.getTime())) {
+    return parsed.toLocaleDateString('en-AU', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    });
+  }
+  return trimmed;
 }
 
+function formatTimeShort(iso?: string | null): string {
+  if (!iso) return '';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return '';
+  return dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function formatDateTimeCompact(iso?: string | null): string {
+  if (!iso) return '—';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return String(iso);
+  const datePart = dt.toLocaleDateString('en-AU', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
+  const timePart = dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  return `${datePart} ${timePart}`;
+}
+
+function getIndicatorColors(classification: PdfPartClassification): {
+  text: RgbColor;
+  fill: RgbColor;
+  border: RgbColor;
+  accent: RgbColor;
+} {
+  switch (classification) {
+    case 'completed':
+      return {
+        text: PALETTE.completedText,
+        fill: PALETTE.completedFill,
+        border: PALETTE.completedBorder,
+        accent: PALETTE.completedAccent,
+      };
+    case 'partial':
+      return {
+        text: PALETTE.partialText,
+        fill: PALETTE.partialFill,
+        border: PALETTE.partialBorder,
+        accent: PALETTE.partialAccent,
+      };
+    case 'discrepancy':
+      return {
+        text: PALETTE.discrepancyText,
+        fill: PALETTE.discrepancyFill,
+        border: PALETTE.discrepancyBorder,
+        accent: PALETTE.discrepancyAccent,
+      };
+    default:
+      return {
+        text: PALETTE.outstandingText,
+        fill: PALETTE.outstandingFill,
+        border: PALETTE.outstandingBorder,
+        accent: PALETTE.outstandingAccent,
+      };
+  }
+}
+
+// ============================================================================
+// Commercial Drawing Primitives
+// ============================================================================
+function drawStatusBadge(
+  doc: jsPDF,
+  xCenterOrRight: number,
+  yTop: number,
+  width: number,
+  height: number,
+  label: string,
+  classification: PdfPartClassification,
+  align: 'center' | 'right' = 'center',
+  fontSize = 6.2
+): void {
+  const colors = getIndicatorColors(classification);
+  const rectX = align === 'right' ? xCenterOrRight - width : xCenterOrRight - width / 2;
+
+  doc.setFillColor(colors.fill[0], colors.fill[1], colors.fill[2]);
+  doc.setDrawColor(colors.border[0], colors.border[1], colors.border[2]);
+  doc.setLineWidth(0.25);
+  doc.roundedRect(rectX, yTop, width, height, 1.1, 1.1, 'FD');
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(fontSize);
+  doc.setTextColor(colors.text[0], colors.text[1], colors.text[2]);
+  doc.text(label, rectX + width / 2, yTop + height / 2 + fontSize * 0.125, {
+    align: 'center',
+  });
+}
+
+function tryDrawConfiguredLogo(
+  doc: jsPDF,
+  logoDataUrl: string | null,
+  x: number,
+  y: number,
+  maxW: number,
+  maxH: number
+): { rendered: boolean; usedWidth: number; usedHeight: number } {
+  if (!logoDataUrl) {
+    return { rendered: false, usedWidth: 0, usedHeight: 0 };
+  }
+  try {
+    const format = /^data:image\/jpe?g/i.test(logoDataUrl) ? 'JPEG' : 'PNG';
+    let drawW = maxW;
+    let drawH = maxH;
+    try {
+      const props = doc.getImageProperties(logoDataUrl);
+      if (props && props.width > 0 && props.height > 0) {
+        const scale = Math.min(maxW / props.width, maxH / props.height);
+        drawW = Math.max(6, props.width * scale);
+        drawH = Math.max(4, props.height * scale);
+      }
+    } catch {
+      // Fallback to bounded box if dimensions cannot be probed synchronously
+      drawW = maxH * 1.4;
+      drawH = maxH;
+    }
+
+    const offsetY = y + Math.max(0, (maxH - drawH) / 2);
+    doc.addImage(logoDataUrl, format, x, offsetY, drawW, drawH, undefined, 'FAST');
+    return { rendered: true, usedWidth: drawW, usedHeight: maxH };
+  } catch {
+    return { rendered: false, usedWidth: 0, usedHeight: 0 };
+  }
+}
+
+/**
+ * Draws the clean white-canvas commercial document header with configured business branding & logo.
+ * Returns the Y coordinate directly beneath the header divider.
+ */
+function renderCommercialHeader(
+  doc: jsPDF,
+  branding: ResolvedBusinessBranding,
+  opts: {
+    documentTitle: string;
+    referenceLine: string;
+    subtitleLine?: string;
+    dateLine: string;
+    badgeLabel: string;
+    badgeClassification: PdfPartClassification;
+  }
+): number {
+  // Top crisp executive accent bar
+  doc.setFillColor(PALETTE.ink[0], PALETTE.ink[1], PALETTE.ink[2]);
+  doc.rect(MARGIN_X, TOP_START_Y, CONTENT_W, 0.9, 'F');
+
+  const contentTopY = TOP_START_Y + 4.5;
+
+  // Left: Optional configured business logo + business details
+  const logoResult = tryDrawConfiguredLogo(doc, branding.logoDataUrl, MARGIN_X, contentTopY, 34, 14);
+  const textStartX = logoResult.rendered ? MARGIN_X + logoResult.usedWidth + 4.5 : MARGIN_X;
+  const maxLeftTextW = 114 - (textStartX - MARGIN_X);
+
+  let leftY = contentTopY + 3.2;
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(13.5);
+  doc.setTextColor(PALETTE.ink[0], PALETTE.ink[1], PALETTE.ink[2]);
+  const bizNameLines = doc.splitTextToSize(branding.businessName, maxLeftTextW);
+  doc.text(bizNameLines.slice(0, 2), textStartX, leftY);
+  leftY += Math.min(2, bizNameLines.length) * 4.8;
+
+  const siteAbnParts = [
+    branding.siteLabel || null,
+    branding.abn ? `ABN: ${branding.abn}` : null,
+  ].filter(Boolean) as string[];
+
+  if (siteAbnParts.length > 0) {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.6);
+    doc.setTextColor(PALETTE.slateBody[0], PALETTE.slateBody[1], PALETTE.slateBody[2]);
+    const siteLines = doc.splitTextToSize(siteAbnParts.join('  ·  '), maxLeftTextW);
+    doc.text(siteLines.slice(0, 2), textStartX, leftY);
+    leftY += Math.min(2, siteLines.length) * 3.5;
+  }
+
+  const contactLinesRaw: string[] = [];
+  if (branding.address) contactLinesRaw.push(branding.address);
+  const phoneEmail = [branding.contactPhone, branding.contactEmail].filter(Boolean).join('  ·  ');
+  if (phoneEmail) contactLinesRaw.push(phoneEmail);
+
+  if (contactLinesRaw.length > 0) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.3);
+    doc.setTextColor(PALETTE.slateMuted[0], PALETTE.slateMuted[1], PALETTE.slateMuted[2]);
+    contactLinesRaw.forEach((rawLine) => {
+      const wrapped = doc.splitTextToSize(rawLine, maxLeftTextW);
+      doc.text(wrapped.slice(0, 2), textStartX, leftY);
+      leftY += Math.min(2, wrapped.length) * 3.3;
+    });
+  } else if (siteAbnParts.length === 0) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.5);
+    doc.setTextColor(PALETTE.slateMuted[0], PALETTE.slateMuted[1], PALETTE.slateMuted[2]);
+    doc.text(BRANDING.reportSubtitle, textStartX, leftY);
+    leftY += 3.5;
+  }
+
+  // Right: Document type, reference number, date, and status badge
+  let rightY = contentTopY + 3.2;
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10.5);
+  doc.setTextColor(PALETTE.ink[0], PALETTE.ink[1], PALETTE.ink[2]);
+  doc.text(opts.documentTitle, RIGHT_X, rightY, { align: 'right' });
+  rightY += 4.6;
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.2);
+  doc.setTextColor(PALETTE.slateDark[0], PALETTE.slateDark[1], PALETTE.slateDark[2]);
+  const refLines = doc.splitTextToSize(opts.referenceLine, 64);
+  doc.text(refLines.slice(0, 2), RIGHT_X, rightY, { align: 'right' });
+  rightY += Math.min(2, refLines.length) * 3.9;
+
+  if (opts.subtitleLine) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.5);
+    doc.setTextColor(PALETTE.slateBody[0], PALETTE.slateBody[1], PALETTE.slateBody[2]);
+    doc.text(opts.subtitleLine, RIGHT_X, rightY, { align: 'right' });
+    rightY += 3.6;
+  }
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.5);
+  doc.setTextColor(PALETTE.slateMuted[0], PALETTE.slateMuted[1], PALETTE.slateMuted[2]);
+  doc.text(opts.dateLine, RIGHT_X, rightY, { align: 'right' });
+  rightY += 2.8;
+
+  const badgeW = Math.min(54, Math.max(34, opts.badgeLabel.length * 1.9 + 10));
+  drawStatusBadge(
+    doc,
+    RIGHT_X,
+    rightY,
+    badgeW,
+    6.2,
+    opts.badgeLabel,
+    opts.badgeClassification,
+    'right',
+    6.6
+  );
+  rightY += 8.2;
+
+  const logoBottom = logoResult.rendered ? contentTopY + logoResult.usedHeight + 2 : contentTopY + 12;
+  const dividerY = Math.max(leftY + 1.5, rightY + 1.5, logoBottom);
+
+  doc.setDrawColor(PALETTE.borderMedium[0], PALETTE.borderMedium[1], PALETTE.borderMedium[2]);
+  doc.setLineWidth(0.35);
+  doc.line(MARGIN_X, dividerY, RIGHT_X, dividerY);
+
+  return dividerY + 5;
+}
+
+/**
+ * Draws consistent continuation headers (Pages 2+) and commercial footers (Pages 1..N).
+ */
+function applyHeadersAndFooters(
+  doc: jsPDF,
+  branding: ResolvedBusinessBranding,
+  pageContinuationHeaders: Map<number, PageContinuationMeta>,
+  footerDocRef: string
+): void {
+  const pageCount = (doc as any).internal.getNumberOfPages();
+  const generatedLabel = formatDateTimeCompact(new Date().toISOString());
+  const footerLeft = [
+    branding.businessName,
+    branding.siteLabel || null,
+    branding.abn ? `ABN ${branding.abn}` : null,
+  ]
+    .filter(Boolean)
+    .join('  ·  ');
+
+  for (let p = 1; p <= pageCount; p++) {
+    doc.setPage(p);
+
+    // Slim running continuation header if this page was created by pagination overflow
+    const contMeta = pageContinuationHeaders.get(p);
+    if (contMeta) {
+      doc.setFillColor(PALETTE.ink[0], PALETTE.ink[1], PALETTE.ink[2]);
+      doc.rect(MARGIN_X, 9.5, CONTENT_W, 0.5, 'F');
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7.6);
+      doc.setTextColor(PALETTE.slateDark[0], PALETTE.slateDark[1], PALETTE.slateDark[2]);
+      doc.text(contMeta.left, MARGIN_X, 14.5);
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(7.3);
+      doc.setTextColor(PALETTE.slateMuted[0], PALETTE.slateMuted[1], PALETTE.slateMuted[2]);
+      doc.text(contMeta.right, RIGHT_X, 14.5, { align: 'right' });
+
+      doc.setDrawColor(PALETTE.borderLight[0], PALETTE.borderLight[1], PALETTE.borderLight[2]);
+      doc.setLineWidth(0.25);
+      doc.line(MARGIN_X, 17, RIGHT_X, 17);
+    }
+
+    // Consistent commercial footer
+    doc.setDrawColor(PALETTE.borderLight[0], PALETTE.borderLight[1], PALETTE.borderLight[2]);
+    doc.setLineWidth(0.3);
+    doc.line(MARGIN_X, 281.5, RIGHT_X, 281.5);
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.2);
+    doc.setTextColor(PALETTE.slateBody[0], PALETTE.slateBody[1], PALETTE.slateBody[2]);
+    doc.text(footerLeft, MARGIN_X, 285.8);
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.4);
+    doc.setTextColor(PALETTE.ink[0], PALETTE.ink[1], PALETTE.ink[2]);
+    doc.text(`Page ${p} of ${pageCount}`, RIGHT_X, 285.8, { align: 'right' });
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(6.7);
+    doc.setTextColor(PALETTE.slateMuted[0], PALETTE.slateMuted[1], PALETTE.slateMuted[2]);
+    doc.text(`${footerDocRef}  ·  Generated ${generatedLabel}`, MARGIN_X, 289.8);
+    doc.text(`Verified with ${BRANDING.appName}`, RIGHT_X, 289.8, { align: 'right' });
+  }
+}
+
+function addContinuationPage(
+  doc: jsPDF,
+  pageContinuationHeaders: Map<number, PageContinuationMeta>,
+  meta: PageContinuationMeta
+): number {
+  doc.addPage();
+  const pageNum = (doc as any).internal.getNumberOfPages();
+  pageContinuationHeaders.set(pageNum, meta);
+  return CONT_BODY_START_Y;
+}
+
+// ============================================================================
+// Single Delivery Content Renderer
+// ============================================================================
 function renderSingleDeliveryContent(
   doc: jsPDF,
   delivery: Delivery,
+  branding: ResolvedBusinessBranding,
+  pageContinuationHeaders: Map<number, PageContinuationMeta>,
   options?: { isSectionStartOnCurrentPage?: boolean; sectionIndexLabel?: string }
 ): void {
   const totalParts = delivery.parts.length;
-  const partStates = delivery.parts.map((p) => {
-    const v = getPartVerificationState(p);
-    const remainingQty = Math.max(0, v.requiredQty - v.receivedQty);
-    return {
-      part: p,
-      ...v,
-      remainingQty,
-    };
-  });
+  const classifiedParts = delivery.parts.map(classifyPartForPdf);
 
-  const verifiedGreenCount = partStates.filter((s) => s.state === 'verified').length;
-  const mismatchOrangeCount = partStates.filter((s) => s.state === 'quantity_mismatch').length;
-  const unscannedRedCount = partStates.filter((s) => s.state === 'unscanned').length;
-  const scannedTotalCount = verifiedGreenCount + mismatchOrangeCount;
-  const percentage = totalParts > 0 ? Math.round((verifiedGreenCount / totalParts) * 100) : 0;
+  const completedCount = classifiedParts.filter((s) => s.classification === 'completed').length;
+  const partialCount = classifiedParts.filter((s) => s.classification === 'partial').length;
+  const outstandingCount = classifiedParts.filter((s) => s.classification === 'outstanding').length;
+  const partDiscrepancyCount = classifiedParts.filter(
+    (s) => s.classification === 'discrepancy'
+  ).length;
+  const unresolvedUnexpectedCount = (delivery.unexpectedParts || []).filter(
+    (u) => !u.resolved
+  ).length;
+  const totalDiscrepancies = partDiscrepancyCount + unresolvedUnexpectedCount;
+
+  const totalRequiredUnits = classifiedParts.reduce((s, p) => s + p.requiredQty, 0);
+  const totalReceivedUnits = classifiedParts.reduce((s, p) => s + Math.max(0, p.receivedQty), 0);
+  const pct = totalParts > 0 ? Math.round((completedCount / totalParts) * 100) : 0;
   const supplierRule = getDeliverySupplierRule(delivery);
+  const customerSupplierName = (delivery.supplier || supplierRule.name || '—').trim();
 
-  const badgeColor: [number, number, number] =
-    verifiedGreenCount === totalParts && totalParts > 0
-      ? [16, 185, 129]
-      : mismatchOrangeCount > 0
-      ? [249, 115, 22]
-      : [245, 158, 11];
-  const completionStatusLabel =
-    delivery.status === 'completed' || (verifiedGreenCount === totalParts && totalParts > 0)
-      ? 'COMPLETED'
-      : scannedTotalCount > 0
-      ? 'IN PROGRESS'
-      : 'INCOMPLETE';
-
-  let y = 47;
-  if (!options?.isSectionStartOnCurrentPage) {
-    const bizName = getActiveBusinessLabel();
-    renderBannerHeader(
-      doc,
-      options?.sectionIndexLabel
-        ? `${BRANDING.appName} • ${options.sectionIndexLabel}`
-        : BRANDING.appName,
-      bizName ? `${bizName} • ${BRANDING.reportSubtitle}` : BRANDING.reportSubtitle,
-      verifiedGreenCount === totalParts && totalParts > 0
-        ? '100% VERIFIED'
-        : `${percentage}% VERIFIED`,
-      badgeColor
-    );
-  } else {
-    y = 20;
-    doc.setFillColor(18, 22, 30);
-    doc.roundedRect(14, y - 6, 182, 12, 2, 2, 'F');
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(10.5);
-    doc.setTextColor(255, 255, 255);
-    doc.text(
-      `${options.sectionIndexLabel ? `${options.sectionIndexLabel}: ` : ''}DOCKET #${
-        delivery.docketNumber
-      } — ${delivery.supplier || supplierRule.name}`,
-      18,
-      y + 1.5
-    );
-    doc.setFontSize(8.5);
-    doc.text(`${completionStatusLabel} (${percentage}%)`, 192, y + 1.5, { align: 'right' });
-    y += 12;
+  let headerClassification: PdfPartClassification = 'outstanding';
+  let headerBadgeLabel = 'OUTSTANDING · 0%';
+  if (totalDiscrepancies > 0) {
+    headerClassification = 'discrepancy';
+    headerBadgeLabel = `DISCREPANCY (${totalDiscrepancies})`;
+  } else if (totalParts > 0 && completedCount === totalParts) {
+    headerClassification = 'completed';
+    headerBadgeLabel = 'COMPLETED · 100%';
+  } else if (completedCount > 0 || partialCount > 0) {
+    headerClassification = 'partial';
+    headerBadgeLabel = `PARTIAL · ${pct}%`;
+  } else if (delivery.status === 'completed' && totalParts === 0) {
+    headerClassification = 'completed';
+    headerBadgeLabel = 'COMPLETED';
   }
 
-  // Metadata block
-  doc.setFontSize(8.5);
-  doc.setTextColor(55, 65, 81);
-  doc.setFont('helvetica', 'bold');
-  doc.text('DOCKET NUMBER:', 14, y);
-  doc.setFont('helvetica', 'normal');
-  doc.setTextColor(17, 24, 39);
-  doc.text(delivery.docketNumber, 46, y);
-
-  doc.setFont('helvetica', 'bold');
-  doc.setTextColor(55, 65, 81);
-  doc.text('CUSTOMER / SUPPLIER:', 102, y);
-  doc.setFont('helvetica', 'normal');
-  doc.setTextColor(17, 24, 39);
-  doc.text(delivery.supplier || supplierRule.name, 144, y);
-
-  y += 5.5;
-  doc.setFont('helvetica', 'bold');
-  doc.setTextColor(55, 65, 81);
-  doc.text('DATE RECEIVED:', 14, y);
-  doc.setFont('helvetica', 'normal');
-  doc.setTextColor(17, 24, 39);
-  doc.text(delivery.deliveryDate || '—', 46, y);
-
-  doc.setFont('helvetica', 'bold');
-  doc.setTextColor(55, 65, 81);
-  doc.text('COMPLETION STATUS:', 102, y);
-  doc.setFont('helvetica', 'bold');
-  doc.setTextColor(badgeColor[0], badgeColor[1], badgeColor[2]);
-  doc.text(`${completionStatusLabel} (${verifiedGreenCount}/${totalParts} parts)`, 144, y);
-
-  y += 5.5;
-  doc.setFont('helvetica', 'bold');
-  doc.setTextColor(55, 65, 81);
-  doc.text('PALLETS / PO:', 14, y);
-  doc.setFont('helvetica', 'normal');
-  doc.setTextColor(17, 24, 39);
-  doc.text(
-    `${delivery.palletCount ? `${delivery.palletCount} Pallets` : 'N/A'}${
-      delivery.orderNumber ? ` • PO: ${delivery.orderNumber}` : ''
-    }${delivery.carrier ? ` • ${delivery.carrier}` : ''}`,
-    46,
-    y
-  );
-
-  // Summary Metrics Box
-  y += 6;
-  doc.setFillColor(243, 244, 246);
-  doc.roundedRect(14, y, 182, 20, 2, 2, 'F');
-
-  const colWidth = 182 / 4;
-  const metrics = [
-    { label: 'TOTAL PARTS', value: `${totalParts}`, color: [31, 41, 55] },
-    { label: 'VERIFIED (GREEN)', value: `${verifiedGreenCount}`, color: [5, 150, 105] },
-    { label: 'QTY MISMATCH (ORANGE)', value: `${mismatchOrangeCount}`, color: [234, 88, 12] },
-    { label: 'NOT SCANNED (RED)', value: `${unscannedRedCount}`, color: [220, 38, 38] },
-  ];
-
-  metrics.forEach((m, i) => {
-    const x = 14 + i * colWidth;
-    doc.setFontSize(7);
-    doc.setFont('helvetica', 'bold');
-    doc.setTextColor(75, 85, 99);
-    doc.text(m.label, x + colWidth / 2, y + 7, { align: 'center' });
-
-    doc.setFontSize(13);
-    doc.setTextColor(m.color[0], m.color[1], m.color[2]);
-    doc.text(m.value, x + colWidth / 2, y + 16, { align: 'center' });
-  });
-
-  y += 26;
-
-  // Section Title + Legend
-  doc.setFontSize(10);
-  doc.setFont('helvetica', 'bold');
-  doc.setTextColor(17, 24, 39);
-  doc.text(
-    `PARTS VERIFICATION & SCAN ATTRIBUTION (${scannedTotalCount}/${totalParts} Scanned)`,
-    14,
-    y
-  );
-
-  const legendY = y - 3.3;
-  doc.setFillColor(220, 252, 231);
-  doc.setDrawColor(16, 185, 129);
-  doc.rect(128, legendY, 3, 3, 'FD');
-  doc.setFontSize(6);
-  doc.setTextColor(6, 95, 70);
-  doc.text('Verified', 132, legendY + 2.4);
-
-  doc.setFillColor(255, 237, 213);
-  doc.setDrawColor(249, 115, 22);
-  doc.rect(147, legendY, 3, 3, 'FD');
-  doc.setTextColor(154, 52, 18);
-  doc.text('Mismatch', 151, legendY + 2.4);
-
-  doc.setFillColor(254, 226, 226);
-  doc.setDrawColor(239, 68, 68);
-  doc.rect(167, legendY, 3, 3, 'FD');
-  doc.setTextColor(153, 27, 27);
-  doc.text('Unscanned', 171, legendY + 2.4);
-
-  y += 4;
-
-  const drawPartsTableHeader = (topY: number) => {
-    doc.setFillColor(31, 41, 55);
-    doc.rect(14, topY, 182, 7, 'F');
-    doc.setFontSize(6.5);
-    doc.setFont('helvetica', 'bold');
-    doc.setTextColor(255, 255, 255);
-    doc.text('NO.', 16.5, topY + 4.8);
-    doc.text('PART #', 25, topY + 4.8);
-    doc.text('DESCRIPTION', 56, topY + 4.8);
-    doc.text('REQ', 110, topY + 4.8, { align: 'center' });
-    doc.text('REC', 120, topY + 4.8, { align: 'center' });
-    doc.text('REM', 130, topY + 4.8, { align: 'center' });
-    doc.text('STATUS', 137, topY + 4.8);
-    doc.text('SCANNED BY / TIME', 158, topY + 4.8);
-    return topY + 7;
+  const continuationMeta: PageContinuationMeta = {
+    left: `${branding.businessName}  ·  Docket #${delivery.docketNumber} (${customerSupplierName})`,
+    right: 'Delivery Verification Report (Continued)',
   };
 
-  y = drawPartsTableHeader(y);
+  let y: number;
+  if (!options?.isSectionStartOnCurrentPage) {
+    y = renderCommercialHeader(doc, branding, {
+      documentTitle: 'DELIVERY VERIFICATION REPORT',
+      referenceLine: `Docket #${delivery.docketNumber}`,
+      subtitleLine: options?.sectionIndexLabel,
+      dateLine: `Delivery Date: ${formatReportDate(delivery.deliveryDate)}`,
+      badgeLabel: headerBadgeLabel,
+      badgeClassification: headerClassification,
+    });
+  } else {
+    // Clean commercial docket section header inside a multi-docket Group Report
+    y = TOP_START_Y;
+    doc.setFillColor(PALETTE.ink[0], PALETTE.ink[1], PALETTE.ink[2]);
+    doc.rect(MARGIN_X, y, CONTENT_W, 0.8, 'F');
+    y += 4;
 
-  for (let i = 0; i < partStates.length; i++) {
-    if (y > 272) {
-      doc.addPage();
-      y = 18;
-      y = drawPartsTableHeader(y);
-    }
-
-    const { part, state, requiredQty, receivedQty, remainingQty } = partStates[i];
-    const rowHeight = 7.4;
-
-    let rowFill: [number, number, number];
-    let leftStripeColor: [number, number, number];
-    let statusTextColor: [number, number, number];
-    let statusLabel: string;
-
-    if (state === 'verified') {
-      rowFill = [220, 252, 231];
-      leftStripeColor = [16, 185, 129];
-      statusTextColor = [6, 95, 70];
-      statusLabel = 'VERIFIED';
-    } else if (state === 'quantity_mismatch') {
-      rowFill = [255, 237, 213];
-      leftStripeColor = [249, 115, 22];
-      statusTextColor = [154, 52, 18];
-      statusLabel = `MISMATCH`;
-    } else {
-      rowFill = [254, 226, 226];
-      leftStripeColor = [239, 68, 68];
-      statusTextColor = [153, 27, 27];
-      statusLabel = 'PENDING';
-    }
-
-    doc.setFillColor(rowFill[0], rowFill[1], rowFill[2]);
-    doc.rect(14, y, 182, rowHeight, 'F');
-    doc.setFillColor(leftStripeColor[0], leftStripeColor[1], leftStripeColor[2]);
-    doc.rect(14, y, 2, rowHeight, 'F');
-    doc.setDrawColor(209, 213, 219);
-    doc.setLineWidth(0.15);
-    doc.line(14, y + rowHeight, 196, y + rowHeight);
-
-    const textY = y + 4.8;
-    const docketNo = part.itemNumber || String(part.docketLineIndex || i + 1);
+    const logoRes = tryDrawConfiguredLogo(doc, branding.logoDataUrl, MARGIN_X, y, 22, 9);
+    const titleX = logoRes.rendered ? MARGIN_X + logoRes.usedWidth + 3.5 : MARGIN_X;
 
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(6.6);
-    doc.setTextColor(17, 24, 39);
-    doc.text(String(docketNo), 17, textY);
-
-    const partNumDisplay =
-      part.partNumber.length > 16 ? part.partNumber.slice(0, 16) + '..' : part.partNumber;
-    doc.text(partNumDisplay, 25, textY);
-
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(6.4);
-    doc.setTextColor(31, 41, 55);
-    const specSuffix = [part.thickness, part.material].filter(Boolean).join(' ');
-    const fullDesc = specSuffix ? `${part.description} [${specSuffix}]` : part.description;
-    const descDisplay = fullDesc.length > 32 ? fullDesc.slice(0, 32) + '...' : fullDesc;
-    doc.text(descDisplay, 56, textY);
-
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(6.8);
-    doc.setTextColor(17, 24, 39);
-    doc.text(String(requiredQty), 110, textY, { align: 'center' });
-
-    doc.setTextColor(statusTextColor[0], statusTextColor[1], statusTextColor[2]);
-    doc.text(state === 'unscanned' ? '0' : String(receivedQty), 120, textY, { align: 'center' });
-
-    doc.setTextColor(remainingQty > 0 ? 185 : 6, remainingQty > 0 ? 28 : 95, remainingQty > 0 ? 28 : 70);
-    doc.text(String(remainingQty), 130, textY, { align: 'center' });
-
-    doc.setFontSize(6.2);
-    doc.setTextColor(statusTextColor[0], statusTextColor[1], statusTextColor[2]);
-    doc.text(statusLabel, 137, textY);
-
-    // Scanned by + timestamp attribution
-    const scannersLabel = formatPartScannersSummary(part, delivery.scanHistory);
-    const timeLabel = part.scannedAt
-      ? new Date(part.scannedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-      : '';
-    const combinedAttr =
-      scannersLabel !== '—' && timeLabel ? `${scannersLabel} (${timeLabel})` : scannersLabel;
-    doc.setFont('helvetica', scannersLabel !== '—' ? 'bold' : 'normal');
-    doc.setFontSize(6.1);
-    doc.setTextColor(31, 41, 55);
+    doc.setFontSize(7.4);
+    doc.setTextColor(PALETTE.slateMuted[0], PALETTE.slateMuted[1], PALETTE.slateMuted[2]);
     doc.text(
-      combinedAttr.length > 27 ? combinedAttr.slice(0, 27) + '..' : combinedAttr,
-      158,
-      textY
+      `${branding.businessName.toUpperCase()}${
+        options.sectionIndexLabel ? `  ·  ${options.sectionIndexLabel.toUpperCase()}` : ''
+      }`,
+      titleX,
+      y + 2.8
     );
 
-    y += rowHeight;
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(11);
+    doc.setTextColor(PALETTE.ink[0], PALETTE.ink[1], PALETTE.ink[2]);
+    doc.text(`Docket #${delivery.docketNumber} — ${customerSupplierName}`, titleX, y + 7.6);
+
+    const badgeW = Math.min(48, Math.max(32, headerBadgeLabel.length * 1.85 + 9));
+    drawStatusBadge(doc, RIGHT_X, y + 1.8, badgeW, 5.8, headerBadgeLabel, headerClassification, 'right', 6.3);
+
+    y += 11.5;
+    doc.setDrawColor(PALETTE.borderMedium[0], PALETTE.borderMedium[1], PALETTE.borderMedium[2]);
+    doc.setLineWidth(0.3);
+    doc.line(MARGIN_X, y, RIGHT_X, y);
+    y += 4.5;
   }
 
-  // Chronological Scan Attribution Audit Section
+  // --------------------------------------------------------------------------
+  // Structured Commercial Metadata Card (2-column layout with dynamic wrapping)
+  // --------------------------------------------------------------------------
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.3);
+  const supplierLines = doc.splitTextToSize(customerSupplierName, 56);
+  const docketLines = doc.splitTextToSize(delivery.docketNumber || '—', 52);
+  const poOrderText = delivery.orderNumber?.trim() || '—';
+  const logisticsParts = [
+    delivery.palletCount ? `${delivery.palletCount} Pallet${delivery.palletCount === 1 ? '' : 's'}` : null,
+    delivery.carrier?.trim() || null,
+  ].filter(Boolean);
+  const logisticsText = logisticsParts.length > 0 ? logisticsParts.join(' · ') : '—';
+  const statusSummaryText = `${completedCount} of ${totalParts} line items verified (${totalReceivedUnits}/${totalRequiredUnits} units)`;
+  const notesText = [delivery.notes?.trim(), delivery.separationReason?.trim()]
+    .filter(Boolean)
+    .join(' · ');
+  const notesLines = notesText ? doc.splitTextToSize(notesText, CONTENT_W - 28) : [];
+
+  const row1Lines = Math.max(docketLines.length, supplierLines.length, 1);
+  const row1H = row1Lines * 3.8 + 1.6;
+  const row2H = 5.4;
+  const row3H = 5.4;
+  const row4H = notesLines.length > 0 ? notesLines.length * 3.6 + 2.2 : 0;
+  const metaBoxH = 5.2 + row1H + row2H + row3H + row4H;
+
+  doc.setFillColor(PALETTE.surfaceZebra[0], PALETTE.surfaceZebra[1], PALETTE.surfaceZebra[2]);
+  doc.setDrawColor(PALETTE.borderLight[0], PALETTE.borderLight[1], PALETTE.borderLight[2]);
+  doc.setLineWidth(0.3);
+  doc.roundedRect(MARGIN_X, y, CONTENT_W, metaBoxH, 1.5, 1.5, 'FD');
+
+  let metaY = y + 4.8;
+  // Row 1
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.2);
+  doc.setTextColor(PALETTE.slateMuted[0], PALETTE.slateMuted[1], PALETTE.slateMuted[2]);
+  doc.text('DOCKET NUMBER', MARGIN_X + 3.5, metaY);
+  doc.text('CUSTOMER / SUPPLIER', MARGIN_X + 94, metaY);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.4);
+  doc.setTextColor(PALETTE.ink[0], PALETTE.ink[1], PALETTE.ink[2]);
+  doc.text(docketLines, MARGIN_X + 35, metaY);
+  doc.text(supplierLines, MARGIN_X + 134, metaY);
+
+  metaY += row1H;
+  // Row 2
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.2);
+  doc.setTextColor(PALETTE.slateMuted[0], PALETTE.slateMuted[1], PALETTE.slateMuted[2]);
+  doc.text('DELIVERY DATE', MARGIN_X + 3.5, metaY);
+  doc.text('PO / ORDER NO.', MARGIN_X + 94, metaY);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.2);
+  doc.setTextColor(PALETTE.slateDark[0], PALETTE.slateDark[1], PALETTE.slateDark[2]);
+  doc.text(formatReportDate(delivery.deliveryDate), MARGIN_X + 35, metaY);
+  doc.text(poOrderText, MARGIN_X + 134, metaY);
+
+  metaY += row2H;
+  // Row 3
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.2);
+  doc.setTextColor(PALETTE.slateMuted[0], PALETTE.slateMuted[1], PALETTE.slateMuted[2]);
+  doc.text('PALLETS / CARRIER', MARGIN_X + 3.5, metaY);
+  doc.text('VERIFICATION SUMMARY', MARGIN_X + 94, metaY);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.1);
+  doc.setTextColor(PALETTE.slateDark[0], PALETTE.slateDark[1], PALETTE.slateDark[2]);
+  doc.text(logisticsText, MARGIN_X + 35, metaY);
+
+  const summaryColors = getIndicatorColors(headerClassification);
+  doc.setFont('helvetica', 'bold');
+  doc.setTextColor(summaryColors.text[0], summaryColors.text[1], summaryColors.text[2]);
+  doc.text(statusSummaryText, MARGIN_X + 134, metaY);
+
+  if (notesLines.length > 0) {
+    metaY += row3H;
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.2);
+    doc.setTextColor(PALETTE.slateMuted[0], PALETTE.slateMuted[1], PALETTE.slateMuted[2]);
+    doc.text('NOTES', MARGIN_X + 3.5, metaY);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.8);
+    doc.setTextColor(PALETTE.slateBody[0], PALETTE.slateBody[1], PALETTE.slateBody[2]);
+    doc.text(notesLines, MARGIN_X + 24, metaY);
+  }
+
+  y += metaBoxH + 4.5;
+
+  // --------------------------------------------------------------------------
+  // Summary KPI Strip (5 Crisp Cards: Total, Completed, Partial, Outstanding, Discrepancies)
+  // --------------------------------------------------------------------------
+  const kpiGap = 2.5;
+  const kpiW = (CONTENT_W - kpiGap * 4) / 5;
+  const kpiH = 16.5;
+
+  const kpiCards: Array<{
+    label: string;
+    value: string;
+    sublabel: string;
+    fill: RgbColor;
+    border: RgbColor;
+    valueColor: RgbColor;
+    labelColor: RgbColor;
+  }> = [
+    {
+      label: 'TOTAL PARTS',
+      value: String(totalParts),
+      sublabel: `${totalRequiredUnits} units req.`,
+      fill: PALETTE.white,
+      border: PALETTE.borderMedium,
+      valueColor: PALETTE.ink,
+      labelColor: PALETTE.slateMuted,
+    },
+    {
+      label: 'COMPLETED',
+      value: String(completedCount),
+      sublabel: `${pct}% verified`,
+      fill: completedCount > 0 ? [240, 253, 244] : PALETTE.white,
+      border: completedCount > 0 ? PALETTE.completedBorder : PALETTE.borderLight,
+      valueColor: completedCount > 0 ? PALETTE.completedText : PALETTE.slateMuted,
+      labelColor: completedCount > 0 ? PALETTE.completedText : PALETTE.slateMuted,
+    },
+    {
+      label: 'PARTIAL',
+      value: String(partialCount),
+      sublabel: 'Awaiting balance',
+      fill: partialCount > 0 ? [255, 251, 235] : PALETTE.white,
+      border: partialCount > 0 ? PALETTE.partialBorder : PALETTE.borderLight,
+      valueColor: partialCount > 0 ? PALETTE.partialText : PALETTE.slateMuted,
+      labelColor: partialCount > 0 ? PALETTE.partialText : PALETTE.slateMuted,
+    },
+    {
+      label: 'OUTSTANDING',
+      value: String(outstandingCount),
+      sublabel: 'Not yet scanned',
+      fill: PALETTE.surfaceZebra,
+      border: PALETTE.borderLight,
+      valueColor: PALETTE.outstandingText,
+      labelColor: PALETTE.slateMuted,
+    },
+    {
+      label: 'DISCREPANCIES',
+      value: String(totalDiscrepancies),
+      sublabel: totalDiscrepancies > 0 ? 'Requires review' : 'None detected',
+      fill: totalDiscrepancies > 0 ? [254, 242, 242] : PALETTE.white,
+      border: totalDiscrepancies > 0 ? PALETTE.discrepancyBorder : PALETTE.borderLight,
+      valueColor: totalDiscrepancies > 0 ? PALETTE.discrepancyText : PALETTE.slateMuted,
+      labelColor: totalDiscrepancies > 0 ? PALETTE.discrepancyText : PALETTE.slateMuted,
+    },
+  ];
+
+  kpiCards.forEach((card, idx) => {
+    const cx = MARGIN_X + idx * (kpiW + kpiGap);
+    doc.setFillColor(card.fill[0], card.fill[1], card.fill[2]);
+    doc.setDrawColor(card.border[0], card.border[1], card.border[2]);
+    doc.setLineWidth(0.3);
+    doc.roundedRect(cx, y, kpiW, kpiH, 1.4, 1.4, 'FD');
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(6.2);
+    doc.setTextColor(card.labelColor[0], card.labelColor[1], card.labelColor[2]);
+    doc.text(card.label, cx + kpiW / 2, y + 4.4, { align: 'center' });
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(11.5);
+    doc.setTextColor(card.valueColor[0], card.valueColor[1], card.valueColor[2]);
+    doc.text(card.value, cx + kpiW / 2, y + 10.6, { align: 'center' });
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(6.0);
+    doc.setTextColor(PALETTE.slateMuted[0], PALETTE.slateMuted[1], PALETTE.slateMuted[2]);
+    doc.text(card.sublabel, cx + kpiW / 2, y + 14.4, { align: 'center' });
+  });
+
+  y += kpiH + 6.5;
+
+  // --------------------------------------------------------------------------
+  // Parts Verification Table (Keep-with-next, dynamic row heights, crisp legend)
+  // --------------------------------------------------------------------------
+  const PARTS_TABLE_HEADER_H = 7.5;
+  const SECTION_HEAD_H = 7;
+
+  // Column X positions across [14 .. 196] (182mm total)
+  const COL = {
+    accentW: 1.2,
+    noX: MARGIN_X + 2.5, // 16.5 (width ~9.5mm)
+    noW: 9.5,
+    partX: MARGIN_X + 13, // 27.0 (width 34mm)
+    partW: 33.5,
+    descX: MARGIN_X + 48, // 62.0 (width 53mm)
+    descW: 53,
+    reqRightX: MARGIN_X + 109.5, // 123.5
+    recRightX: MARGIN_X + 119.5, // 133.5
+    remRightX: MARGIN_X + 129.5, // 143.5
+    statusCenterX: MARGIN_X + 142.5, // 156.5 (badge width 21.5mm)
+    statusW: 21.5,
+    attrX: MARGIN_X + 155, // 169.0 (width 25.5mm)
+    attrW: 25.5,
+  };
+
+  interface PreparedPartRow {
+    classified: ClassifiedPdfPart;
+    noLines: string[];
+    partLines: string[];
+    descLines: string[];
+    specLine: string;
+    attrNameLines: string[];
+    attrTimeLine: string;
+    rowHeight: number;
+  }
+
+  const preparePartRow = (item: ClassifiedPdfPart, index: number): PreparedPartRow => {
+    const p = item.part;
+    const rawNo = p.itemNumber || String(p.docketLineIndex || index + 1);
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.0);
+    const noLines = doc.splitTextToSize(String(rawNo), COL.noW);
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.1);
+    const partLines = doc.splitTextToSize((p.partNumber || '—').trim(), COL.partW);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.0);
+    const descLines = doc.splitTextToSize((p.description || '—').trim(), COL.descW);
+
+    const specParts = [
+      p.thickness?.trim(),
+      p.material?.trim(),
+      p.revision?.trim() ? `Rev ${p.revision.trim()}` : null,
+      p.palletNumber !== undefined && p.palletNumber !== null && String(p.palletNumber).trim()
+        ? `Pallet ${String(p.palletNumber).trim()}`
+        : null,
+    ].filter(Boolean);
+    const specLine = specParts.join(' · ');
+
+    const scannersLabel = formatPartScannersSummary(p, delivery.scanHistory);
+    const timeLabel = formatTimeShort(p.scannedAt);
+    doc.setFont('helvetica', scannersLabel !== '—' ? 'bold' : 'normal');
+    doc.setFontSize(6.5);
+    const attrNameLines = doc.splitTextToSize(scannersLabel, COL.attrW);
+    const attrTimeLine = scannersLabel !== '—' && timeLabel ? timeLabel : '';
+
+    const leftTextH = Math.max(noLines.length * 3.3, partLines.length * 3.4);
+    const descTextH = descLines.length * 3.3 + (specLine ? 3.2 : 0);
+    const attrTextH = attrNameLines.length * 3.1 + (attrTimeLine ? 2.9 : 0);
+    const rowHeight = Math.max(8.2, leftTextH + 3.4, descTextH + 3.4, attrTextH + 3.4);
+
+    return {
+      classified: item,
+      noLines,
+      partLines,
+      descLines,
+      specLine,
+      attrNameLines,
+      attrTimeLine,
+      rowHeight,
+    };
+  };
+
+  const preparedRows = classifiedParts.map(preparePartRow);
+
+  const drawPartsSectionHeading = (topY: number): number => {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.5);
+    doc.setTextColor(PALETTE.ink[0], PALETTE.ink[1], PALETTE.ink[2]);
+    doc.text(`PARTS VERIFICATION SCHEDULE (${totalParts} Line Items)`, MARGIN_X, topY + 3.5);
+
+    // Inline crisp indicator legend on the right
+    const legendItems: Array<{ label: string; classification: PdfPartClassification }> = [
+      { label: 'Completed', classification: 'completed' },
+      { label: 'Partial', classification: 'partial' },
+      { label: 'Outstanding', classification: 'outstanding' },
+      { label: 'Discrepancy', classification: 'discrepancy' },
+    ];
+    let lx = RIGHT_X;
+    for (let idx = legendItems.length - 1; idx >= 0; idx--) {
+      const li = legendItems[idx];
+      const c = getIndicatorColors(li.classification);
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(6.3);
+      const tw = doc.getTextWidth(li.label);
+      lx -= tw;
+      doc.setTextColor(c.text[0], c.text[1], c.text[2]);
+      doc.text(li.label, lx, topY + 3.3);
+      lx -= 3.6;
+      doc.setFillColor(c.fill[0], c.fill[1], c.fill[2]);
+      doc.setDrawColor(c.border[0], c.border[1], c.border[2]);
+      doc.setLineWidth(0.22);
+      doc.roundedRect(lx, topY + 0.8, 2.5, 2.5, 0.4, 0.4, 'FD');
+      lx -= 3.5;
+    }
+
+    return topY + SECTION_HEAD_H;
+  };
+
+  const drawPartsTableHeader = (topY: number): number => {
+    doc.setFillColor(PALETTE.surfaceHeader[0], PALETTE.surfaceHeader[1], PALETTE.surfaceHeader[2]);
+    doc.rect(MARGIN_X, topY, CONTENT_W, PARTS_TABLE_HEADER_H, 'F');
+
+    doc.setDrawColor(PALETTE.borderMedium[0], PALETTE.borderMedium[1], PALETTE.borderMedium[2]);
+    doc.setLineWidth(0.25);
+    doc.line(MARGIN_X, topY, RIGHT_X, topY);
+
+    doc.setDrawColor(PALETTE.slateDark[0], PALETTE.slateDark[1], PALETTE.slateDark[2]);
+    doc.setLineWidth(0.45);
+    doc.line(MARGIN_X, topY + PARTS_TABLE_HEADER_H, RIGHT_X, topY + PARTS_TABLE_HEADER_H);
+
+    const textY = topY + 4.9;
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(6.6);
+    doc.setTextColor(PALETTE.slateDark[0], PALETTE.slateDark[1], PALETTE.slateDark[2]);
+    doc.text('NO.', COL.noX, textY);
+    doc.text('PART NUMBER', COL.partX, textY);
+    doc.text('DESCRIPTION & SPEC', COL.descX, textY);
+    doc.text('REQ', COL.reqRightX, textY, { align: 'right' });
+    doc.text('REC', COL.recRightX, textY, { align: 'right' });
+    doc.text('REM', COL.remRightX, textY, { align: 'right' });
+    doc.text('STATUS', COL.statusCenterX, textY, { align: 'center' });
+    doc.text('VERIFIED BY', COL.attrX, textY);
+
+    return topY + PARTS_TABLE_HEADER_H;
+  };
+
+  // Keep-with-next: ensure section heading + column header + first row fit cleanly before drawing
+  const firstPartRowH = preparedRows[0]?.rowHeight ?? 8.5;
+  if (y + SECTION_HEAD_H + PARTS_TABLE_HEADER_H + firstPartRowH > BOTTOM_SAFE_Y) {
+    y = addContinuationPage(doc, pageContinuationHeaders, continuationMeta);
+  }
+
+  y = drawPartsSectionHeading(y);
+  y = drawPartsTableHeader(y);
+
+  if (preparedRows.length === 0) {
+    doc.setFillColor(PALETTE.surfaceZebra[0], PALETTE.surfaceZebra[1], PALETTE.surfaceZebra[2]);
+    doc.rect(MARGIN_X, y, CONTENT_W, 10, 'F');
+    doc.setFont('helvetica', 'italic');
+    doc.setFontSize(8);
+    doc.setTextColor(PALETTE.slateMuted[0], PALETTE.slateMuted[1], PALETTE.slateMuted[2]);
+    doc.text('No line items recorded on this delivery docket.', PAGE_W / 2, y + 6.2, {
+      align: 'center',
+    });
+    y += 10;
+  } else {
+    for (let i = 0; i < preparedRows.length; i++) {
+      const row = preparedRows[i];
+      if (y + row.rowHeight > BOTTOM_SAFE_Y && y > CONT_BODY_START_Y + PARTS_TABLE_HEADER_H) {
+        y = addContinuationPage(doc, pageContinuationHeaders, continuationMeta);
+        y = drawPartsTableHeader(y);
+      }
+
+      const { classification, requiredQty, receivedQty, remainingQty, statusLabel } = row.classified;
+      const colors = getIndicatorColors(classification);
+
+      // Subtle alternating zebra background (with ultra-soft tint only on genuine discrepancies)
+      const rowBg: RgbColor =
+        classification === 'discrepancy'
+          ? PALETTE.discrepancyRowTint
+          : i % 2 === 1
+          ? PALETTE.surfaceZebra
+          : PALETTE.white;
+
+      doc.setFillColor(rowBg[0], rowBg[1], rowBg[2]);
+      doc.rect(MARGIN_X, y, CONTENT_W, row.rowHeight, 'F');
+
+      // Thin semantic status accent strip on left edge
+      doc.setFillColor(colors.accent[0], colors.accent[1], colors.accent[2]);
+      doc.rect(MARGIN_X, y, COL.accentW, row.rowHeight, 'F');
+
+      // Row hairline bottom border
+      doc.setDrawColor(PALETTE.borderLight[0], PALETTE.borderLight[1], PALETTE.borderLight[2]);
+      doc.setLineWidth(0.2);
+      doc.line(MARGIN_X, y + row.rowHeight, RIGHT_X, y + row.rowHeight);
+
+      const firstLineY = y + 4.4;
+
+      // NO.
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7.0);
+      doc.setTextColor(PALETTE.slateBody[0], PALETTE.slateBody[1], PALETTE.slateBody[2]);
+      doc.text(row.noLines, COL.noX, firstLineY);
+
+      // PART NUMBER
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7.1);
+      doc.setTextColor(PALETTE.ink[0], PALETTE.ink[1], PALETTE.ink[2]);
+      doc.text(row.partLines, COL.partX, firstLineY);
+
+      // DESCRIPTION + SPEC
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(7.0);
+      doc.setTextColor(PALETTE.slateDark[0], PALETTE.slateDark[1], PALETTE.slateDark[2]);
+      doc.text(row.descLines, COL.descX, firstLineY);
+      if (row.specLine) {
+        const specY = firstLineY + row.descLines.length * 3.3 + 0.3;
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(6.2);
+        doc.setTextColor(PALETTE.slateMuted[0], PALETTE.slateMuted[1], PALETTE.slateMuted[2]);
+        doc.text(doc.splitTextToSize(row.specLine, COL.descW).slice(0, 1), COL.descX, specY);
+      }
+
+      // QUANTITIES (aligned cleanly to baseline)
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(7.4);
+      doc.setTextColor(PALETTE.slateDark[0], PALETTE.slateDark[1], PALETTE.slateDark[2]);
+      doc.text(String(requiredQty), COL.reqRightX, firstLineY, { align: 'right' });
+
+      doc.setFont('helvetica', 'bold');
+      doc.setTextColor(colors.text[0], colors.text[1], colors.text[2]);
+      doc.text(String(receivedQty), COL.recRightX, firstLineY, { align: 'right' });
+
+      const remColor: RgbColor =
+        classification === 'discrepancy'
+          ? PALETTE.discrepancyText
+          : remainingQty === 0
+          ? PALETTE.completedText
+          : classification === 'partial'
+          ? PALETTE.partialText
+          : PALETTE.slateBody;
+      doc.setFont('helvetica', remainingQty > 0 ? 'bold' : 'normal');
+      doc.setTextColor(remColor[0], remColor[1], remColor[2]);
+      doc.text(String(remainingQty), COL.remRightX, firstLineY, { align: 'right' });
+
+      // STATUS PILL
+      drawStatusBadge(
+        doc,
+        COL.statusCenterX,
+        y + Math.max(1.5, (row.rowHeight - 4.8) / 2),
+        COL.statusW,
+        4.8,
+        statusLabel,
+        classification,
+        'center',
+        5.8
+      );
+
+      // VERIFIED BY / TIME
+      doc.setFont('helvetica', row.attrNameLines[0] !== '—' ? 'bold' : 'normal');
+      doc.setFontSize(6.5);
+      doc.setTextColor(
+        row.attrNameLines[0] !== '—' ? PALETTE.slateDark[0] : PALETTE.slateLight[0],
+        row.attrNameLines[0] !== '—' ? PALETTE.slateDark[1] : PALETTE.slateLight[1],
+        row.attrNameLines[0] !== '—' ? PALETTE.slateDark[2] : PALETTE.slateLight[2]
+      );
+      doc.text(row.attrNameLines, COL.attrX, firstLineY);
+      if (row.attrTimeLine) {
+        const tY = firstLineY + row.attrNameLines.length * 3.1 + 0.2;
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(6.0);
+        doc.setTextColor(PALETTE.slateMuted[0], PALETTE.slateMuted[1], PALETTE.slateMuted[2]);
+        doc.text(row.attrTimeLine, COL.attrX, tY);
+      }
+
+      y += row.rowHeight;
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // Unexpected Parts / Genuine Discrepancies Section (if any)
+  // --------------------------------------------------------------------------
+  if (delivery.unexpectedParts && delivery.unexpectedParts.length > 0) {
+    y += 7;
+    const UNEXP_HEAD_H = 6.5;
+    const UNEXP_TBL_HDR_H = 6.8;
+
+    const preparedUnexp = delivery.unexpectedParts.map((unexp, idx) => {
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(6.9);
+      const codeLines = doc.splitTextToSize(unexp.code || '—', 44);
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(6.8);
+      const noteText =
+        unexp.notes || unexp.recognizedDescription || 'Scanned code did not match docket line items';
+      const noteLines = doc.splitTextToSize(noteText, 64);
+      const h = Math.max(7.6, Math.max(codeLines.length, noteLines.length) * 3.3 + 3.2);
+      return { unexp, idx, codeLines, noteLines, h };
+    });
+
+    const firstUnexpH = preparedUnexp[0]?.h ?? 8;
+    if (y + UNEXP_HEAD_H + UNEXP_TBL_HDR_H + firstUnexpH > BOTTOM_SAFE_Y) {
+      y = addContinuationPage(doc, pageContinuationHeaders, continuationMeta);
+    }
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.2);
+    doc.setTextColor(PALETTE.discrepancyText[0], PALETTE.discrepancyText[1], PALETTE.discrepancyText[2]);
+    doc.text(
+      `UNEXPECTED PARTS / DISCREPANCIES (${delivery.unexpectedParts.length})`,
+      MARGIN_X,
+      y + 3.2
+    );
+    y += UNEXP_HEAD_H;
+
+    const drawUnexpectedHeader = (topY: number): number => {
+      doc.setFillColor(254, 242, 242);
+      doc.rect(MARGIN_X, topY, CONTENT_W, UNEXP_TBL_HDR_H, 'F');
+      doc.setDrawColor(PALETTE.discrepancyBorder[0], PALETTE.discrepancyBorder[1], PALETTE.discrepancyBorder[2]);
+      doc.setLineWidth(0.35);
+      doc.line(MARGIN_X, topY, RIGHT_X, topY);
+      doc.line(MARGIN_X, topY + UNEXP_TBL_HDR_H, RIGHT_X, topY + UNEXP_TBL_HDR_H);
+
+      const ty = topY + 4.5;
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(6.5);
+      doc.setTextColor(PALETTE.discrepancyText[0], PALETTE.discrepancyText[1], PALETTE.discrepancyText[2]);
+      doc.text('#', MARGIN_X + 2.5, ty);
+      doc.text('CODE SCANNED', MARGIN_X + 11, ty);
+      doc.text('TYPE', MARGIN_X + 58, ty);
+      doc.text('TIME', MARGIN_X + 78, ty);
+      doc.text('STATUS', MARGIN_X + 104, ty, { align: 'center' });
+      doc.text('DETAILS / NOTES', MARGIN_X + 118, ty);
+      return topY + UNEXP_TBL_HDR_H;
+    };
+
+    y = drawUnexpectedHeader(y);
+
+    for (const row of preparedUnexp) {
+      if (y + row.h > BOTTOM_SAFE_Y && y > CONT_BODY_START_Y + UNEXP_TBL_HDR_H) {
+        y = addContinuationPage(doc, pageContinuationHeaders, continuationMeta);
+        y = drawUnexpectedHeader(y);
+      }
+
+      const isResolved = Boolean(row.unexp.resolved);
+      const cls: PdfPartClassification = isResolved ? 'outstanding' : 'discrepancy';
+      const colors = getIndicatorColors(cls);
+
+      doc.setFillColor(
+        row.idx % 2 === 1 ? PALETTE.surfaceZebra[0] : PALETTE.white[0],
+        row.idx % 2 === 1 ? PALETTE.surfaceZebra[1] : PALETTE.white[1],
+        row.idx % 2 === 1 ? PALETTE.surfaceZebra[2] : PALETTE.white[2]
+      );
+      doc.rect(MARGIN_X, y, CONTENT_W, row.h, 'F');
+      doc.setFillColor(colors.accent[0], colors.accent[1], colors.accent[2]);
+      doc.rect(MARGIN_X, y, 1.2, row.h, 'F');
+      doc.setDrawColor(PALETTE.borderLight[0], PALETTE.borderLight[1], PALETTE.borderLight[2]);
+      doc.setLineWidth(0.2);
+      doc.line(MARGIN_X, y + row.h, RIGHT_X, y + row.h);
+
+      const ly = y + 4.2;
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(6.9);
+      doc.setTextColor(PALETTE.slateBody[0], PALETTE.slateBody[1], PALETTE.slateBody[2]);
+      doc.text(String(row.idx + 1), MARGIN_X + 2.5, ly);
+
+      doc.setTextColor(PALETTE.ink[0], PALETTE.ink[1], PALETTE.ink[2]);
+      doc.text(row.codeLines, MARGIN_X + 11, ly);
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(6.7);
+      doc.setTextColor(PALETTE.slateBody[0], PALETTE.slateBody[1], PALETTE.slateBody[2]);
+      doc.text((row.unexp.codeType || 'SCAN').toUpperCase(), MARGIN_X + 58, ly);
+      doc.text(formatDateTimeCompact(row.unexp.scannedAt), MARGIN_X + 78, ly);
+
+      drawStatusBadge(
+        doc,
+        MARGIN_X + 104,
+        y + Math.max(1.4, (row.h - 4.6) / 2),
+        20,
+        4.6,
+        isResolved ? 'RESOLVED' : 'DISCREPANCY',
+        cls,
+        'center',
+        5.6
+      );
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(6.8);
+      doc.setTextColor(PALETTE.slateBody[0], PALETTE.slateBody[1], PALETTE.slateBody[2]);
+      doc.text(row.noteLines, MARGIN_X + 118, ly);
+
+      y += row.h;
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // Chronological Scan Attribution Audit Table (if any)
+  // --------------------------------------------------------------------------
   const validScanEvents = (delivery.scanHistory || []).filter(
     (ev) => ev.status !== 'part_added' && ev.status !== 'part_edited' && ev.status !== 'part_deleted'
   );
   if (validScanEvents.length > 0) {
-    y += 7;
-    if (y > 252) {
-      doc.addPage();
-      y = 20;
-    }
-    doc.setFontSize(9.5);
-    doc.setFont('helvetica', 'bold');
-    doc.setTextColor(17, 24, 39);
-    doc.text(`SCANNING ATTRIBUTION HISTORY (${validScanEvents.length} Events)`, 14, y);
-    y += 5;
+    y += 7.5;
+    const HIST_HEAD_H = 6.5;
+    const HIST_TBL_HDR_H = 6.8;
 
-    for (let idx = 0; idx < Math.min(validScanEvents.length, 40); idx++) {
-      if (y > 276) {
-        doc.addPage();
-        y = 20;
-      }
-      const ev = validScanEvents[idx];
-      doc.setFontSize(7);
-      doc.setFont('helvetica', 'normal');
-      doc.setTextColor(55, 65, 81);
-      const who = ev.employeeName || 'Workshop Operator';
-      const ts = new Date(ev.timestamp).toLocaleString();
+    const preparedEvents = validScanEvents.map((ev, idx) => {
+      const who = (ev.employeeName || 'Workshop Operator').trim();
+      const ts = formatDateTimeCompact(ev.timestamp);
+      const partRef = (ev.partNumber || ev.code || '—').trim();
       const qtyTxt = ev.addedQuantity
-        ? `+${ev.addedQuantity} (Total ${ev.receivedQuantity ?? ev.addedQuantity}/${ev.requiredQuantity ?? '?'})`
+        ? `+${ev.addedQuantity} (${ev.receivedQuantity ?? ev.addedQuantity}/${ev.requiredQuantity ?? '?'})`
         : ev.receivedQuantity !== undefined
         ? `${ev.receivedQuantity}/${ev.requiredQuantity ?? '?'}`
-        : '';
-      const line = `${idx + 1}. ${ev.partNumber || ev.code} ${qtyTxt ? `[Qty ${qtyTxt}] ` : ''}— Scanned by ${who} via ${(
-        ev.codeType || 'SCAN'
-      ).toUpperCase()} at ${ts}`;
-      doc.text(line.slice(0, 118), 16, y);
-      y += 4.5;
-    }
-  }
+        : '—';
 
-  // Unexpected Parts if any
-  if (delivery.unexpectedParts.length > 0) {
-    y += 5;
-    if (y > 250) {
-      doc.addPage();
-      y = 20;
-    }
-    doc.setFontSize(9.5);
-    doc.setFont('helvetica', 'bold');
-    doc.setTextColor(220, 38, 38);
-    doc.text(`UNEXPECTED PARTS SCANNED (${delivery.unexpectedParts.length})`, 14, y);
-    y += 5;
-
-    delivery.unexpectedParts.forEach((unexp, idx) => {
-      if (y > 276) {
-        doc.addPage();
-        y = 20;
-      }
-      doc.setFontSize(7);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(6.7);
+      const partLines = doc.splitTextToSize(partRef, 44);
       doc.setFont('helvetica', 'normal');
-      doc.setTextColor(55, 65, 81);
-      doc.text(
-        `${idx + 1}. Code: ${unexp.code} [${unexp.codeType.toUpperCase()}] - Scanned: ${new Date(
-          unexp.scannedAt
-        ).toLocaleTimeString()} - Notes: ${unexp.notes || 'No match on docket'}`,
-        16,
-        y
-      );
-      y += 4.5;
+      doc.setFontSize(6.6);
+      const whoLines = doc.splitTextToSize(who, 34);
+      const h = Math.max(7.0, Math.max(partLines.length, whoLines.length) * 3.1 + 3.0);
+
+      let eventCls: PdfPartClassification = 'outstanding';
+      if (ev.status === 'match_success' || ev.status === 'manual_ticked') {
+        eventCls = 'completed';
+      } else if (ev.status === 'unexpected_warning') {
+        eventCls = 'discrepancy';
+      } else if (ev.status === 'quantity_mismatch') {
+        eventCls =
+          ev.requiredQuantity !== undefined &&
+          ev.receivedQuantity !== undefined &&
+          ev.receivedQuantity > ev.requiredQuantity
+            ? 'discrepancy'
+            : 'partial';
+      }
+
+      return { ev, idx, ts, partLines, qtyTxt, whoLines, eventCls, h };
     });
+
+    const firstEvH = preparedEvents[0]?.h ?? 7.5;
+    if (y + HIST_HEAD_H + HIST_TBL_HDR_H + firstEvH > BOTTOM_SAFE_Y) {
+      y = addContinuationPage(doc, pageContinuationHeaders, continuationMeta);
+    }
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.2);
+    doc.setTextColor(PALETTE.ink[0], PALETTE.ink[1], PALETTE.ink[2]);
+    doc.text(
+      `SCAN ATTRIBUTION & AUDIT TRAIL (${validScanEvents.length} Events)`,
+      MARGIN_X,
+      y + 3.2
+    );
+    y += HIST_HEAD_H;
+
+    const drawAuditHeader = (topY: number): number => {
+      doc.setFillColor(PALETTE.surfaceHeader[0], PALETTE.surfaceHeader[1], PALETTE.surfaceHeader[2]);
+      doc.rect(MARGIN_X, topY, CONTENT_W, HIST_TBL_HDR_H, 'F');
+      doc.setDrawColor(PALETTE.borderMedium[0], PALETTE.borderMedium[1], PALETTE.borderMedium[2]);
+      doc.setLineWidth(0.25);
+      doc.line(MARGIN_X, topY, RIGHT_X, topY);
+      doc.setDrawColor(PALETTE.slateDark[0], PALETTE.slateDark[1], PALETTE.slateDark[2]);
+      doc.setLineWidth(0.4);
+      doc.line(MARGIN_X, topY + HIST_TBL_HDR_H, RIGHT_X, topY + HIST_TBL_HDR_H);
+
+      const ty = topY + 4.5;
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(6.4);
+      doc.setTextColor(PALETTE.slateDark[0], PALETTE.slateDark[1], PALETTE.slateDark[2]);
+      doc.text('#', MARGIN_X + 2.5, ty);
+      doc.text('TIMESTAMP', MARGIN_X + 11, ty);
+      doc.text('PART / SCANNED CODE', MARGIN_X + 46, ty);
+      doc.text('METHOD', MARGIN_X + 94, ty);
+      doc.text('QUANTITY', MARGIN_X + 116, ty);
+      doc.text('OPERATOR', MARGIN_X + 144, ty);
+      return topY + HIST_TBL_HDR_H;
+    };
+
+    y = drawAuditHeader(y);
+
+    for (const row of preparedEvents) {
+      if (y + row.h > BOTTOM_SAFE_Y && y > CONT_BODY_START_Y + HIST_TBL_HDR_H) {
+        y = addContinuationPage(doc, pageContinuationHeaders, continuationMeta);
+        y = drawAuditHeader(y);
+      }
+
+      const rowBg = row.idx % 2 === 1 ? PALETTE.surfaceZebra : PALETTE.white;
+      const evColors = getIndicatorColors(row.eventCls);
+
+      doc.setFillColor(rowBg[0], rowBg[1], rowBg[2]);
+      doc.rect(MARGIN_X, y, CONTENT_W, row.h, 'F');
+      doc.setDrawColor(PALETTE.borderLight[0], PALETTE.borderLight[1], PALETTE.borderLight[2]);
+      doc.setLineWidth(0.18);
+      doc.line(MARGIN_X, y + row.h, RIGHT_X, y + row.h);
+
+      const ly = y + 4.1;
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(6.6);
+      doc.setTextColor(PALETTE.slateMuted[0], PALETTE.slateMuted[1], PALETTE.slateMuted[2]);
+      doc.text(String(row.idx + 1), MARGIN_X + 2.5, ly);
+      doc.text(row.ts, MARGIN_X + 11, ly);
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(6.7);
+      doc.setTextColor(PALETTE.ink[0], PALETTE.ink[1], PALETTE.ink[2]);
+      doc.text(row.partLines, MARGIN_X + 46, ly);
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(6.5);
+      doc.setTextColor(PALETTE.slateBody[0], PALETTE.slateBody[1], PALETTE.slateBody[2]);
+      doc.text((row.ev.codeType || 'SCAN').toUpperCase(), MARGIN_X + 94, ly);
+
+      doc.setFont('helvetica', 'bold');
+      doc.setTextColor(evColors.text[0], evColors.text[1], evColors.text[2]);
+      doc.text(row.qtyTxt, MARGIN_X + 116, ly);
+
+      doc.setFont('helvetica', 'normal');
+      doc.setTextColor(PALETTE.slateDark[0], PALETTE.slateDark[1], PALETTE.slateDark[2]);
+      doc.text(row.whoLines, MARGIN_X + 144, ly);
+
+      y += row.h;
+    }
   }
 }
 
+// ============================================================================
+// Public PDF Document Builders
+// ============================================================================
 export function createDeliveryPdfDoc(delivery: Delivery): jsPDF {
   const doc = new jsPDF({
     orientation: 'portrait',
@@ -449,22 +1425,15 @@ export function createDeliveryPdfDoc(delivery: Delivery): jsPDF {
     format: 'a4',
   });
 
-  renderSingleDeliveryContent(doc, delivery);
+  const branding = resolveActiveBusinessBranding();
+  const pageContinuationHeaders = new Map<number, PageContinuationMeta>();
 
-  const bizName = getActiveBusinessLabel();
-  const pageCount = (doc as any).internal.getNumberOfPages();
-  for (let p = 1; p <= pageCount; p++) {
-    doc.setPage(p);
-    doc.setFontSize(7);
-    doc.setFont('helvetica', 'normal');
-    doc.setTextColor(156, 163, 175);
-    doc.text(
-      `${bizName ? `${bizName} • ` : ''}${BRANDING.appName} Verification Report • Docket ${delivery.docketNumber} (${delivery.supplier}) • Generated ${new Date().toLocaleString()} • Page ${p} of ${pageCount}`,
-      105,
-      290,
-      { align: 'center' }
-    );
-  }
+  renderSingleDeliveryContent(doc, delivery, branding, pageContinuationHeaders);
+
+  const footerDocRef = `Docket #${delivery.docketNumber}  ·  ${
+    delivery.supplier || 'Delivery Verification'
+  }`;
+  applyHeadersAndFooters(doc, branding, pageContinuationHeaders, footerDocRef);
 
   return doc;
 }
@@ -476,149 +1445,348 @@ export function createGroupPdfDoc(group: DocketGroup, memberDeliveries: Delivery
     format: 'a4',
   });
 
+  const branding = resolveActiveBusinessBranding();
+  const pageContinuationHeaders = new Map<number, PageContinuationMeta>();
   const orderedDeliveries = [...memberDeliveries];
-  const totalPartsCount = orderedDeliveries.reduce((acc, d) => acc + d.parts.length, 0);
-  const verifiedPartsCount = orderedDeliveries.reduce(
-    (acc, d) =>
-      acc + d.parts.filter((p) => getPartVerificationState(p).state === 'verified').length,
-    0
-  );
-  const totalReqQty = orderedDeliveries.reduce(
-    (acc, d) => acc + d.parts.reduce((s, p) => s + Math.max(1, p.quantity ?? 1), 0),
-    0
-  );
-  const totalRecQty = orderedDeliveries.reduce(
-    (acc, d) => acc + d.parts.reduce((s, p) => s + getPartVerificationState(p).receivedQty, 0),
-    0
-  );
-  const totalRemQty = Math.max(0, totalReqQty - totalRecQty);
-  const overallPct = totalPartsCount > 0 ? Math.round((verifiedPartsCount / totalPartsCount) * 100) : 0;
 
-  const badgeColor: [number, number, number] =
-    overallPct === 100 && totalPartsCount > 0
-      ? [16, 185, 129]
-      : verifiedPartsCount > 0
-      ? [245, 158, 11]
-      : [100, 116, 139];
+  // Aggregate accurate classification counts across all member deliveries
+  let totalPartsCount = 0;
+  let completedPartsCount = 0;
+  let partialPartsCount = 0;
+  let outstandingPartsCount = 0;
+  let discrepancyCount = 0;
+  let totalReqQty = 0;
+  let totalRecQty = 0;
 
-  const bizName = getActiveBusinessLabel();
-  renderBannerHeader(
-    doc,
-    `GROUP: ${group.name.slice(0, 28)}`,
-    `${bizName ? `${bizName} • ` : ''}${BRANDING.appName} Docket Group Report • ${orderedDeliveries.length} Delivery Dockets`,
-    `${overallPct}% VERIFIED`,
-    badgeColor
-  );
-
-  let y = 47;
-  doc.setFontSize(8.5);
-  doc.setFont('helvetica', 'bold');
-  doc.setTextColor(55, 65, 81);
-  doc.text('DOCKET GROUP:', 14, y);
-  doc.setFont('helvetica', 'normal');
-  doc.setTextColor(17, 24, 39);
-  doc.text(group.name, 46, y);
-
-  doc.setFont('helvetica', 'bold');
-  doc.setTextColor(55, 65, 81);
-  doc.text('CREATED BY:', 118, y);
-  doc.setFont('helvetica', 'normal');
-  doc.setTextColor(17, 24, 39);
-  doc.text(group.createdBy || 'Workshop Team', 146, y);
-
-  y += 6.5;
-  doc.setFillColor(243, 244, 246);
-  doc.roundedRect(14, y, 182, 20, 2, 2, 'F');
-  const colW = 182 / 4;
-  [
-    { label: 'INCLUDED DOCKETS', val: String(orderedDeliveries.length), color: [31, 41, 55] },
-    { label: 'VERIFIED PARTS', val: `${verifiedPartsCount}/${totalPartsCount}`, color: [5, 150, 105] },
-    { label: 'TOTAL SCANNED QTY', val: `${totalRecQty}/${totalReqQty}`, color: [37, 99, 235] },
-    { label: 'REMAINING QTY', val: String(totalRemQty), color: totalRemQty > 0 ? [220, 38, 38] : [5, 150, 105] },
-  ].forEach((m, i) => {
-    const x = 14 + i * colW;
-    doc.setFontSize(7);
-    doc.setFont('helvetica', 'bold');
-    doc.setTextColor(75, 85, 99);
-    doc.text(m.label, x + colW / 2, y + 7, { align: 'center' });
-    doc.setFontSize(12.5);
-    doc.setTextColor(m.color[0], m.color[1], m.color[2]);
-    doc.text(m.val, x + colW / 2, y + 16, { align: 'center' });
+  orderedDeliveries.forEach((d) => {
+    totalPartsCount += d.parts.length;
+    d.parts.forEach((p) => {
+      const c = classifyPartForPdf(p);
+      totalReqQty += c.requiredQty;
+      totalRecQty += Math.max(0, c.receivedQty);
+      if (c.classification === 'completed') completedPartsCount++;
+      else if (c.classification === 'partial') partialPartsCount++;
+      else if (c.classification === 'discrepancy') discrepancyCount++;
+      else outstandingPartsCount++;
+    });
+    discrepancyCount += (d.unexpectedParts || []).filter((u) => !u.resolved).length;
   });
 
-  y += 28;
-  doc.setFontSize(10);
-  doc.setFont('helvetica', 'bold');
-  doc.setTextColor(17, 24, 39);
-  doc.text('INCLUDED DELIVERY DOCKETS SUMMARY', 14, y);
-  y += 4;
+  const overallPct = totalPartsCount > 0 ? Math.round((completedPartsCount / totalPartsCount) * 100) : 0;
 
-  // Summary table header
-  doc.setFillColor(31, 41, 55);
-  doc.rect(14, y, 182, 7, 'F');
-  doc.setFontSize(7);
-  doc.setFont('helvetica', 'bold');
-  doc.setTextColor(255, 255, 255);
-  doc.text('#', 17, y + 4.8);
-  doc.text('DOCKET NUMBER', 26, y + 4.8);
-  doc.text('CUSTOMER / SUPPLIER', 72, y + 4.8);
-  doc.text('DATE', 124, y + 4.8);
-  doc.text('PARTS', 152, y + 4.8, { align: 'center' });
-  doc.text('PROGRESS', 178, y + 4.8, { align: 'center' });
-  y += 7;
+  let groupClassification: PdfPartClassification = 'outstanding';
+  let groupBadgeLabel = 'OUTSTANDING · 0%';
+  if (discrepancyCount > 0) {
+    groupClassification = 'discrepancy';
+    groupBadgeLabel = `DISCREPANCIES (${discrepancyCount})`;
+  } else if (totalPartsCount > 0 && completedPartsCount === totalPartsCount) {
+    groupClassification = 'completed';
+    groupBadgeLabel = 'COMPLETED · 100%';
+  } else if (completedPartsCount > 0 || partialPartsCount > 0) {
+    groupClassification = 'partial';
+    groupBadgeLabel = `PARTIAL · ${overallPct}%`;
+  }
 
-  orderedDeliveries.forEach((del, idx) => {
-    if (y > 272) {
-      doc.addPage();
-      y = 20;
-    }
-    const vCount = del.parts.filter((p) => getPartVerificationState(p).state === 'verified').length;
-    const pct = del.parts.length > 0 ? Math.round((vCount / del.parts.length) * 100) : 0;
-    doc.setFillColor(idx % 2 === 0 ? 249 : 255, idx % 2 === 0 ? 250 : 255, idx % 2 === 0 ? 251 : 255);
-    doc.rect(14, y, 182, 6.8, 'F');
-    doc.setDrawColor(229, 231, 235);
-    doc.line(14, y + 6.8, 196, y + 6.8);
-    doc.setFontSize(7.2);
+  let y = renderCommercialHeader(doc, branding, {
+    documentTitle: 'DOCKET GROUP REPORT',
+    referenceLine: group.name,
+    subtitleLine: `${orderedDeliveries.length} Delivery Docket${orderedDeliveries.length === 1 ? '' : 's'}`,
+    dateLine: `Created: ${formatReportDate(group.createdAt)}`,
+    badgeLabel: groupBadgeLabel,
+    badgeClassification: groupClassification,
+  });
+
+  // Group Metadata Card
+  const groupNameLines = doc.splitTextToSize(group.name || '—', 58);
+  const metaRow1H = Math.max(1, groupNameLines.length) * 3.8 + 1.6;
+  const groupMetaH = 5.0 + metaRow1H + 5.2;
+
+  doc.setFillColor(PALETTE.surfaceZebra[0], PALETTE.surfaceZebra[1], PALETTE.surfaceZebra[2]);
+  doc.setDrawColor(PALETTE.borderLight[0], PALETTE.borderLight[1], PALETTE.borderLight[2]);
+  doc.setLineWidth(0.3);
+  doc.roundedRect(MARGIN_X, y, CONTENT_W, groupMetaH, 1.5, 1.5, 'FD');
+
+  let my = y + 4.8;
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.2);
+  doc.setTextColor(PALETTE.slateMuted[0], PALETTE.slateMuted[1], PALETTE.slateMuted[2]);
+  doc.text('GROUP NAME', MARGIN_X + 3.5, my);
+  doc.text('CREATED BY', MARGIN_X + 98, my);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.4);
+  doc.setTextColor(PALETTE.ink[0], PALETTE.ink[1], PALETTE.ink[2]);
+  doc.text(groupNameLines, MARGIN_X + 31, my);
+  doc.setFont('helvetica', 'normal');
+  doc.text(group.createdBy || 'Workshop Team', MARGIN_X + 126, my);
+
+  my += metaRow1H;
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.2);
+  doc.setTextColor(PALETTE.slateMuted[0], PALETTE.slateMuted[1], PALETTE.slateMuted[2]);
+  doc.text('DOCKETS IN GROUP', MARGIN_X + 3.5, my);
+  doc.text('UNITS RECEIVED', MARGIN_X + 98, my);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.2);
+  doc.setTextColor(PALETTE.slateDark[0], PALETTE.slateDark[1], PALETTE.slateDark[2]);
+  doc.text(`${orderedDeliveries.length} Delivery Dockets`, MARGIN_X + 36, my);
+  doc.setFont('helvetica', 'bold');
+  doc.text(`${totalRecQty} of ${totalReqQty} total units`, MARGIN_X + 126, my);
+
+  y += groupMetaH + 4.5;
+
+  // Group KPI Strip (5 Cards matching single-docket visual language)
+  const kpiGap = 2.5;
+  const kpiW = (CONTENT_W - kpiGap * 4) / 5;
+  const kpiH = 16.5;
+  const groupKpis = [
+    {
+      label: 'TOTAL PARTS',
+      value: String(totalPartsCount),
+      sublabel: `${orderedDeliveries.length} dockets`,
+      fill: PALETTE.white,
+      border: PALETTE.borderMedium,
+      valueColor: PALETTE.ink,
+      labelColor: PALETTE.slateMuted,
+    },
+    {
+      label: 'COMPLETED',
+      value: String(completedPartsCount),
+      sublabel: `${overallPct}% verified`,
+      fill: completedPartsCount > 0 ? ([240, 253, 244] as RgbColor) : PALETTE.white,
+      border: completedPartsCount > 0 ? PALETTE.completedBorder : PALETTE.borderLight,
+      valueColor: completedPartsCount > 0 ? PALETTE.completedText : PALETTE.slateMuted,
+      labelColor: completedPartsCount > 0 ? PALETTE.completedText : PALETTE.slateMuted,
+    },
+    {
+      label: 'PARTIAL',
+      value: String(partialPartsCount),
+      sublabel: 'In progress',
+      fill: partialPartsCount > 0 ? ([255, 251, 235] as RgbColor) : PALETTE.white,
+      border: partialPartsCount > 0 ? PALETTE.partialBorder : PALETTE.borderLight,
+      valueColor: partialPartsCount > 0 ? PALETTE.partialText : PALETTE.slateMuted,
+      labelColor: partialPartsCount > 0 ? PALETTE.partialText : PALETTE.slateMuted,
+    },
+    {
+      label: 'OUTSTANDING',
+      value: String(outstandingPartsCount),
+      sublabel: 'Pending scan',
+      fill: PALETTE.surfaceZebra,
+      border: PALETTE.borderLight,
+      valueColor: PALETTE.outstandingText,
+      labelColor: PALETTE.slateMuted,
+    },
+    {
+      label: 'DISCREPANCIES',
+      value: String(discrepancyCount),
+      sublabel: discrepancyCount > 0 ? 'Flagged items' : 'None detected',
+      fill: discrepancyCount > 0 ? ([254, 242, 242] as RgbColor) : PALETTE.white,
+      border: discrepancyCount > 0 ? PALETTE.discrepancyBorder : PALETTE.borderLight,
+      valueColor: discrepancyCount > 0 ? PALETTE.discrepancyText : PALETTE.slateMuted,
+      labelColor: discrepancyCount > 0 ? PALETTE.discrepancyText : PALETTE.slateMuted,
+    },
+  ];
+
+  groupKpis.forEach((card, idx) => {
+    const cx = MARGIN_X + idx * (kpiW + kpiGap);
+    doc.setFillColor(card.fill[0], card.fill[1], card.fill[2]);
+    doc.setDrawColor(card.border[0], card.border[1], card.border[2]);
+    doc.setLineWidth(0.3);
+    doc.roundedRect(cx, y, kpiW, kpiH, 1.4, 1.4, 'FD');
+
     doc.setFont('helvetica', 'bold');
-    doc.setTextColor(17, 24, 39);
-    doc.text(String(idx + 1), 17, y + 4.6);
-    doc.text(del.docketNumber, 26, y + 4.6);
+    doc.setFontSize(6.2);
+    doc.setTextColor(card.labelColor[0], card.labelColor[1], card.labelColor[2]);
+    doc.text(card.label, cx + kpiW / 2, y + 4.4, { align: 'center' });
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(11.5);
+    doc.setTextColor(card.valueColor[0], card.valueColor[1], card.valueColor[2]);
+    doc.text(card.value, cx + kpiW / 2, y + 10.6, { align: 'center' });
+
     doc.setFont('helvetica', 'normal');
-    doc.text((del.supplier || '').slice(0, 26), 72, y + 4.6);
-    doc.text(del.deliveryDate || '—', 124, y + 4.6);
-    doc.text(`${vCount}/${del.parts.length}`, 152, y + 4.6, { align: 'center' });
-    doc.setFont('helvetica', 'bold');
-    doc.setTextColor(pct === 100 ? 5 : 17, pct === 100 ? 150 : 24, pct === 100 ? 105 : 39);
-    doc.text(`${pct}%`, 178, y + 4.6, { align: 'center' });
-    y += 6.8;
+    doc.setFontSize(6.0);
+    doc.setTextColor(PALETTE.slateMuted[0], PALETTE.slateMuted[1], PALETTE.slateMuted[2]);
+    doc.text(card.sublabel, cx + kpiW / 2, y + 14.4, { align: 'center' });
   });
 
-  // Render each member docket on its own separate section page(s)
+  y += kpiH + 6.5;
+
+  // Included Dockets Summary Table
+  const groupContMeta: PageContinuationMeta = {
+    left: `${branding.businessName}  ·  Group: ${group.name}`,
+    right: 'Included Delivery Dockets Summary (Continued)',
+  };
+
+  const SUM_HEAD_H = 6.8;
+  const SUM_TBL_HDR_H = 7.2;
+
+  const preparedSummaryRows = orderedDeliveries.map((del, idx) => {
+    const clsParts = del.parts.map(classifyPartForPdf);
+    const comp = clsParts.filter((c) => c.classification === 'completed').length;
+    const part = clsParts.filter((c) => c.classification === 'partial').length;
+    const disc =
+      clsParts.filter((c) => c.classification === 'discrepancy').length +
+      (del.unexpectedParts || []).filter((u) => !u.resolved).length;
+    const reqU = clsParts.reduce((s, c) => s + c.requiredQty, 0);
+    const recU = clsParts.reduce((s, c) => s + Math.max(0, c.receivedQty), 0);
+    const delPct = del.parts.length > 0 ? Math.round((comp / del.parts.length) * 100) : 0;
+
+    let rowCls: PdfPartClassification = 'outstanding';
+    let rowStatus = 'OUTSTANDING';
+    if (disc > 0) {
+      rowCls = 'discrepancy';
+      rowStatus = `DISCREPANCY (${disc})`;
+    } else if (del.parts.length > 0 && comp === del.parts.length) {
+      rowCls = 'completed';
+      rowStatus = 'COMPLETED';
+    } else if (comp > 0 || part > 0) {
+      rowCls = 'partial';
+      rowStatus = `PARTIAL · ${delPct}%`;
+    }
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.2);
+    const docketLines = doc.splitTextToSize(del.docketNumber || '—', 34);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.1);
+    const supLines = doc.splitTextToSize(del.supplier || '—', 52);
+    const h = Math.max(8.0, Math.max(docketLines.length, supLines.length) * 3.4 + 3.4);
+
+    return {
+      del,
+      idx,
+      docketLines,
+      supLines,
+      comp,
+      reqU,
+      recU,
+      rowCls,
+      rowStatus,
+      h,
+    };
+  });
+
+  const firstSumRowH = preparedSummaryRows[0]?.h ?? 8;
+  if (y + SUM_HEAD_H + SUM_TBL_HDR_H + firstSumRowH > BOTTOM_SAFE_Y) {
+    y = addContinuationPage(doc, pageContinuationHeaders, groupContMeta);
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  doc.setTextColor(PALETTE.ink[0], PALETTE.ink[1], PALETTE.ink[2]);
+  doc.text('INCLUDED DELIVERY DOCKETS SUMMARY', MARGIN_X, y + 3.4);
+  y += SUM_HEAD_H;
+
+  const drawGroupSummaryHeader = (topY: number): number => {
+    doc.setFillColor(PALETTE.surfaceHeader[0], PALETTE.surfaceHeader[1], PALETTE.surfaceHeader[2]);
+    doc.rect(MARGIN_X, topY, CONTENT_W, SUM_TBL_HDR_H, 'F');
+    doc.setDrawColor(PALETTE.borderMedium[0], PALETTE.borderMedium[1], PALETTE.borderMedium[2]);
+    doc.setLineWidth(0.25);
+    doc.line(MARGIN_X, topY, RIGHT_X, topY);
+    doc.setDrawColor(PALETTE.slateDark[0], PALETTE.slateDark[1], PALETTE.slateDark[2]);
+    doc.setLineWidth(0.45);
+    doc.line(MARGIN_X, topY + SUM_TBL_HDR_H, RIGHT_X, topY + SUM_TBL_HDR_H);
+
+    const ty = topY + 4.8;
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(6.6);
+    doc.setTextColor(PALETTE.slateDark[0], PALETTE.slateDark[1], PALETTE.slateDark[2]);
+    doc.text('#', MARGIN_X + 2.5, ty);
+    doc.text('DOCKET NUMBER', MARGIN_X + 10, ty);
+    doc.text('CUSTOMER / SUPPLIER', MARGIN_X + 46, ty);
+    doc.text('DATE', MARGIN_X + 102, ty);
+    doc.text('PARTS', MARGIN_X + 135, ty, { align: 'right' });
+    doc.text('UNITS', MARGIN_X + 153, ty, { align: 'right' });
+    doc.text('STATUS', MARGIN_X + 169.5, ty, { align: 'center' });
+    return topY + SUM_TBL_HDR_H;
+  };
+
+  y = drawGroupSummaryHeader(y);
+
+  for (const row of preparedSummaryRows) {
+    if (y + row.h > BOTTOM_SAFE_Y && y > CONT_BODY_START_Y + SUM_TBL_HDR_H) {
+      y = addContinuationPage(doc, pageContinuationHeaders, groupContMeta);
+      y = drawGroupSummaryHeader(y);
+    }
+
+    const colors = getIndicatorColors(row.rowCls);
+    const bg: RgbColor =
+      row.rowCls === 'discrepancy'
+        ? PALETTE.discrepancyRowTint
+        : row.idx % 2 === 1
+        ? PALETTE.surfaceZebra
+        : PALETTE.white;
+
+    doc.setFillColor(bg[0], bg[1], bg[2]);
+    doc.rect(MARGIN_X, y, CONTENT_W, row.h, 'F');
+    doc.setFillColor(colors.accent[0], colors.accent[1], colors.accent[2]);
+    doc.rect(MARGIN_X, y, 1.2, row.h, 'F');
+    doc.setDrawColor(PALETTE.borderLight[0], PALETTE.borderLight[1], PALETTE.borderLight[2]);
+    doc.setLineWidth(0.2);
+    doc.line(MARGIN_X, y + row.h, RIGHT_X, y + row.h);
+
+    const ly = y + 4.5;
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.1);
+    doc.setTextColor(PALETTE.slateBody[0], PALETTE.slateBody[1], PALETTE.slateBody[2]);
+    doc.text(String(row.idx + 1), MARGIN_X + 2.5, ly);
+
+    doc.setTextColor(PALETTE.ink[0], PALETTE.ink[1], PALETTE.ink[2]);
+    doc.text(row.docketLines, MARGIN_X + 10, ly);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(PALETTE.slateDark[0], PALETTE.slateDark[1], PALETTE.slateDark[2]);
+    doc.text(row.supLines, MARGIN_X + 46, ly);
+
+    doc.setFontSize(6.9);
+    doc.setTextColor(PALETTE.slateBody[0], PALETTE.slateBody[1], PALETTE.slateBody[2]);
+    doc.text(formatReportDate(row.del.deliveryDate), MARGIN_X + 102, ly);
+
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(PALETTE.ink[0], PALETTE.ink[1], PALETTE.ink[2]);
+    doc.text(`${row.comp}/${row.del.parts.length}`, MARGIN_X + 135, ly, { align: 'right' });
+
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(PALETTE.slateBody[0], PALETTE.slateBody[1], PALETTE.slateBody[2]);
+    doc.text(`${row.recU}/${row.reqU}`, MARGIN_X + 153, ly, { align: 'right' });
+
+    drawStatusBadge(
+      doc,
+      MARGIN_X + 169.5,
+      y + Math.max(1.5, (row.h - 4.8) / 2),
+      23,
+      4.8,
+      row.rowStatus,
+      row.rowCls,
+      'center',
+      5.6
+    );
+
+    y += row.h;
+  }
+
+  // Render each member docket cleanly starting on a fresh page
   orderedDeliveries.forEach((del, idx) => {
     doc.addPage();
-    renderSingleDeliveryContent(doc, del, {
+    renderSingleDeliveryContent(doc, del, branding, pageContinuationHeaders, {
       isSectionStartOnCurrentPage: true,
       sectionIndexLabel: `Docket ${idx + 1} of ${orderedDeliveries.length}`,
     });
   });
 
-  const pageCount = (doc as any).internal.getNumberOfPages();
-  for (let p = 1; p <= pageCount; p++) {
-    doc.setPage(p);
-    doc.setFontSize(7);
-    doc.setFont('helvetica', 'normal');
-    doc.setTextColor(156, 163, 175);
-    doc.text(
-      `${bizName ? `${bizName} • ` : ''}${BRANDING.appName} Group Report • ${group.name} (${orderedDeliveries.length} Dockets) • Generated ${new Date().toLocaleString()} • Page ${p} of ${pageCount}`,
-      105,
-      290,
-      { align: 'center' }
-    );
-  }
+  const footerDocRef = `Group: ${group.name} (${orderedDeliveries.length} Docket${
+    orderedDeliveries.length === 1 ? '' : 's'
+  })`;
+  applyHeadersAndFooters(doc, branding, pageContinuationHeaders, footerDocRef);
 
   return doc;
 }
 
+// ============================================================================
+// Native / Safari / Browser Export & Fallback Dispatchers (Preserved Intact)
+// ============================================================================
 interface PalletTickNativeBridge {
   exportOrPrintPdf?: (base64Data: string, filename: string) => void;
   exportFile?: (base64Data: string, filename: string, mimeType: string) => void;
@@ -794,6 +1962,9 @@ export function exportGroupPdf(group: DocketGroup, memberDeliveries: Delivery[])
   saveOrPrintPdfDocument(doc, filename);
 }
 
+// ============================================================================
+// CSV Export Functions (Preserved Intact)
+// ============================================================================
 export function generateDeliveryCsvContent(delivery: Delivery): string {
   const headers = [
     'Docket No.',
@@ -816,9 +1987,16 @@ export function generateDeliveryCsvContent(delivery: Delivery): string {
   ];
 
   const rows = delivery.parts.map((p, idx) => {
-    const vState = getPartVerificationState(p);
-    const rem = Math.max(0, vState.requiredQty - vState.receivedQty);
+    const classified = classifyPartForPdf(p);
     const scanners = formatPartScannersSummary(p, delivery.scanHistory);
+    const colorName =
+      classified.classification === 'completed'
+        ? 'GREEN'
+        : classified.classification === 'partial'
+        ? 'AMBER'
+        : classified.classification === 'discrepancy'
+        ? 'RED'
+        : 'SLATE';
     return [
       idx + 1,
       `"${p.partNumber.replace(/"/g, '""')}"`,
@@ -826,11 +2004,11 @@ export function generateDeliveryCsvContent(delivery: Delivery): string {
       `"${p.description.replace(/"/g, '""')}"`,
       `"${(p.material || '').replace(/"/g, '""')}"`,
       `"${(p.thickness || '').replace(/"/g, '""')}"`,
-      vState.requiredQty,
-      vState.receivedQty,
-      rem,
-      vState.state.toUpperCase(),
-      vState.color.toUpperCase(),
+      classified.requiredQty,
+      classified.receivedQty,
+      classified.remainingQty,
+      classified.statusLabel,
+      colorName,
       `"${String(p.palletNumber || '').replace(/"/g, '""')}"`,
       `"${scanners.replace(/"/g, '""')}"`,
       p.scannedAt ? new Date(p.scannedAt).toISOString() : '',

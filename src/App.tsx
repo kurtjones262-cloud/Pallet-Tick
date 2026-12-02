@@ -51,11 +51,13 @@ import {
   apiLogout,
   apiSwitchBusiness,
   apiCheckProvisionStatus,
+  apiGetCurrentBusiness,
   apiListGroups,
   getStoredUser,
   getAuthToken,
   setAuthToken,
   setStoredUser,
+  setStoredBusinessProfile,
   syncScanningSessionsWithCentralDb,
 } from './services/palletTrackApi';
 import { realtimeClient } from './services/realtimeSync';
@@ -248,6 +250,7 @@ export function App() {
         .catch(console.warn);
       syncScanningSessionsWithCentralDb().catch(() => {});
       refreshGroups().catch(() => {});
+      apiGetCurrentBusiness().catch(() => {});
 
       // Start live multi-user WebSocket synchronisation for the active business
       realtimeClient.start(getActiveDelivery()?.id || null);
@@ -399,6 +402,7 @@ export function App() {
   );
 
   const handleBusinessProfileUpdated = useCallback((updated: BusinessProfile) => {
+    setStoredBusinessProfile(updated);
     setCurrentUser((prev) => {
       if (!prev) return prev;
       const nextBusinesses = (prev.businesses || []).map((biz) =>

@@ -239,6 +239,7 @@ export interface BusinessSettings {
   defaultSupplierProfile?: SupplierRuleId;
   allowEmployeeDocketUpload?: boolean;
   requirePinForManualOverride?: boolean;
+  logoDataUrl?: string | null;
 }
 
 export interface BusinessSummary {

@@ -40,6 +40,7 @@ export interface BusinessSettingsDto {
   defaultSupplierProfile?: 'laser_central' | 'gci' | 'ocr_label';
   allowEmployeeDocketUpload?: boolean;
   requirePinForManualOverride?: boolean;
+  logoDataUrl?: string | null;
 }
 
 export interface AuthenticatedUser {
@@ -4202,6 +4203,23 @@ export class PalletTrackDbService {
     return `${base || 'business'}-${Math.random().toString(36).slice(2, 6)}`;
   }
 
+  private sanitizeBusinessLogoDataUrl(raw: unknown): string | null | undefined {
+    if (raw === undefined) return undefined;
+    if (raw === null || raw === '') return null;
+    if (typeof raw !== 'string') {
+      throw new Error('Business logo must be a PNG or JPEG image.');
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (!/^data:image\/(png|jpeg|jpg);base64,[A-Za-z0-9+/=]+$/.test(trimmed)) {
+      throw new Error('Business logo must be a valid PNG or JPEG image.');
+    }
+    if (trimmed.length > 320_000) {
+      throw new Error('Business logo image is too large (max 240 KB).');
+    }
+    return trimmed;
+  }
+
   private parseBusinessSettings(raw: string | null | undefined): BusinessSettingsDto {
     if (!raw) {
       return {
@@ -4210,10 +4228,19 @@ export class PalletTrackDbService {
         defaultSupplierProfile: 'laser_central',
         allowEmployeeDocketUpload: false,
         requirePinForManualOverride: false,
+        logoDataUrl: null,
       };
     }
     try {
       const parsed = JSON.parse(raw);
+      let safeLogo: string | null = null;
+      if (
+        typeof parsed.logoDataUrl === 'string' &&
+        /^data:image\/(png|jpeg|jpg);base64,[A-Za-z0-9+/=]+$/.test(parsed.logoDataUrl.trim()) &&
+        parsed.logoDataUrl.trim().length <= 320_000
+      ) {
+        safeLogo = parsed.logoDataUrl.trim();
+      }
       return {
         siteName: typeof parsed.siteName === 'string' ? parsed.siteName : 'Main Workshop',
         siteCode: typeof parsed.siteCode === 'string' ? parsed.siteCode : 'WS-01',
@@ -4223,6 +4250,7 @@ export class PalletTrackDbService {
             : 'laser_central',
         allowEmployeeDocketUpload: Boolean(parsed.allowEmployeeDocketUpload),
         requirePinForManualOverride: Boolean(parsed.requirePinForManualOverride),
+        logoDataUrl: safeLogo,
       };
     } catch {
       return {
@@ -4231,6 +4259,7 @@ export class PalletTrackDbService {
         defaultSupplierProfile: 'laser_central',
         allowEmployeeDocketUpload: false,
         requirePinForManualOverride: false,
+        logoDataUrl: null,
       };
     }
   }
@@ -4672,9 +4701,18 @@ export class PalletTrackDbService {
     }
 
     const prevSettings = this.parseBusinessSettings(existing.settings_json);
+    const incomingSettings = updates.settings ? { ...updates.settings } : {};
+    if ('logoDataUrl' in incomingSettings) {
+      const sanitizedLogo = this.sanitizeBusinessLogoDataUrl(incomingSettings.logoDataUrl);
+      if (sanitizedLogo !== undefined) {
+        incomingSettings.logoDataUrl = sanitizedLogo;
+      } else {
+        delete incomingSettings.logoDataUrl;
+      }
+    }
     const nextSettings: BusinessSettingsDto = {
       ...prevSettings,
-      ...(updates.settings || {}),
+      ...incomingSettings,
       ...(updates.siteName !== undefined ? { siteName: updates.siteName.trim() } : {}),
       ...(updates.siteCode !== undefined ? { siteCode: updates.siteCode.trim().toUpperCase() } : {}),
     };

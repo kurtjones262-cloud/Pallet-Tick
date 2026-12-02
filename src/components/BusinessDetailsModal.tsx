@@ -14,6 +14,9 @@ import {
   AlertTriangle,
   CheckCircle2,
   ShieldCheck,
+  Upload,
+  Trash2,
+  Image as ImageIcon,
 } from 'lucide-react';
 import { BusinessProfile, UserAccount } from '../types/delivery';
 import {
@@ -44,6 +47,65 @@ function formatRoleTitle(role?: string): string {
   }
 }
 
+async function resizeLogoFileToDataUrl(file: File): Promise<string> {
+  if (!file.type.startsWith('image/')) {
+    throw new Error('Please choose a PNG, JPEG, WebP, or SVG image file.');
+  }
+  if (file.size > 6 * 1024 * 1024) {
+    throw new Error('Selected image file is larger than 6 MB.');
+  }
+
+  const rawDataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') resolve(reader.result);
+      else reject(new Error('Could not read image file.'));
+    };
+    reader.onerror = () => reject(new Error('Could not read image file.'));
+    reader.readAsDataURL(file);
+  });
+
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error('Unsupported or corrupted image file.'));
+    el.src = rawDataUrl;
+  });
+
+  const maxW = 360;
+  const maxH = 140;
+  const naturalW = img.naturalWidth || maxW;
+  const naturalH = img.naturalHeight || maxH;
+  const scale = Math.min(1, maxW / naturalW, maxH / naturalH);
+  const targetW = Math.max(1, Math.round(naturalW * scale));
+  const targetH = Math.max(1, Math.round(naturalH * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = targetW;
+  canvas.height = targetH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Image processing is not supported in this browser.');
+  }
+  ctx.clearRect(0, 0, targetW, targetH);
+  ctx.drawImage(img, 0, 0, targetW, targetH);
+
+  const pngUrl = canvas.toDataURL('image/png');
+  if (pngUrl.length <= 280_000) {
+    return pngUrl;
+  }
+
+  // Fallback to white-background JPEG if transparent PNG is large
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, targetW, targetH);
+  ctx.drawImage(img, 0, 0, targetW, targetH);
+  const jpegUrl = canvas.toDataURL('image/jpeg', 0.88);
+  if (jpegUrl.length > 315_000) {
+    throw new Error('Logo image is still too detailed after resizing. Please use a simpler logo.');
+  }
+  return jpegUrl;
+}
+
 export const BusinessDetailsModal: React.FC<BusinessDetailsModalProps> = ({
   isOpen,
   onClose,
@@ -68,6 +130,8 @@ export const BusinessDetailsModal: React.FC<BusinessDetailsModalProps> = ({
   const [bizEmail, setBizEmail] = useState('');
   const [bizPhone, setBizPhone] = useState('');
   const [bizAddress, setBizAddress] = useState('');
+  const [bizLogoDataUrl, setBizLogoDataUrl] = useState<string | null>(null);
+  const [isProcessingLogo, setIsProcessingLogo] = useState(false);
 
   const canEditBusiness =
     currentUser.role === 'super_admin' ||
@@ -88,6 +152,7 @@ export const BusinessDetailsModal: React.FC<BusinessDetailsModalProps> = ({
       setBizEmail(data.contactEmail || '');
       setBizPhone(data.contactPhone || '');
       setBizAddress(data.address || '');
+      setBizLogoDataUrl(data.settings?.logoDataUrl || null);
     } catch (err: any) {
       setErrorMessage(err?.message || 'Failed to load business profile.');
     } finally {
@@ -133,6 +198,22 @@ export const BusinessDetailsModal: React.FC<BusinessDetailsModalProps> = ({
     }
   };
 
+  const handleLogoFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setErrorMessage(null);
+    setIsProcessingLogo(true);
+    try {
+      const dataUrl = await resizeLogoFileToDataUrl(file);
+      setBizLogoDataUrl(dataUrl);
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Could not process logo image.');
+    } finally {
+      setIsProcessingLogo(false);
+    }
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canEditBusiness) return;
@@ -149,8 +230,12 @@ export const BusinessDetailsModal: React.FC<BusinessDetailsModalProps> = ({
         contactEmail: bizEmail.trim() || null,
         contactPhone: bizPhone.trim() || null,
         address: bizAddress.trim() || null,
+        settings: {
+          logoDataUrl: bizLogoDataUrl,
+        },
       });
       setProfile(updated);
+      setBizLogoDataUrl(updated.settings?.logoDataUrl || null);
       setIsEditing(false);
       setSuccessMessage('Business details updated.');
       onBusinessProfileUpdated?.(updated);
@@ -176,9 +261,19 @@ export const BusinessDetailsModal: React.FC<BusinessDetailsModalProps> = ({
         {/* Header */}
         <div className="px-5 py-4 bg-[#0C0F12] border-b border-white/[0.07] flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-[#10241A] border border-[#00D979]/35 flex items-center justify-center text-[#00D979] shrink-0">
-              <Building2 className="w-5 h-5" />
-            </div>
+            {profile?.settings?.logoDataUrl ? (
+              <div className="w-10 h-10 rounded-xl bg-white border border-white/20 flex items-center justify-center p-1 overflow-hidden shrink-0">
+                <img
+                  src={profile.settings.logoDataUrl}
+                  alt={`${profile.name} logo`}
+                  className="max-w-full max-h-full object-contain"
+                />
+              </div>
+            ) : (
+              <div className="w-10 h-10 rounded-xl bg-[#10241A] border border-[#00D979]/35 flex items-center justify-center text-[#00D979] shrink-0">
+                <Building2 className="w-5 h-5" />
+              </div>
+            )}
             <div className="min-w-0">
               <h2
                 id="business-details-modal-title"
@@ -550,12 +645,67 @@ export const BusinessDetailsModal: React.FC<BusinessDetailsModalProps> = ({
                           className="w-full px-3 py-2 rounded-lg bg-[#15191E] border border-white/[0.1] text-white text-xs focus:outline-none focus:border-[#00D979]"
                         />
                       </div>
+                      <div className="sm:col-span-2 pt-1">
+                        <label className="block text-[11px] font-medium text-[#9CA3AF] mb-1.5">
+                          Business Logo (PDF Header Branding)
+                        </label>
+                        <div className="flex flex-wrap items-center gap-3 p-3 rounded-lg bg-[#15191E] border border-white/[0.08]">
+                          {bizLogoDataUrl ? (
+                            <div className="h-12 w-28 rounded-md bg-white border border-white/20 flex items-center justify-center p-1.5 shrink-0">
+                              <img
+                                src={bizLogoDataUrl}
+                                alt="Configured business logo"
+                                className="max-w-full max-h-full object-contain"
+                              />
+                            </div>
+                          ) : (
+                            <div className="h-12 w-28 rounded-md bg-white/[0.03] border border-dashed border-white/[0.15] flex items-center justify-center text-[#6B7280] shrink-0">
+                              <ImageIcon className="w-5 h-5" />
+                            </div>
+                          )}
+                          <div className="flex-1 min-w-[180px] space-y-1.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <label className="px-3 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.12] border border-white/[0.1] text-[#F3F4F6] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors">
+                                {isProcessingLogo ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <Upload className="w-3.5 h-3.5" />
+                                )}
+                                <span>{bizLogoDataUrl ? 'Replace Logo' : 'Upload Logo'}</span>
+                                <input
+                                  type="file"
+                                  accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                                  onChange={handleLogoFileChange}
+                                  disabled={isProcessingLogo}
+                                  className="sr-only"
+                                />
+                              </label>
+                              {bizLogoDataUrl && (
+                                <button
+                                  type="button"
+                                  onClick={() => setBizLogoDataUrl(null)}
+                                  className="px-2.5 py-1.5 rounded-lg bg-[#EF4444]/10 hover:bg-[#EF4444]/20 border border-[#EF4444]/30 text-red-300 text-xs font-medium inline-flex items-center gap-1 cursor-pointer transition-colors"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                  <span>Remove</span>
+                                </button>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-[#9CA3AF]">
+                              Displayed on exported commercial PDF delivery &amp; group reports.
+                            </p>
+                          </div>
+                        </div>
+                      </div>
                     </div>
 
                     <div className="flex items-center justify-end gap-2 pt-2">
                       <button
                         type="button"
-                        onClick={() => setIsEditing(false)}
+                        onClick={() => {
+                          setIsEditing(false);
+                          setBizLogoDataUrl(profile?.settings?.logoDataUrl || null);
+                        }}
                         className="px-3.5 py-2 rounded-lg border border-white/[0.1] text-[#9CA3AF] hover:text-white text-xs font-medium cursor-pointer"
                       >
                         Cancel
@@ -615,6 +765,22 @@ export const BusinessDetailsModal: React.FC<BusinessDetailsModalProps> = ({
                     <div className="sm:col-span-2">
                       <dt className="text-[11px] text-[#9CA3AF]">Address</dt>
                       <dd className="text-[#E5E7EB] mt-0.5">{profile?.address || 'Not set'}</dd>
+                    </div>
+                    <div>
+                      <dt className="text-[11px] text-[#9CA3AF]">PDF Header Logo</dt>
+                      <dd className="mt-1">
+                        {profile?.settings?.logoDataUrl ? (
+                          <div className="inline-flex h-10 px-2 rounded-md bg-white border border-white/20 items-center justify-center">
+                            <img
+                              src={profile.settings.logoDataUrl}
+                              alt="Business PDF header logo"
+                              className="max-h-8 max-w-[120px] object-contain"
+                            />
+                          </div>
+                        ) : (
+                          <span className="text-[#9CA3AF]">Default business header (no logo uploaded)</span>
+                        )}
+                      </dd>
                     </div>
                     <div>
                       <dt className="text-[11px] text-[#9CA3AF]">Workspace Created</dt>

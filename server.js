@@ -964,10 +964,8 @@ async function generateWithRetryAndFallback(ai, ThinkingLevel, parts, systemInst
           } else {
             config.thinkingConfig = { thinkingLevel: "LOW" };
           }
-        } else {
-          config.responseMimeType = "application/json";
-          config.responseSchema = responseSchema;
         }
+        void responseSchema;
         const response = await ai.models.generateContent({
           model: currentModel,
           contents: { parts },
@@ -2207,10 +2205,8 @@ async function callGeminiRestSingleAttemptShared(apiKey, model, systemInstructio
   const generationConfig = {};
   if (model.includes("gemini-4-hydrogen")) {
     generationConfig.thinkingConfig = { thinkingLevel: "LOW" };
-  } else {
-    generationConfig.responseMimeType = "application/json";
-    generationConfig.responseSchema = responseSchema;
   }
+  void responseSchema;
   const requestBody = {
     systemInstruction: {
       parts: [{ text: systemInstruction }]
@@ -2764,18 +2760,27 @@ var NodeSqliteD1Adapter = class {
       }
     };
     const runColumnMigrations = () => {
+      safeAddCol("businesses", "contact_email TEXT");
+      safeAddCol("businesses", "contact_phone TEXT");
+      safeAddCol("businesses", "owner_user_id TEXT");
+      safeAddCol("business_memberships", "joined_at TEXT");
+      safeAddCol("business_invites", "code TEXT");
+      safeAddCol("business_invites", "employee_name_hint TEXT");
       safeAddCol("users", "employee_code TEXT");
       safeAddCol("users", "pin_salt TEXT");
       safeAddCol("users", "last_login_at TEXT");
       safeAddCol("users", "failed_login_attempts INTEGER NOT NULL DEFAULT 0");
       safeAddCol("users", "locked_until TEXT");
+      safeAddCol("users", "business_id TEXT");
       safeAddCol("users", "created_by TEXT");
-      safeAddCol("scan_events", "employee_name TEXT");
-      safeAddCol("scan_events", "employee_role TEXT");
-      safeAddCol("scan_events", "event_action TEXT DEFAULT 'part_scan'");
-      safeAddCol("scan_events", "idempotency_key TEXT");
-      safeAddCol("scan_events", "sequence_number INTEGER");
+      safeAddCol("users", "must_change_pin INTEGER NOT NULL DEFAULT 0");
+      safeAddCol("sessions", "active_business_id TEXT");
+      safeAddCol("sessions", "pending_account_bindings_json TEXT");
+      safeAddCol("deliveries", "business_id TEXT NOT NULL DEFAULT 'biz_default'");
       safeAddCol("deliveries", "version INTEGER NOT NULL DEFAULT 1");
+      safeAddCol("deliveries", "needs_review INTEGER NOT NULL DEFAULT 0");
+      safeAddCol("deliveries", "review_reason TEXT");
+      safeAddCol("delivery_parts", "business_id TEXT NOT NULL DEFAULT 'biz_default'");
       safeAddCol("delivery_parts", "revision TEXT");
       safeAddCol("delivery_parts", "manually_edited INTEGER NOT NULL DEFAULT 0");
       safeAddCol("delivery_parts", "original_ocr_values TEXT");
@@ -2784,15 +2789,109 @@ var NodeSqliteD1Adapter = class {
       safeAddCol("delivery_parts", "version INTEGER NOT NULL DEFAULT 1");
       safeAddCol("delivery_parts", "last_scanned_by_id TEXT");
       safeAddCol("delivery_parts", "last_scanned_by_name TEXT");
+      safeAddCol("scan_events", "business_id TEXT NOT NULL DEFAULT 'biz_default'");
+      safeAddCol("scan_events", "employee_name TEXT");
+      safeAddCol("scan_events", "employee_role TEXT");
+      safeAddCol("scan_events", "event_action TEXT DEFAULT 'part_scan'");
+      safeAddCol("scan_events", "idempotency_key TEXT");
+      safeAddCol("scan_events", "sequence_number INTEGER");
+      safeAddCol("m1_synchronisations", "business_id TEXT NOT NULL DEFAULT 'biz_default'");
+      safeAddCol("realtime_events", "business_id TEXT NOT NULL DEFAULT 'biz_default'");
+      safeAddCol("docket_groups", "business_id TEXT NOT NULL DEFAULT 'biz_default'");
+      safeAddCol("docket_group_items", "business_id TEXT NOT NULL DEFAULT 'biz_default'");
+      safeAddCol("scanning_sessions", "business_id TEXT NOT NULL DEFAULT 'biz_default'");
     };
     runColumnMigrations();
+    try {
+      const hasUsersTable = this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='users'").get();
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS employee_id_sequence (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          last_allocated_number INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS allocated_employee_ids (
+          employee_code TEXT PRIMARY KEY,
+          sequence_number INTEGER,
+          user_id TEXT,
+          allocated_at TEXT NOT NULL
+        );
+      `);
+      this.db.prepare(
+        "INSERT OR IGNORE INTO employee_id_sequence (id, last_allocated_number, updated_at) VALUES (1, 0, ?)"
+      ).run(nowIso);
+      if (hasUsersTable?.name) {
+        const allUsers = this.db.prepare(
+          "SELECT id, employee_code, role, business_id, created_at FROM users WHERE employee_code IS NOT NULL AND TRIM(employee_code) != '' ORDER BY CASE WHEN role = 'super_admin' THEN 0 WHEN business_id = 'biz_default' THEN 1 ELSE 2 END ASC, created_at ASC, id ASC"
+        ).all();
+        let maxSeq = 0;
+        const seqRow = this.db.prepare("SELECT last_allocated_number FROM employee_id_sequence WHERE id = 1").get();
+        maxSeq = Number(seqRow?.last_allocated_number || 0);
+        for (const u of allUsers) {
+          const m = /^EMP-(\d+)$/i.exec(String(u.employee_code || "").trim());
+          if (m) {
+            const num = parseInt(m[1], 10);
+            if (Number.isFinite(num) && num > maxSeq) maxSeq = num;
+          }
+        }
+        this.db.prepare(
+          "UPDATE employee_id_sequence SET last_allocated_number = ?, updated_at = ? WHERE id = 1 AND last_allocated_number < ?"
+        ).run(maxSeq, nowIso, maxSeq);
+        const seenCodes = /* @__PURE__ */ new Set();
+        for (const u of allUsers) {
+          const norm = String(u.employee_code || "").trim().toUpperCase();
+          if (!seenCodes.has(norm)) {
+            seenCodes.add(norm);
+            const m = /^EMP-(\d+)$/i.exec(norm);
+            const seqVal = m ? parseInt(m[1], 10) : null;
+            this.db.prepare(
+              "INSERT OR IGNORE INTO allocated_employee_ids (employee_code, sequence_number, user_id, allocated_at) VALUES (?, ?, ?, ?)"
+            ).run(norm, seqVal, u.id, nowIso);
+          } else {
+            let newCode = "";
+            let newSeq = 0;
+            while (true) {
+              const inc = this.db.prepare(
+                "UPDATE employee_id_sequence SET last_allocated_number = last_allocated_number + 1, updated_at = ? WHERE id = 1 RETURNING last_allocated_number"
+              ).get(nowIso);
+              newSeq = Number(inc.last_allocated_number);
+              newCode = `EMP-${String(newSeq).padStart(3, "0")}`;
+              if (!seenCodes.has(newCode)) {
+                const existsAllocated = this.db.prepare("SELECT employee_code FROM allocated_employee_ids WHERE employee_code = ?").get(newCode);
+                if (!existsAllocated) break;
+              }
+            }
+            seenCodes.add(newCode);
+            this.db.prepare("UPDATE users SET employee_code = ?, updated_at = ? WHERE id = ?").run(newCode, nowIso, u.id);
+            this.db.prepare(
+              "INSERT OR IGNORE INTO allocated_employee_ids (employee_code, sequence_number, user_id, allocated_at) VALUES (?, ?, ?, ?)"
+            ).run(newCode, newSeq, u.id, nowIso);
+            console.info(
+              `[EmployeeID Migration] Resolved duplicate Employee ID "${norm}" for user ${u.id} -> "${newCode}"`
+            );
+          }
+        }
+      }
+    } catch (err) {
+      console.warn("Pre-schema Employee ID audit notice:", err);
+    }
     if (schemaSql) {
       this.db.exec(schemaSql);
     }
     runColumnMigrations();
     try {
       const tblInfo = this.db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").get();
-      if (tblInfo?.sql && tblInfo.sql.includes("CHECK") && (!tblInfo.sql.includes("super_admin") || !tblInfo.sql.includes("supervisor"))) {
+      const idxInfo = this.db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_users_employee_code'").get();
+      const needsRoleUpgrade = Boolean(
+        tblInfo?.sql && tblInfo.sql.includes("CHECK") && (!tblInfo.sql.includes("super_admin") || !tblInfo.sql.includes("supervisor") || !tblInfo.sql.includes("business_owner"))
+      );
+      const missingGlobalUniqueCol = Boolean(
+        tblInfo?.sql && !/employee_code\s+TEXT\s+UNIQUE/i.test(tblInfo.sql)
+      );
+      const userCols = this.db.prepare("PRAGMA table_info(users)").all();
+      const hasMustChangePin = userCols.some((c) => c.name === "must_change_pin");
+      if (needsRoleUpgrade || missingGlobalUniqueCol) {
         this.db.exec("PRAGMA foreign_keys = OFF;");
         this.db.exec(`
           CREATE TABLE users_new (
@@ -2801,83 +2900,48 @@ var NodeSqliteD1Adapter = class {
             employee_code TEXT UNIQUE,
             pin_hash TEXT,
             pin_salt TEXT,
-            role TEXT NOT NULL DEFAULT 'employee' CHECK (role IN ('super_admin', 'admin', 'supervisor', 'employee', 'operator')),
+            role TEXT NOT NULL DEFAULT 'employee' CHECK (role IN ('super_admin', 'business_owner', 'admin', 'supervisor', 'employee', 'operator')),
             active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
             failed_login_attempts INTEGER NOT NULL DEFAULT 0,
             locked_until TEXT,
             last_login_at TEXT,
+            must_change_pin INTEGER NOT NULL DEFAULT 0 CHECK (must_change_pin IN (0, 1)),
+            business_id TEXT,
             created_by TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
           );
           INSERT INTO users_new (
             id, employee_name, employee_code, pin_hash, pin_salt, role, active,
-            failed_login_attempts, locked_until, last_login_at, created_by, created_at, updated_at
+            failed_login_attempts, locked_until, last_login_at, must_change_pin, business_id, created_by, created_at, updated_at
           )
           SELECT
-            id, employee_name, employee_code, pin_hash, pin_salt,
+            id, employee_name,
+            CASE WHEN employee_code IS NOT NULL THEN UPPER(TRIM(employee_code)) ELSE NULL END,
+            pin_hash, pin_salt,
             CASE WHEN role IN ('receiver', 'operator') THEN 'employee' ELSE role END,
-            active, COALESCE(failed_login_attempts, 0), locked_until, last_login_at, created_by, created_at, updated_at
+            active, COALESCE(failed_login_attempts, 0), locked_until, last_login_at,
+            ${hasMustChangePin ? "COALESCE(must_change_pin, 0)" : "0"},
+            business_id, created_by, created_at, updated_at
           FROM users;
           DROP TABLE users;
           ALTER TABLE users_new RENAME TO users;
+          CREATE INDEX IF NOT EXISTS idx_users_active ON users(active);
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_users_employee_code ON users(UPPER(TRIM(employee_code))) WHERE employee_code IS NOT NULL AND TRIM(employee_code) != '';
         `);
         this.db.exec("PRAGMA foreign_keys = ON;");
+      } else if (!idxInfo?.sql || !/CREATE\s+UNIQUE\s+INDEX/i.test(idxInfo.sql) || !/UPPER\(TRIM\(employee_code\)\)/i.test(idxInfo.sql)) {
+        this.db.exec(`
+          DROP INDEX IF EXISTS idx_users_employee_code;
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_users_employee_code ON users(UPPER(TRIM(employee_code))) WHERE employee_code IS NOT NULL AND TRIM(employee_code) != '';
+        `);
       }
-    } catch {
-    }
-    try {
-      this.db.exec(`
-        CREATE TABLE IF NOT EXISTS sessions (
-          id TEXT PRIMARY KEY,
-          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-          created_at TEXT NOT NULL,
-          expires_at TEXT NOT NULL,
-          last_activity_at TEXT NOT NULL,
-          user_agent TEXT,
-          ip_address TEXT
-        );
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_users_employee_code ON users(employee_code);
-        CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
-        CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
-        CREATE INDEX IF NOT EXISTS idx_scans_user ON scan_events(user_id);
-      `);
-    } catch {
-    }
-    const phase5AlterStatements = [
-      "ALTER TABLE deliveries ADD COLUMN version INTEGER NOT NULL DEFAULT 1;",
-      "ALTER TABLE delivery_parts ADD COLUMN version INTEGER NOT NULL DEFAULT 1;",
-      "ALTER TABLE delivery_parts ADD COLUMN last_scanned_by_id TEXT;",
-      "ALTER TABLE delivery_parts ADD COLUMN last_scanned_by_name TEXT;",
-      "ALTER TABLE scan_events ADD COLUMN idempotency_key TEXT;",
-      "ALTER TABLE scan_events ADD COLUMN sequence_number INTEGER;"
-    ];
-    for (const stmt of phase5AlterStatements) {
+    } catch (err) {
+      console.warn("Users table constraint upgrade notice:", err);
       try {
-        this.db.exec(stmt);
+        this.db.exec("PRAGMA foreign_keys = ON;");
       } catch {
       }
-    }
-    try {
-      this.db.exec(`
-        CREATE TABLE IF NOT EXISTS realtime_events (
-          seq INTEGER PRIMARY KEY AUTOINCREMENT,
-          id TEXT NOT NULL UNIQUE,
-          event_type TEXT NOT NULL,
-          delivery_id TEXT,
-          part_id TEXT,
-          user_id TEXT,
-          employee_name TEXT,
-          employee_role TEXT,
-          delivery_version INTEGER,
-          payload TEXT NOT NULL,
-          created_at TEXT NOT NULL
-        );
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_scan_events_idempotency ON scan_events(idempotency_key) WHERE idempotency_key IS NOT NULL;
-        CREATE INDEX IF NOT EXISTS idx_realtime_events_seq ON realtime_events(seq ASC);
-        CREATE INDEX IF NOT EXISTS idx_realtime_events_delivery_seq ON realtime_events(delivery_id, seq ASC);
-      `);
-    } catch {
     }
   }
   prepare(query) {
@@ -2908,9 +2972,18 @@ var NodeSqliteD1Adapter = class {
 };
 var singletonInstance = null;
 function getLocalDevDatabase(customDbPath) {
+  if (customDbPath) {
+    const rootDir = process.cwd();
+    const schemaFile = path.resolve(rootDir, "schema.sql");
+    let schemaSql = "";
+    if (fs.existsSync(schemaFile)) {
+      schemaSql = fs.readFileSync(schemaFile, "utf-8");
+    }
+    return new NodeSqliteD1Adapter(customDbPath, schemaSql);
+  }
   if (!singletonInstance) {
     const rootDir = process.cwd();
-    const dbPath = customDbPath || path.resolve(rootDir, ".data", "pallettrack.db");
+    const dbPath = path.resolve(rootDir, ".data", "pallettrack.db");
     const schemaFile = path.resolve(rootDir, "schema.sql");
     let schemaSql = "";
     if (fs.existsSync(schemaFile)) {
@@ -3015,8 +3088,44 @@ function isIgnoredNonPartQrPayload(rawPayload) {
 
 // src/server/api/palletTrackDbService.ts
 var PalletTrackDbService = class _PalletTrackDbService {
-  constructor(db) {
+  static {
+    this.DEFAULT_BUSINESS_ID = "biz_default";
+  }
+  static {
+    this.DEFAULT_BUSINESS_NAME = "Default Workshop";
+  }
+  constructor(db, options) {
     this.db = db;
+    this.defaultSuperAdminPin = options?.defaultSuperAdminPin;
+  }
+  requireBusinessId(businessId) {
+    const clean = (businessId || "").trim();
+    if (!clean) {
+      const err = new Error("An active business workspace must be selected.");
+      err.code = "BUSINESS_SELECTION_REQUIRED";
+      err.status = 409;
+      throw err;
+    }
+    return clean;
+  }
+  getRoleRank(role) {
+    const r = this.normalizeRole(role);
+    switch (r) {
+      case "super_admin":
+        return 5;
+      case "business_owner":
+        return 4;
+      case "admin":
+        return 3;
+      case "supervisor":
+        return 2;
+      default:
+        return 1;
+    }
+  }
+  isAdminOrOwner(role) {
+    const r = this.normalizeRole(role);
+    return r === "super_admin" || r === "business_owner" || r === "admin";
   }
   /**
    * Helper to format delivery parts from DB row to frontend object
@@ -3167,22 +3276,25 @@ var PalletTrackDbService = class _PalletTrackDbService {
     };
   }
   /**
-   * List all deliveries with aggregated stats, full parts array, and scan attribution
+   * List all deliveries scoped strictly to a single business with aggregated stats, full parts array, and scan attribution
    */
-  async listDeliveries() {
+  async listDeliveries(businessId) {
+    await this.ensureSchemaReady();
+    const bizId = this.requireBusinessId(businessId);
     const deliveriesQuery = `
       SELECT d.*,
              COUNT(p.id) AS total_parts,
              SUM(CASE WHEN p.status = 'received' THEN 1 ELSE 0 END) AS received_parts,
              SUM(CASE WHEN p.verification_status = 'verified' THEN 1 ELSE 0 END) AS verified_parts
       FROM deliveries d
-      LEFT JOIN delivery_parts p ON d.id = p.delivery_id
+      LEFT JOIN delivery_parts p ON d.id = p.delivery_id AND p.business_id = d.business_id
+      WHERE d.business_id = ?
       GROUP BY d.id
       ORDER BY d.created_at DESC
     `;
-    const res = await this.db.prepare(deliveriesQuery).all();
-    const allPartsRes = await this.db.prepare("SELECT * FROM delivery_parts ORDER BY docket_line_index ASC").all();
-    const allScansRes = await this.db.prepare("SELECT * FROM scan_events ORDER BY timestamp DESC LIMIT 5000").all();
+    const res = await this.db.prepare(deliveriesQuery).bind(bizId).all();
+    const allPartsRes = await this.db.prepare("SELECT * FROM delivery_parts WHERE business_id = ? ORDER BY docket_line_index ASC").bind(bizId).all();
+    const allScansRes = await this.db.prepare("SELECT * FROM scan_events WHERE business_id = ? ORDER BY timestamp DESC LIMIT 5000").bind(bizId).all();
     const rawScansByDelivery = /* @__PURE__ */ new Map();
     for (const s of allScansRes.results || []) {
       const arr = rawScansByDelivery.get(s.delivery_id) || [];
@@ -3203,26 +3315,35 @@ var PalletTrackDbService = class _PalletTrackDbService {
     return (res.results || []).map((row) => {
       const parts = partsByDelivery.get(row.id) || [];
       const delScans = (rawScansByDelivery.get(row.id) || []).slice(0, 300).map((s) => this.mapScanRow(s));
-      return this.mapDeliveryRow(
-        row,
-        {
-          totalParts: Number(row.total_parts) || parts.length,
-          receivedParts: Number(row.received_parts) || parts.filter((p) => p.status === "received").length,
-          verifiedParts: Number(row.verified_parts) || parts.filter((p) => p.verificationStatus === "verified").length
-        },
-        parts,
-        delScans
-      );
+      return {
+        businessId: row.business_id || bizId,
+        ...this.mapDeliveryRow(
+          row,
+          {
+            totalParts: Number(row.total_parts) || parts.length,
+            receivedParts: Number(row.received_parts) || parts.filter((p) => p.status === "received").length,
+            verifiedParts: Number(row.verified_parts) || parts.filter((p) => p.verificationStatus === "verified").length
+          },
+          parts,
+          delScans
+        )
+      };
     });
   }
   /**
-   * Get single delivery by ID, including parts, attribution, and scan history
+   * Get single delivery by ID scoped strictly to businessId, including parts, attribution, and scan history
    */
-  async getDeliveryById(id) {
-    const delivery = await this.db.prepare("SELECT * FROM deliveries WHERE id = ?").bind(id).first();
+  async getDeliveryById(id, businessId) {
+    await this.ensureSchemaReady();
+    const bizId = this.requireBusinessId(businessId);
+    const delivery = await this.db.prepare("SELECT * FROM deliveries WHERE id = ? AND business_id = ?").bind(id, bizId).first();
     if (!delivery) return null;
-    const partsRes = await this.db.prepare("SELECT * FROM delivery_parts WHERE delivery_id = ? ORDER BY docket_line_index ASC").bind(id).all();
-    const scansRes = await this.db.prepare("SELECT * FROM scan_events WHERE delivery_id = ? ORDER BY timestamp DESC LIMIT 500").bind(id).all();
+    const partsRes = await this.db.prepare(
+      "SELECT * FROM delivery_parts WHERE delivery_id = ? AND business_id = ? ORDER BY docket_line_index ASC"
+    ).bind(id, bizId).all();
+    const scansRes = await this.db.prepare(
+      "SELECT * FROM scan_events WHERE delivery_id = ? AND business_id = ? ORDER BY timestamp DESC LIMIT 500"
+    ).bind(id, bizId).all();
     const rawScans = scansRes.results || [];
     const parts = (partsRes.results || []).map((p) => ({
       ...this.mapPartRow(p),
@@ -3233,6 +3354,7 @@ var PalletTrackDbService = class _PalletTrackDbService {
     const receivedParts = parts.filter((p) => p.status === "received").length;
     const verifiedParts = parts.filter((p) => p.verificationStatus === "verified").length;
     return {
+      businessId: delivery.business_id || bizId,
       ...this.mapDeliveryRow(delivery, { totalParts, receivedParts, verifiedParts }, parts, scanHistory),
       parts,
       scanHistory,
@@ -3241,9 +3363,11 @@ var PalletTrackDbService = class _PalletTrackDbService {
     };
   }
   /**
-   * Create a delivery with parts and optional initial scans atomically
+   * Create a delivery with parts and optional initial scans atomically inside businessId
    */
-  async createDelivery(input) {
+  async createDelivery(input, businessId) {
+    await this.ensureSchemaReady();
+    const bizId = this.requireBusinessId(businessId);
     const id = input.id || `del_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const docketNumber = (input.docketNumber || "").trim();
@@ -3258,10 +3382,12 @@ var PalletTrackDbService = class _PalletTrackDbService {
     if (!docketNumber) {
       throw new Error("docketNumber is required");
     }
-    const duplicateDocket = await this.db.prepare("SELECT id, docket_number FROM deliveries WHERE LOWER(TRIM(docket_number)) = LOWER(TRIM(?)) LIMIT 1").bind(docketNumber).first();
+    const duplicateDocket = await this.db.prepare(
+      "SELECT id, docket_number FROM deliveries WHERE business_id = ? AND LOWER(TRIM(docket_number)) = LOWER(TRIM(?)) LIMIT 1"
+    ).bind(bizId, docketNumber).first();
     if (duplicateDocket) {
       const dupErr = new Error(
-        `Docket #${docketNumber} already exists in the system. Duplicate docket creation is blocked.`
+        `Docket #${docketNumber} already exists in this business. Duplicate docket creation is blocked.`
       );
       dupErr.code = "DUPLICATE_DOCKET";
       dupErr.status = 409;
@@ -3274,13 +3400,14 @@ var PalletTrackDbService = class _PalletTrackDbService {
     stmts.push(
       this.db.prepare(
         `INSERT INTO deliveries (
-            id, docket_number, supplier, purchase_order_number, delivery_date,
+            id, business_id, docket_number, supplier, purchase_order_number, delivery_date,
             delivery_status, carrier, pallet_count, supplier_profile, notes,
             needs_review, review_reason,
             created_by, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).bind(
         id,
+        bizId,
         docketNumber,
         supplier,
         po,
@@ -3315,15 +3442,16 @@ var PalletTrackDbService = class _PalletTrackDbService {
       stmts.push(
         this.db.prepare(
           `INSERT INTO delivery_parts (
-              id, delivery_id, part_number, item_number, docket_line_index, description, revision,
+              id, business_id, delivery_id, part_number, item_number, docket_line_index, description, revision,
               required_quantity, received_quantity, verification_status, status,
               material, thickness, dimensions, weight, pallet_number,
               scanned_at, scanned_via, scanned_code, notes, flagged_for_review,
               ocr_confidence, manually_edited, original_ocr_values, last_edited_by, last_edited_at,
               created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).bind(
           partId,
+          bizId,
           id,
           p.partNumber.trim().toUpperCase(),
           p.itemNumber.trim(),
@@ -3360,12 +3488,13 @@ var PalletTrackDbService = class _PalletTrackDbService {
         stmts.push(
           this.db.prepare(
             `INSERT INTO scan_events (
-                id, delivery_id, part_id, user_id, timestamp, code,
+                id, business_id, delivery_id, part_id, user_id, timestamp, code,
                 scan_type, scan_status, quantity_added, received_quantity_after,
                 scan_result, raw_ocr_text
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           ).bind(
             scanId,
+            bizId,
             id,
             s.partId || null,
             createdBy,
@@ -3382,13 +3511,15 @@ var PalletTrackDbService = class _PalletTrackDbService {
       });
     }
     await this.db.batch(stmts);
-    return await this.getDeliveryById(id);
+    return await this.getDeliveryById(id, bizId);
   }
   /**
-   * Update delivery header fields (e.g. status, notes, carrier)
+   * Update delivery header fields (e.g. status, notes, carrier) scoped strictly to businessId
    */
-  async updateDelivery(id, updates) {
-    const existing = await this.db.prepare("SELECT * FROM deliveries WHERE id = ?").bind(id).first();
+  async updateDelivery(id, updates, businessId) {
+    await this.ensureSchemaReady();
+    const bizId = this.requireBusinessId(businessId);
+    const existing = await this.db.prepare("SELECT * FROM deliveries WHERE id = ? AND business_id = ?").bind(id, bizId).first();
     if (!existing) {
       throw new Error(`Delivery not found: ${id}`);
     }
@@ -3409,7 +3540,7 @@ var PalletTrackDbService = class _PalletTrackDbService {
              delivery_status = ?, carrier = ?, pallet_count = ?, notes = ?,
              needs_review = ?, review_reason = ?,
              version = COALESCE(version, 1) + 1, updated_at = ?
-         WHERE id = ?`
+         WHERE id = ? AND business_id = ?`
     ).bind(
       docketNumber,
       supplier,
@@ -3422,23 +3553,32 @@ var PalletTrackDbService = class _PalletTrackDbService {
       needsReview,
       reviewReason,
       now,
-      id
+      id,
+      bizId
     ).run();
-    return await this.getDeliveryById(id);
+    return await this.getDeliveryById(id, bizId);
   }
   /**
-   * Get all delivery parts for a delivery
+   * Get all delivery parts for a delivery scoped strictly to businessId
    */
-  async getDeliveryParts(deliveryId) {
-    const res = await this.db.prepare("SELECT * FROM delivery_parts WHERE delivery_id = ? ORDER BY docket_line_index ASC").bind(deliveryId).all();
+  async getDeliveryParts(deliveryId, businessId) {
+    await this.ensureSchemaReady();
+    const bizId = this.requireBusinessId(businessId);
+    const delivery = await this.db.prepare("SELECT id FROM deliveries WHERE id = ? AND business_id = ?").bind(deliveryId, bizId).first();
+    if (!delivery) {
+      throw new Error(`Delivery not found: ${deliveryId}`);
+    }
+    const res = await this.db.prepare(
+      "SELECT * FROM delivery_parts WHERE delivery_id = ? AND business_id = ? ORDER BY docket_line_index ASC"
+    ).bind(deliveryId, bizId).all();
     return (res.results || []).map((p) => this.mapPartRow(p));
   }
   /**
-   * Helper: Determine if an actor has supervisor or administrator privileges
+   * Helper: Determine if an actor has supervisor, business owner, or administrator privileges
    */
   isSupervisorOrAdmin(role) {
     const r = (role || "").trim().toLowerCase();
-    return r === "super_admin" || r === "admin" || r === "supervisor";
+    return r === "super_admin" || r === "business_owner" || r === "admin" || r === "supervisor";
   }
   normalizeScanType(raw) {
     const val = (raw || "").trim().toLowerCase();
@@ -3475,8 +3615,10 @@ var PalletTrackDbService = class _PalletTrackDbService {
   /**
    * Manually add a new part to an existing delivery docket with validation and audit logging
    */
-  async addDeliveryPart(deliveryId, input, actor) {
-    const delivery = await this.db.prepare("SELECT id, delivery_status FROM deliveries WHERE id = ?").bind(deliveryId).first();
+  async addDeliveryPart(deliveryId, input, actor, businessId) {
+    await this.ensureSchemaReady();
+    const bizId = this.requireBusinessId(businessId);
+    const delivery = await this.db.prepare("SELECT id, delivery_status FROM deliveries WHERE id = ? AND business_id = ?").bind(deliveryId, bizId).first();
     if (!delivery) {
       throw new Error(`Delivery not found: ${deliveryId}`);
     }
@@ -3543,14 +3685,15 @@ var PalletTrackDbService = class _PalletTrackDbService {
     const stmts = [
       this.db.prepare(
         `INSERT INTO delivery_parts (
-            id, delivery_id, part_number, item_number, docket_line_index, description, revision,
+            id, business_id, delivery_id, part_number, item_number, docket_line_index, description, revision,
             required_quantity, received_quantity, verification_status, status,
             material, thickness, dimensions, weight, pallet_number,
             notes, manually_edited, original_ocr_values, last_edited_by, last_edited_at,
             created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'unscanned', 'outstanding', ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'unscanned', 'outstanding', ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?, ?, ?)`
       ).bind(
         partId,
+        bizId,
         deliveryId,
         partNumber,
         itemNumber,
@@ -3571,16 +3714,16 @@ var PalletTrackDbService = class _PalletTrackDbService {
       ),
       this.db.prepare(
         `INSERT INTO scan_events (
-            id, delivery_id, part_id, user_id, timestamp, code,
+            id, business_id, delivery_id, part_id, user_id, timestamp, code,
             scan_type, scan_status, quantity_added, received_quantity_after,
             scan_result, employee_name, employee_role, event_action
-          ) VALUES (?, ?, ?, ?, ?, ?, 'manual', 'part_added', ?, 0, ?, ?, ?, 'part_added')`
-      ).bind(scanId, deliveryId, partId, actorId, now, partNumber, reqQty, auditMessage, actorName, actorRole),
-      this.db.prepare("UPDATE deliveries SET delivery_status = 'receiving', version = COALESCE(version, 1) + 1, updated_at = ? WHERE id = ?").bind(now, deliveryId)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'manual', 'part_added', ?, 0, ?, ?, ?, 'part_added')`
+      ).bind(scanId, bizId, deliveryId, partId, actorId, now, partNumber, reqQty, auditMessage, actorName, actorRole),
+      this.db.prepare("UPDATE deliveries SET delivery_status = 'receiving', version = COALESCE(version, 1) + 1, updated_at = ? WHERE id = ? AND business_id = ?").bind(now, deliveryId, bizId)
     ];
     await this.db.batch(stmts);
-    const createdPartRow = await this.db.prepare("SELECT * FROM delivery_parts WHERE id = ?").bind(partId).first();
-    const updatedDelivery = await this.getDeliveryById(deliveryId);
+    const createdPartRow = await this.db.prepare("SELECT * FROM delivery_parts WHERE id = ? AND business_id = ?").bind(partId, bizId).first();
+    const updatedDelivery = await this.getDeliveryById(deliveryId, bizId);
     return {
       status: "added",
       part: createdPartRow ? this.mapPartRow(createdPartRow) : null,
@@ -3592,8 +3735,10 @@ var PalletTrackDbService = class _PalletTrackDbService {
    * Preserves original OCR values, keeps scanning/verification status consistent if already scanned,
    * enforces supervisor/admin RBAC when modifying already-scanned parts, and records an audit event in scan_events.
    */
-  async updateDeliveryPart(deliveryId, partId, updates, actor) {
-    const existing = await this.db.prepare("SELECT * FROM delivery_parts WHERE delivery_id = ? AND id = ?").bind(deliveryId, partId).first();
+  async updateDeliveryPart(deliveryId, partId, updates, actor, businessId) {
+    await this.ensureSchemaReady();
+    const bizId = this.requireBusinessId(businessId);
+    const existing = await this.db.prepare("SELECT * FROM delivery_parts WHERE delivery_id = ? AND id = ? AND business_id = ?").bind(deliveryId, partId, bizId).first();
     if (!existing) {
       throw new Error(`Part ${partId} not found in delivery ${deliveryId}`);
     }
@@ -3717,7 +3862,7 @@ var PalletTrackDbService = class _PalletTrackDbService {
                notes = ?, manually_edited = 1, original_ocr_values = ?,
                last_edited_by = ?, last_edited_at = ?, updated_at = ?,
                version = COALESCE(version, 1) + 1
-           WHERE delivery_id = ? AND id = ?`
+           WHERE delivery_id = ? AND id = ? AND business_id = ?`
       ).bind(
         newPartNumber,
         newItemNumber,
@@ -3736,16 +3881,18 @@ var PalletTrackDbService = class _PalletTrackDbService {
         now,
         now,
         deliveryId,
-        partId
+        partId,
+        bizId
       ),
       this.db.prepare(
         `INSERT INTO scan_events (
-            id, delivery_id, part_id, user_id, timestamp, code,
+            id, business_id, delivery_id, part_id, user_id, timestamp, code,
             scan_type, scan_status, quantity_added, received_quantity_after,
             scan_result, employee_name, employee_role, event_action
-          ) VALUES (?, ?, ?, ?, ?, ?, 'manual', 'part_edited', 0, ?, ?, ?, ?, 'part_edited')`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'manual', 'part_edited', 0, ?, ?, ?, ?, 'part_edited')`
       ).bind(
         scanId,
+        bizId,
         deliveryId,
         partId,
         actorId,
@@ -3761,18 +3908,18 @@ var PalletTrackDbService = class _PalletTrackDbService {
            SET delivery_status = CASE
              WHEN EXISTS (
                SELECT 1 FROM delivery_parts
-               WHERE delivery_id = ? AND (status != 'received' OR verification_status != 'verified')
+               WHERE delivery_id = ? AND business_id = ? AND (status != 'received' OR verification_status != 'verified')
              ) THEN 'receiving'
              ELSE delivery_status
            END,
            updated_at = ?,
            version = COALESCE(version, 1) + 1
-           WHERE id = ?`
-      ).bind(deliveryId, now, deliveryId)
+           WHERE id = ? AND business_id = ?`
+      ).bind(deliveryId, bizId, now, deliveryId, bizId)
     ];
     await this.db.batch(stmts);
-    const updatedPartRow = await this.db.prepare("SELECT * FROM delivery_parts WHERE id = ?").bind(partId).first();
-    const updatedDelivery = await this.getDeliveryById(deliveryId);
+    const updatedPartRow = await this.db.prepare("SELECT * FROM delivery_parts WHERE id = ? AND business_id = ?").bind(partId, bizId).first();
+    const updatedDelivery = await this.getDeliveryById(deliveryId, bizId);
     return {
       status: "updated",
       part: updatedPartRow ? this.mapPartRow(updatedPartRow) : null,
@@ -3783,15 +3930,17 @@ var PalletTrackDbService = class _PalletTrackDbService {
    * Delete a part from a delivery docket and record an audit trail entry in scan_events.
    * Historical scan events for the deleted part remain intact (part_id set to NULL).
    */
-  async deleteDeliveryPart(deliveryId, partId, actor, options) {
-    const existing = await this.db.prepare("SELECT * FROM delivery_parts WHERE delivery_id = ? AND id = ?").bind(deliveryId, partId).first();
+  async deleteDeliveryPart(deliveryId, partId, actor, options, businessId) {
+    await this.ensureSchemaReady();
+    const bizId = this.requireBusinessId(businessId);
+    const existing = await this.db.prepare("SELECT * FROM delivery_parts WHERE delivery_id = ? AND id = ? AND business_id = ?").bind(deliveryId, partId, bizId).first();
     if (!existing) {
       throw new Error(`Part ${partId} not found in delivery ${deliveryId}`);
     }
     const recQty = Math.max(0, Number(existing.received_quantity) || 0);
     const hasScanEventsRes = await this.db.prepare(
-      "SELECT COUNT(*) as count FROM scan_events WHERE delivery_id = ? AND part_id = ? AND scan_status NOT IN ('part_added', 'part_edited', 'part_deleted')"
-    ).bind(deliveryId, partId).first();
+      "SELECT COUNT(*) as count FROM scan_events WHERE delivery_id = ? AND part_id = ? AND business_id = ? AND scan_status NOT IN ('part_added', 'part_edited', 'part_deleted')"
+    ).bind(deliveryId, partId, bizId).first();
     const hasScanHistory = Number(hasScanEventsRes?.count || 0) > 0;
     const isScanned = existing.status === "received" || recQty > 0 || hasScanHistory;
     if (isScanned && actor && !this.isSupervisorOrAdmin(actor.role) && !options?.supervisorApproved) {
@@ -3807,19 +3956,19 @@ var PalletTrackDbService = class _PalletTrackDbService {
     const wasScannedNote = isScanned ? ` [Was already scanned: ${recQty}/${existing.required_quantity}]` : "";
     const auditMessage = `Deleted part ${existing.part_number} (No. ${existing.item_number}${existing.revision ? `, Rev ${existing.revision}` : ""}) \u2014 "${existing.description}" (Qty ${existing.required_quantity})${wasScannedNote} by ${actorName}`;
     const stmts = [
-      this.db.prepare("UPDATE scan_events SET part_id = NULL WHERE delivery_id = ? AND part_id = ?").bind(deliveryId, partId),
-      this.db.prepare("DELETE FROM delivery_parts WHERE delivery_id = ? AND id = ?").bind(deliveryId, partId),
+      this.db.prepare("UPDATE scan_events SET part_id = NULL WHERE delivery_id = ? AND part_id = ? AND business_id = ?").bind(deliveryId, partId, bizId),
+      this.db.prepare("DELETE FROM delivery_parts WHERE delivery_id = ? AND id = ? AND business_id = ?").bind(deliveryId, partId, bizId),
       this.db.prepare(
         `INSERT INTO scan_events (
-            id, delivery_id, part_id, user_id, timestamp, code,
+            id, business_id, delivery_id, part_id, user_id, timestamp, code,
             scan_type, scan_status, quantity_added, received_quantity_after,
             scan_result, employee_name, employee_role, event_action
-          ) VALUES (?, ?, NULL, ?, ?, ?, 'manual', 'part_deleted', 0, ?, ?, ?, ?, 'part_deleted')`
-      ).bind(scanId, deliveryId, actorId, now, existing.part_number, recQty, auditMessage, actorName, actorRole),
-      this.db.prepare("UPDATE deliveries SET version = COALESCE(version, 1) + 1, updated_at = ? WHERE id = ?").bind(now, deliveryId)
+          ) VALUES (?, ?, ?, NULL, ?, ?, ?, 'manual', 'part_deleted', 0, ?, ?, ?, ?, 'part_deleted')`
+      ).bind(scanId, bizId, deliveryId, actorId, now, existing.part_number, recQty, auditMessage, actorName, actorRole),
+      this.db.prepare("UPDATE deliveries SET version = COALESCE(version, 1) + 1, updated_at = ? WHERE id = ? AND business_id = ?").bind(now, deliveryId, bizId)
     ];
     await this.db.batch(stmts);
-    const updatedDelivery = await this.getDeliveryById(deliveryId);
+    const updatedDelivery = await this.getDeliveryById(deliveryId, bizId);
     return {
       status: "deleted",
       deletedPartId: partId,
@@ -3830,15 +3979,17 @@ var PalletTrackDbService = class _PalletTrackDbService {
    * Batch save an entire delivery's parts list atomically in a single D1 transaction
    * (supports multi-row inline edits, additions, and deletions).
    */
-  async batchSaveDeliveryParts(deliveryId, partsInput, actor) {
-    const delivery = await this.db.prepare("SELECT id FROM deliveries WHERE id = ?").bind(deliveryId).first();
+  async batchSaveDeliveryParts(deliveryId, partsInput, actor, businessId) {
+    await this.ensureSchemaReady();
+    const bizId = this.requireBusinessId(businessId);
+    const delivery = await this.db.prepare("SELECT id FROM deliveries WHERE id = ? AND business_id = ?").bind(deliveryId, bizId).first();
     if (!delivery) {
       throw new Error(`Delivery not found: ${deliveryId}`);
     }
     if (!Array.isArray(partsInput)) {
       throw new Error("parts array is required");
     }
-    const existingRowsRes = await this.db.prepare("SELECT * FROM delivery_parts WHERE delivery_id = ? ORDER BY docket_line_index ASC").bind(deliveryId).all();
+    const existingRowsRes = await this.db.prepare("SELECT * FROM delivery_parts WHERE delivery_id = ? AND business_id = ? ORDER BY docket_line_index ASC").bind(deliveryId, bizId).all();
     const existingRows = existingRowsRes.results || [];
     const existingById = new Map(existingRows.map((r) => [r.id, r]));
     const incomingIds = /* @__PURE__ */ new Set();
@@ -3902,15 +4053,15 @@ var PalletTrackDbService = class _PalletTrackDbService {
         const wasScannedNote = isScanned ? ` [Was already scanned: ${recQty}/${existing.required_quantity}]` : "";
         const auditMessage = `Deleted part ${existing.part_number} (No. ${existing.item_number}${existing.revision ? `, Rev ${existing.revision}` : ""}) \u2014 "${existing.description}" (Qty ${existing.required_quantity})${wasScannedNote} by ${actorName}`;
         stmts.push(
-          this.db.prepare("UPDATE scan_events SET part_id = NULL WHERE delivery_id = ? AND part_id = ?").bind(deliveryId, existing.id),
-          this.db.prepare("DELETE FROM delivery_parts WHERE delivery_id = ? AND id = ?").bind(deliveryId, existing.id),
+          this.db.prepare("UPDATE scan_events SET part_id = NULL WHERE delivery_id = ? AND part_id = ? AND business_id = ?").bind(deliveryId, existing.id, bizId),
+          this.db.prepare("DELETE FROM delivery_parts WHERE delivery_id = ? AND id = ? AND business_id = ?").bind(deliveryId, existing.id, bizId),
           this.db.prepare(
             `INSERT INTO scan_events (
-                id, delivery_id, part_id, user_id, timestamp, code,
+                id, business_id, delivery_id, part_id, user_id, timestamp, code,
                 scan_type, scan_status, quantity_added, received_quantity_after,
                 scan_result, employee_name, employee_role, event_action
-              ) VALUES (?, ?, NULL, ?, ?, ?, 'manual', 'part_deleted', 0, ?, ?, ?, ?, 'part_deleted')`
-          ).bind(scanId, deliveryId, actorId, now, existing.part_number, recQty, auditMessage, actorName, actorRole)
+              ) VALUES (?, ?, ?, NULL, ?, ?, ?, 'manual', 'part_deleted', 0, ?, ?, ?, ?, 'part_deleted')`
+          ).bind(scanId, bizId, deliveryId, actorId, now, existing.part_number, recQty, auditMessage, actorName, actorRole)
         );
       }
     }
@@ -3977,7 +4128,7 @@ var PalletTrackDbService = class _PalletTrackDbService {
                      material = ?, thickness = ?, dimensions = ?, weight = ?, pallet_number = ?,
                      notes = ?, manually_edited = 1, original_ocr_values = ?,
                      last_edited_by = ?, last_edited_at = ?, updated_at = ?
-                 WHERE delivery_id = ? AND id = ?`
+                 WHERE delivery_id = ? AND id = ? AND business_id = ?`
             ).bind(
               cleanPartNo,
               cleanItemNo,
@@ -3996,15 +4147,16 @@ var PalletTrackDbService = class _PalletTrackDbService {
               now,
               now,
               deliveryId,
-              existing.id
+              existing.id,
+              bizId
             ),
             this.db.prepare(
               `INSERT INTO scan_events (
-                  id, delivery_id, part_id, user_id, timestamp, code,
+                  id, business_id, delivery_id, part_id, user_id, timestamp, code,
                   scan_type, scan_status, quantity_added, received_quantity_after,
                   scan_result, employee_name, employee_role, event_action
-                ) VALUES (?, ?, ?, ?, ?, ?, 'manual', 'part_edited', 0, ?, ?, ?, ?, 'part_edited')`
-            ).bind(scanId, deliveryId, existing.id, actorId, now, cleanPartNo, recQty, auditMessage, actorName, actorRole)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'manual', 'part_edited', 0, ?, ?, ?, ?, 'part_edited')`
+            ).bind(scanId, bizId, deliveryId, existing.id, actorId, now, cleanPartNo, recQty, auditMessage, actorName, actorRole)
           );
         }
       } else {
@@ -4019,14 +4171,15 @@ var PalletTrackDbService = class _PalletTrackDbService {
         stmts.push(
           this.db.prepare(
             `INSERT INTO delivery_parts (
-                id, delivery_id, part_number, item_number, docket_line_index, description, revision,
+                id, business_id, delivery_id, part_number, item_number, docket_line_index, description, revision,
                 required_quantity, received_quantity, verification_status, status,
                 material, thickness, dimensions, weight, pallet_number,
                 notes, manually_edited, original_ocr_values, last_edited_by, last_edited_at,
                 created_at, updated_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'unscanned', 'outstanding', ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?, ?, ?)`
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'unscanned', 'outstanding', ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?, ?, ?)`
           ).bind(
             partId,
+            bizId,
             deliveryId,
             cleanPartNo,
             cleanItemNo,
@@ -4047,11 +4200,11 @@ var PalletTrackDbService = class _PalletTrackDbService {
           ),
           this.db.prepare(
             `INSERT INTO scan_events (
-                id, delivery_id, part_id, user_id, timestamp, code,
+                id, business_id, delivery_id, part_id, user_id, timestamp, code,
                 scan_type, scan_status, quantity_added, received_quantity_after,
                 scan_result, employee_name, employee_role, event_action
-              ) VALUES (?, ?, ?, ?, ?, ?, 'manual', 'part_added', ?, 0, ?, ?, ?, 'part_added')`
-          ).bind(scanId, deliveryId, partId, actorId, now, cleanPartNo, cleanQty, auditMessage, actorName, actorRole)
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, 'manual', 'part_added', ?, 0, ?, ?, ?, 'part_added')`
+          ).bind(scanId, bizId, deliveryId, partId, actorId, now, cleanPartNo, cleanQty, auditMessage, actorName, actorRole)
         );
       }
     }
@@ -4062,18 +4215,18 @@ var PalletTrackDbService = class _PalletTrackDbService {
              SET delivery_status = CASE
                WHEN EXISTS (
                  SELECT 1 FROM delivery_parts
-                 WHERE delivery_id = ? AND (status != 'received' OR verification_status != 'verified')
+                 WHERE delivery_id = ? AND business_id = ? AND (status != 'received' OR verification_status != 'verified')
                ) THEN 'receiving'
                ELSE delivery_status
              END,
              version = COALESCE(version, 1) + 1,
              updated_at = ?
-             WHERE id = ?`
-        ).bind(deliveryId, now, deliveryId)
+             WHERE id = ? AND business_id = ?`
+        ).bind(deliveryId, bizId, now, deliveryId, bizId)
       );
       await this.db.batch(stmts);
     }
-    const updatedDelivery = await this.getDeliveryById(deliveryId);
+    const updatedDelivery = await this.getDeliveryById(deliveryId, bizId);
     return {
       status: "batch_saved",
       delivery: updatedDelivery
@@ -4087,8 +4240,9 @@ var PalletTrackDbService = class _PalletTrackDbService {
    * idempotency key deduplication, per-part concurrency serialization, and
    * strict SQL-level race-condition protection.
    */
-  async updatePartReceivedQuantity(deliveryId, partId, input) {
-    const lockKey = `${deliveryId}:${partId}`;
+  async updatePartReceivedQuantity(deliveryId, partId, input, businessId) {
+    const bizId = this.requireBusinessId(businessId);
+    const lockKey = `${bizId}:${deliveryId}:${partId}`;
     const prevLock = _PalletTrackDbService.partReceiveLocks.get(lockKey) || Promise.resolve();
     let releaseLock;
     const currentLock = new Promise((resolve) => {
@@ -4101,7 +4255,7 @@ var PalletTrackDbService = class _PalletTrackDbService {
     await prevLock.catch(() => {
     });
     try {
-      return await this.executeUpdatePartReceivedQuantityAtomic(deliveryId, partId, input);
+      return await this.executeUpdatePartReceivedQuantityAtomic(deliveryId, partId, input, bizId);
     } finally {
       releaseLock();
       if (_PalletTrackDbService.partReceiveLocks.get(lockKey) === currentLock) {
@@ -4111,19 +4265,21 @@ var PalletTrackDbService = class _PalletTrackDbService {
   }
   /**
    * Delete a delivery and its associated parts, scan events, M1 sync rows, and docket group links atomically
+   * Strictly scoped to businessId.
    */
-  async deleteDelivery(id) {
+  async deleteDelivery(id, businessId) {
     await this.ensureSchemaReady();
-    const existing = await this.db.prepare("SELECT id, docket_number, delivery_status FROM deliveries WHERE id = ?").bind(id).first();
+    const bizId = this.requireBusinessId(businessId);
+    const existing = await this.db.prepare("SELECT id, docket_number, delivery_status FROM deliveries WHERE id = ? AND business_id = ?").bind(id, bizId).first();
     if (!existing) {
       return { deleted: false, id };
     }
     await this.db.batch([
-      this.db.prepare("DELETE FROM docket_group_items WHERE delivery_id = ?").bind(id),
-      this.db.prepare("DELETE FROM scan_events WHERE delivery_id = ?").bind(id),
-      this.db.prepare("DELETE FROM delivery_parts WHERE delivery_id = ?").bind(id),
-      this.db.prepare("DELETE FROM m1_synchronisations WHERE delivery_id = ?").bind(id),
-      this.db.prepare("DELETE FROM deliveries WHERE id = ?").bind(id)
+      this.db.prepare("DELETE FROM docket_group_items WHERE delivery_id = ? AND business_id = ?").bind(id, bizId),
+      this.db.prepare("DELETE FROM scan_events WHERE delivery_id = ? AND business_id = ?").bind(id, bizId),
+      this.db.prepare("DELETE FROM delivery_parts WHERE delivery_id = ? AND business_id = ?").bind(id, bizId),
+      this.db.prepare("DELETE FROM m1_synchronisations WHERE delivery_id = ? AND business_id = ?").bind(id, bizId),
+      this.db.prepare("DELETE FROM deliveries WHERE id = ? AND business_id = ?").bind(id, bizId)
     ]);
     return {
       deleted: true,
@@ -4134,19 +4290,20 @@ var PalletTrackDbService = class _PalletTrackDbService {
   }
   /**
    * Clear ALL delivery dockets, parts, scan events, M1 sync records, and docket groups
-   * while preserving users, active sessions, and configuration.
+   * STRICTLY FOR THIS BUSINESS ONLY — never affects any other business.
    */
-  async clearAllDeliveries() {
+  async clearAllDeliveries(businessId) {
     await this.ensureSchemaReady();
-    const countRow = await this.db.prepare("SELECT COUNT(*) as count FROM deliveries").first();
-    const groupCountRow = await this.db.prepare("SELECT COUNT(*) as count FROM docket_groups").first();
+    const bizId = this.requireBusinessId(businessId);
+    const countRow = await this.db.prepare("SELECT COUNT(*) as count FROM deliveries WHERE business_id = ?").bind(bizId).first();
+    const groupCountRow = await this.db.prepare("SELECT COUNT(*) as count FROM docket_groups WHERE business_id = ?").bind(bizId).first();
     await this.db.batch([
-      this.db.prepare("DELETE FROM docket_group_items"),
-      this.db.prepare("DELETE FROM docket_groups"),
-      this.db.prepare("DELETE FROM scan_events"),
-      this.db.prepare("DELETE FROM delivery_parts"),
-      this.db.prepare("DELETE FROM m1_synchronisations"),
-      this.db.prepare("DELETE FROM deliveries")
+      this.db.prepare("DELETE FROM docket_group_items WHERE business_id = ?").bind(bizId),
+      this.db.prepare("DELETE FROM docket_groups WHERE business_id = ?").bind(bizId),
+      this.db.prepare("DELETE FROM scan_events WHERE business_id = ?").bind(bizId),
+      this.db.prepare("DELETE FROM delivery_parts WHERE business_id = ?").bind(bizId),
+      this.db.prepare("DELETE FROM m1_synchronisations WHERE business_id = ?").bind(bizId),
+      this.db.prepare("DELETE FROM deliveries WHERE business_id = ?").bind(bizId)
     ]);
     return {
       cleared: true,
@@ -4154,9 +4311,10 @@ var PalletTrackDbService = class _PalletTrackDbService {
       deletedGroupsCount: Number(groupCountRow?.count || 0)
     };
   }
-  async executeUpdatePartReceivedQuantityAtomic(deliveryId, partId, input) {
+  async executeUpdatePartReceivedQuantityAtomic(deliveryId, partId, input, businessId) {
     await this.ensureSchemaReady();
-    const cleanIdempotencyKey = typeof input.idempotencyKey === "string" && input.idempotencyKey.trim() ? input.idempotencyKey.trim().slice(0, 128) : null;
+    const bizId = this.requireBusinessId(businessId);
+    const cleanIdempotencyKey = typeof input.idempotencyKey === "string" && input.idempotencyKey.trim() ? `${bizId}:${input.idempotencyKey.trim()}`.slice(0, 140) : null;
     const enteredQty = Number(input.receivedQuantity);
     if (Number.isNaN(enteredQty) || enteredQty < 0) {
       throw new Error("Received quantity cannot be negative or invalid");
@@ -4164,11 +4322,11 @@ var PalletTrackDbService = class _PalletTrackDbService {
     const MAX_CAS_ATTEMPTS = 5;
     for (let attempt = 1; attempt <= MAX_CAS_ATTEMPTS; attempt++) {
       if (cleanIdempotencyKey) {
-        const existingScan = await this.db.prepare("SELECT * FROM scan_events WHERE idempotency_key = ? LIMIT 1").bind(cleanIdempotencyKey).first();
+        const existingScan = await this.db.prepare("SELECT * FROM scan_events WHERE idempotency_key = ? AND business_id = ? LIMIT 1").bind(cleanIdempotencyKey, bizId).first();
         if (existingScan) {
-          const currentPart = await this.db.prepare("SELECT * FROM delivery_parts WHERE delivery_id = ? AND id = ?").bind(deliveryId, partId).first();
-          const currentDelivery = await this.db.prepare("SELECT version FROM deliveries WHERE id = ?").bind(deliveryId).first();
-          const partScansRes2 = await this.db.prepare("SELECT * FROM scan_events WHERE delivery_id = ? AND part_id = ? ORDER BY timestamp ASC").bind(deliveryId, partId).all();
+          const currentPart = await this.db.prepare("SELECT * FROM delivery_parts WHERE delivery_id = ? AND id = ? AND business_id = ?").bind(deliveryId, partId, bizId).first();
+          const currentDelivery = await this.db.prepare("SELECT version FROM deliveries WHERE id = ? AND business_id = ?").bind(deliveryId, bizId).first();
+          const partScansRes2 = await this.db.prepare("SELECT * FROM scan_events WHERE delivery_id = ? AND part_id = ? AND business_id = ? ORDER BY timestamp ASC").bind(deliveryId, partId, bizId).all();
           const scannedByUsers2 = this.buildPartScanAttributions(
             partId,
             partScansRes2.results || [],
@@ -4187,7 +4345,7 @@ var PalletTrackDbService = class _PalletTrackDbService {
           };
         }
       }
-      const part = await this.db.prepare("SELECT * FROM delivery_parts WHERE delivery_id = ? AND id = ?").bind(deliveryId, partId).first();
+      const part = await this.db.prepare("SELECT * FROM delivery_parts WHERE delivery_id = ? AND id = ? AND business_id = ?").bind(deliveryId, partId, bizId).first();
       if (!part) {
         throw new Error(`Part ${partId} not found in delivery ${deliveryId}`);
       }
@@ -4209,12 +4367,13 @@ var PalletTrackDbService = class _PalletTrackDbService {
         try {
           await this.db.prepare(
             `INSERT INTO scan_events (
-                id, delivery_id, part_id, user_id, timestamp, code,
+                id, business_id, delivery_id, part_id, user_id, timestamp, code,
                 scan_type, scan_status, quantity_added, received_quantity_after,
                 scan_result, employee_name, employee_role, event_action
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, 'duplicate_blocked', 0, ?, ?, ?, ?, 'duplicate_blocked')`
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'duplicate_blocked', 0, ?, ?, ?, ?, 'duplicate_blocked')`
           ).bind(
             dupScanId,
+            bizId,
             deliveryId,
             partId,
             input.userId || null,
@@ -4258,7 +4417,7 @@ var PalletTrackDbService = class _PalletTrackDbService {
                notes = COALESCE(?, notes),
                version = COALESCE(version, 1) + 1,
                updated_at = ?
-           WHERE delivery_id = ? AND id = ? AND COALESCE(version, 1) = ?`
+           WHERE delivery_id = ? AND id = ? AND business_id = ? AND COALESCE(version, 1) = ?`
       ).bind(
         recQty,
         verificationStatus,
@@ -4272,6 +4431,7 @@ var PalletTrackDbService = class _PalletTrackDbService {
         now,
         deliveryId,
         partId,
+        bizId,
         currentVersion
       ).run();
       const rowsChanged = Number(updateRes.meta?.changes ?? 1);
@@ -4279,7 +4439,7 @@ var PalletTrackDbService = class _PalletTrackDbService {
         if (attempt < MAX_CAS_ATTEMPTS) {
           continue;
         }
-        const latestPart = await this.db.prepare("SELECT * FROM delivery_parts WHERE delivery_id = ? AND id = ?").bind(deliveryId, partId).first();
+        const latestPart = await this.db.prepare("SELECT * FROM delivery_parts WHERE delivery_id = ? AND id = ? AND business_id = ?").bind(deliveryId, partId, bizId).first();
         return {
           duplicate: true,
           status: "duplicate",
@@ -4294,12 +4454,13 @@ var PalletTrackDbService = class _PalletTrackDbService {
         await this.db.batch([
           this.db.prepare(
             `INSERT INTO scan_events (
-                id, delivery_id, part_id, user_id, timestamp, code,
+                id, business_id, delivery_id, part_id, user_id, timestamp, code,
                 scan_type, scan_status, quantity_added, received_quantity_after,
                 scan_result, raw_ocr_text, employee_name, employee_role, event_action, idempotency_key
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           ).bind(
             scanId,
+            bizId,
             deliveryId,
             partId,
             input.userId || null,
@@ -4317,8 +4478,8 @@ var PalletTrackDbService = class _PalletTrackDbService {
             cleanIdempotencyKey
           ),
           this.db.prepare(
-            "UPDATE deliveries SET version = COALESCE(version, 1) + 1, updated_at = ? WHERE id = ?"
-          ).bind(now, deliveryId)
+            "UPDATE deliveries SET version = COALESCE(version, 1) + 1, updated_at = ? WHERE id = ? AND business_id = ?"
+          ).bind(now, deliveryId, bizId)
         ]);
       } catch (batchErr) {
         if (cleanIdempotencyKey && String(batchErr?.message || "").includes("UNIQUE")) {
@@ -4326,19 +4487,19 @@ var PalletTrackDbService = class _PalletTrackDbService {
         }
         throw batchErr;
       }
-      const updatedPart = await this.db.prepare("SELECT * FROM delivery_parts WHERE id = ?").bind(partId).first();
-      const updatedDeliveryRow = await this.db.prepare("SELECT version, delivery_status FROM deliveries WHERE id = ?").bind(deliveryId).first();
+      const updatedPart = await this.db.prepare("SELECT * FROM delivery_parts WHERE id = ? AND business_id = ?").bind(partId, bizId).first();
+      const updatedDeliveryRow = await this.db.prepare("SELECT version, delivery_status FROM deliveries WHERE id = ? AND business_id = ?").bind(deliveryId, bizId).first();
       const statsRow = await this.db.prepare(
         `SELECT
              COUNT(*) as total_count,
              SUM(CASE WHEN status = 'received' THEN 1 ELSE 0 END) as received_count
            FROM delivery_parts
-           WHERE delivery_id = ?`
-      ).bind(deliveryId).first();
+           WHERE delivery_id = ? AND business_id = ?`
+      ).bind(deliveryId, bizId).first();
       const totalCount = Number(statsRow?.total_count || 0);
       const receivedCount = Number(statsRow?.received_count || 0);
       const outstandingCount = Math.max(0, totalCount - receivedCount);
-      const partScansRes = await this.db.prepare("SELECT * FROM scan_events WHERE delivery_id = ? AND part_id = ? ORDER BY timestamp ASC").bind(deliveryId, partId).all();
+      const partScansRes = await this.db.prepare("SELECT * FROM scan_events WHERE delivery_id = ? AND part_id = ? AND business_id = ? ORDER BY timestamp ASC").bind(deliveryId, partId, bizId).all();
       const scannedByUsers = this.buildPartScanAttributions(
         partId,
         partScansRes.results || [],
@@ -4381,10 +4542,11 @@ var PalletTrackDbService = class _PalletTrackDbService {
   // =========================================================================
   // DOCKET GROUPS (Manually created grouping without merging underlying dockets)
   // =========================================================================
-  async listGroups() {
+  async listGroups(businessId) {
     await this.ensureSchemaReady();
-    const groupsRes = await this.db.prepare("SELECT * FROM docket_groups ORDER BY created_at DESC").all();
-    const itemsRes = await this.db.prepare("SELECT * FROM docket_group_items ORDER BY added_at ASC").all();
+    const bizId = this.requireBusinessId(businessId);
+    const groupsRes = await this.db.prepare("SELECT * FROM docket_groups WHERE business_id = ? ORDER BY created_at DESC").bind(bizId).all();
+    const itemsRes = await this.db.prepare("SELECT * FROM docket_group_items WHERE business_id = ? ORDER BY added_at ASC").bind(bizId).all();
     const deliveryIdsByGroup = /* @__PURE__ */ new Map();
     for (const item of itemsRes.results || []) {
       const arr = deliveryIdsByGroup.get(item.group_id) || [];
@@ -4393,6 +4555,7 @@ var PalletTrackDbService = class _PalletTrackDbService {
     }
     return (groupsRes.results || []).map((g) => ({
       id: g.id,
+      businessId: g.business_id,
       name: g.name,
       deliveryIds: deliveryIdsByGroup.get(g.id) || [],
       createdBy: g.created_by || null,
@@ -4400,13 +4563,15 @@ var PalletTrackDbService = class _PalletTrackDbService {
       updatedAt: g.updated_at
     }));
   }
-  async getGroupById(groupId) {
+  async getGroupById(groupId, businessId) {
     await this.ensureSchemaReady();
-    const group = await this.db.prepare("SELECT * FROM docket_groups WHERE id = ?").bind(groupId).first();
+    const bizId = this.requireBusinessId(businessId);
+    const group = await this.db.prepare("SELECT * FROM docket_groups WHERE id = ? AND business_id = ?").bind(groupId, bizId).first();
     if (!group) return null;
-    const itemsRes = await this.db.prepare("SELECT delivery_id FROM docket_group_items WHERE group_id = ? ORDER BY added_at ASC").bind(groupId).all();
+    const itemsRes = await this.db.prepare("SELECT delivery_id FROM docket_group_items WHERE group_id = ? AND business_id = ? ORDER BY added_at ASC").bind(groupId, bizId).all();
     return {
       id: group.id,
+      businessId: group.business_id,
       name: group.name,
       deliveryIds: (itemsRes.results || []).map((r) => r.delivery_id),
       createdBy: group.created_by || null,
@@ -4414,8 +4579,9 @@ var PalletTrackDbService = class _PalletTrackDbService {
       updatedAt: group.updated_at
     };
   }
-  async createGroup(input) {
+  async createGroup(input, businessId) {
     await this.ensureSchemaReady();
+    const bizId = this.requireBusinessId(businessId);
     const cleanName = String(input.name || "").trim();
     if (!cleanName) {
       throw new Error("Group name is required.");
@@ -4426,88 +4592,92 @@ var PalletTrackDbService = class _PalletTrackDbService {
       new Set((Array.isArray(input.deliveryIds) ? input.deliveryIds : []).map((d) => String(d).trim()).filter(Boolean))
     );
     const stmts = [
-      this.db.prepare("INSERT INTO docket_groups (id, name, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?)").bind(id, cleanName, input.createdBy || null, now, now)
+      this.db.prepare("INSERT INTO docket_groups (id, business_id, name, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)").bind(id, bizId, cleanName, input.createdBy || null, now, now)
     ];
     for (const delId of uniqueIds) {
-      const exists = await this.db.prepare("SELECT id FROM deliveries WHERE id = ?").bind(delId).first();
+      const exists = await this.db.prepare("SELECT id FROM deliveries WHERE id = ? AND business_id = ?").bind(delId, bizId).first();
       if (exists) {
         stmts.push(
           this.db.prepare(
-            "INSERT OR IGNORE INTO docket_group_items (group_id, delivery_id, added_by, added_at) VALUES (?, ?, ?, ?)"
-          ).bind(id, delId, input.createdBy || null, now)
+            "INSERT OR IGNORE INTO docket_group_items (group_id, delivery_id, business_id, added_by, added_at) VALUES (?, ?, ?, ?, ?)"
+          ).bind(id, delId, bizId, input.createdBy || null, now)
         );
       }
     }
     await this.db.batch(stmts);
-    return await this.getGroupById(id);
+    return await this.getGroupById(id, bizId);
   }
-  async updateGroup(groupId, updates, actorId) {
+  async updateGroup(groupId, updates, businessId, actorId) {
     await this.ensureSchemaReady();
-    const existing = await this.db.prepare("SELECT * FROM docket_groups WHERE id = ?").bind(groupId).first();
+    const bizId = this.requireBusinessId(businessId);
+    const existing = await this.db.prepare("SELECT * FROM docket_groups WHERE id = ? AND business_id = ?").bind(groupId, bizId).first();
     if (!existing) {
       throw new Error(`Docket group not found: ${groupId}`);
     }
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const nextName = updates.name !== void 0 ? String(updates.name).trim() || existing.name : existing.name;
     const stmts = [
-      this.db.prepare("UPDATE docket_groups SET name = ?, updated_at = ? WHERE id = ?").bind(nextName, now, groupId)
+      this.db.prepare("UPDATE docket_groups SET name = ?, updated_at = ? WHERE id = ? AND business_id = ?").bind(nextName, now, groupId, bizId)
     ];
     if (Array.isArray(updates.deliveryIds)) {
       stmts.push(
-        this.db.prepare("DELETE FROM docket_group_items WHERE group_id = ?").bind(groupId)
+        this.db.prepare("DELETE FROM docket_group_items WHERE group_id = ? AND business_id = ?").bind(groupId, bizId)
       );
       const uniqueIds = Array.from(
         new Set(updates.deliveryIds.map((d) => String(d).trim()).filter(Boolean))
       );
       for (const delId of uniqueIds) {
-        const exists = await this.db.prepare("SELECT id FROM deliveries WHERE id = ?").bind(delId).first();
+        const exists = await this.db.prepare("SELECT id FROM deliveries WHERE id = ? AND business_id = ?").bind(delId, bizId).first();
         if (exists) {
           stmts.push(
             this.db.prepare(
-              "INSERT OR IGNORE INTO docket_group_items (group_id, delivery_id, added_by, added_at) VALUES (?, ?, ?, ?)"
-            ).bind(groupId, delId, actorId || null, now)
+              "INSERT OR IGNORE INTO docket_group_items (group_id, delivery_id, business_id, added_by, added_at) VALUES (?, ?, ?, ?, ?)"
+            ).bind(groupId, delId, bizId, actorId || null, now)
           );
         }
       }
     }
     await this.db.batch(stmts);
-    return await this.getGroupById(groupId);
+    return await this.getGroupById(groupId, bizId);
   }
-  async addDeliveryToGroup(groupId, deliveryId, addedBy) {
+  async addDeliveryToGroup(groupId, deliveryId, businessId, addedBy) {
     await this.ensureSchemaReady();
-    const group = await this.db.prepare("SELECT id FROM docket_groups WHERE id = ?").bind(groupId).first();
+    const bizId = this.requireBusinessId(businessId);
+    const group = await this.db.prepare("SELECT id FROM docket_groups WHERE id = ? AND business_id = ?").bind(groupId, bizId).first();
     if (!group) throw new Error(`Docket group not found: ${groupId}`);
-    const delivery = await this.db.prepare("SELECT id FROM deliveries WHERE id = ?").bind(deliveryId).first();
+    const delivery = await this.db.prepare("SELECT id FROM deliveries WHERE id = ? AND business_id = ?").bind(deliveryId, bizId).first();
     if (!delivery) throw new Error(`Delivery docket not found: ${deliveryId}`);
     const now = (/* @__PURE__ */ new Date()).toISOString();
     await this.db.batch([
       this.db.prepare(
-        "INSERT OR IGNORE INTO docket_group_items (group_id, delivery_id, added_by, added_at) VALUES (?, ?, ?, ?)"
-      ).bind(groupId, deliveryId, addedBy || null, now),
-      this.db.prepare("UPDATE docket_groups SET updated_at = ? WHERE id = ?").bind(now, groupId)
+        "INSERT OR IGNORE INTO docket_group_items (group_id, delivery_id, business_id, added_by, added_at) VALUES (?, ?, ?, ?, ?)"
+      ).bind(groupId, deliveryId, bizId, addedBy || null, now),
+      this.db.prepare("UPDATE docket_groups SET updated_at = ? WHERE id = ? AND business_id = ?").bind(now, groupId, bizId)
     ]);
-    return await this.getGroupById(groupId);
+    return await this.getGroupById(groupId, bizId);
   }
-  async removeDeliveryFromGroup(groupId, deliveryId) {
+  async removeDeliveryFromGroup(groupId, deliveryId, businessId) {
     await this.ensureSchemaReady();
-    const group = await this.db.prepare("SELECT id FROM docket_groups WHERE id = ?").bind(groupId).first();
+    const bizId = this.requireBusinessId(businessId);
+    const group = await this.db.prepare("SELECT id FROM docket_groups WHERE id = ? AND business_id = ?").bind(groupId, bizId).first();
     if (!group) throw new Error(`Docket group not found: ${groupId}`);
     const now = (/* @__PURE__ */ new Date()).toISOString();
     await this.db.batch([
-      this.db.prepare("DELETE FROM docket_group_items WHERE group_id = ? AND delivery_id = ?").bind(groupId, deliveryId),
-      this.db.prepare("UPDATE docket_groups SET updated_at = ? WHERE id = ?").bind(now, groupId)
+      this.db.prepare("DELETE FROM docket_group_items WHERE group_id = ? AND delivery_id = ? AND business_id = ?").bind(groupId, deliveryId, bizId),
+      this.db.prepare("UPDATE docket_groups SET updated_at = ? WHERE id = ? AND business_id = ?").bind(now, groupId, bizId)
     ]);
-    return await this.getGroupById(groupId);
+    return await this.getGroupById(groupId, bizId);
   }
-  async deleteGroup(groupId) {
+  async deleteGroup(groupId, businessId) {
     await this.ensureSchemaReady();
-    const existing = await this.db.prepare("SELECT id, name FROM docket_groups WHERE id = ?").bind(groupId).first();
+    const bizId = this.requireBusinessId(businessId);
+    const existing = await this.db.prepare("SELECT id, name FROM docket_groups WHERE id = ? AND business_id = ?").bind(groupId, bizId).first();
     if (!existing) {
       return { deleted: false, id: groupId };
     }
     await this.db.batch([
-      this.db.prepare("DELETE FROM docket_group_items WHERE group_id = ?").bind(groupId),
-      this.db.prepare("DELETE FROM docket_groups WHERE id = ?").bind(groupId)
+      this.db.prepare("DELETE FROM docket_group_items WHERE group_id = ? AND business_id = ?").bind(groupId, bizId),
+      this.db.prepare("DELETE FROM docket_groups WHERE id = ? AND business_id = ?").bind(groupId, bizId)
     ]);
     return { deleted: true, id: groupId, name: existing.name };
   }
@@ -4516,13 +4686,11 @@ var PalletTrackDbService = class _PalletTrackDbService {
   }
   /**
    * Scan a part code against a manually curated Docket Group.
-   * - Identifies which member docket owns the part.
-   * - Rejects parts not belonging to any docket in the group.
-   * - Requires explicit operator docket allocation (`targetDeliveryId` + `targetPartId`) when >1 docket matches.
-   * - Strictly commits using the authenticated server session user.
+   * Strictly tenant-scoped to `businessId`.
    */
-  async scanGroupPart(groupId, input) {
-    const group = await this.getGroupById(groupId);
+  async scanGroupPart(groupId, input, businessId) {
+    const bizId = this.requireBusinessId(businessId);
+    const group = await this.getGroupById(groupId, bizId);
     if (!group) {
       throw new Error(`Docket group not found: ${groupId}`);
     }
@@ -4550,26 +4718,31 @@ var PalletTrackDbService = class _PalletTrackDbService {
           `Forbidden: Docket ${input.targetDeliveryId} is not a member of group "${group.name}".`
         );
       }
-      const delivery = await this.db.prepare("SELECT id, docket_number, supplier FROM deliveries WHERE id = ?").bind(input.targetDeliveryId).first();
-      const part = await this.db.prepare("SELECT * FROM delivery_parts WHERE delivery_id = ? AND id = ?").bind(input.targetDeliveryId, input.targetPartId).first();
+      const delivery = await this.db.prepare("SELECT id, docket_number, supplier FROM deliveries WHERE id = ? AND business_id = ?").bind(input.targetDeliveryId, bizId).first();
+      const part = await this.db.prepare("SELECT * FROM delivery_parts WHERE delivery_id = ? AND id = ? AND business_id = ?").bind(input.targetDeliveryId, input.targetPartId, bizId).first();
       if (!delivery || !part) {
         throw new Error("Selected target part could not be found on the chosen docket.");
       }
       const qtyToCommit2 = input.receivedQuantity !== void 0 ? Number(input.receivedQuantity) : part.required_quantity;
-      const commitRes2 = await this.updatePartReceivedQuantity(delivery.id, part.id, {
-        receivedQuantity: qtyToCommit2,
-        mode: input.mode,
-        idempotencyKey: input.idempotencyKey,
-        scannedVia: input.scannedVia || "qr",
-        scannedCode: cleanCode,
-        status: "received",
-        notes: input.notes,
-        rawOcrText: input.rawOcrText,
-        userId: input.userId,
-        employeeName: input.employeeName,
-        employeeRole: input.employeeRole,
-        eventAction: "group_part_scan"
-      });
+      const commitRes2 = await this.updatePartReceivedQuantity(
+        delivery.id,
+        part.id,
+        {
+          receivedQuantity: qtyToCommit2,
+          mode: input.mode,
+          idempotencyKey: input.idempotencyKey,
+          scannedVia: input.scannedVia || "qr",
+          scannedCode: cleanCode,
+          status: "received",
+          notes: input.notes,
+          rawOcrText: input.rawOcrText,
+          userId: input.userId,
+          employeeName: input.employeeName,
+          employeeRole: input.employeeRole,
+          eventAction: "group_part_scan"
+        },
+        bizId
+      );
       return {
         ...commitRes2,
         matched: true,
@@ -4580,10 +4753,10 @@ var PalletTrackDbService = class _PalletTrackDbService {
       };
     }
     const placeholders = group.deliveryIds.map(() => "?").join(", ");
-    const deliveriesRes = await this.db.prepare(`SELECT id, docket_number, supplier FROM deliveries WHERE id IN (${placeholders})`).bind(...group.deliveryIds).all();
+    const deliveriesRes = await this.db.prepare(`SELECT id, docket_number, supplier FROM deliveries WHERE business_id = ? AND id IN (${placeholders})`).bind(bizId, ...group.deliveryIds).all();
     const partsRes = await this.db.prepare(
-      `SELECT * FROM delivery_parts WHERE delivery_id IN (${placeholders}) ORDER BY docket_line_index ASC`
-    ).bind(...group.deliveryIds).all();
+      `SELECT * FROM delivery_parts WHERE business_id = ? AND delivery_id IN (${placeholders}) ORDER BY docket_line_index ASC`
+    ).bind(bizId, ...group.deliveryIds).all();
     const delById = new Map((deliveriesRes.results || []).map((d) => [d.id, d]));
     const normUpper = cleanCode.toUpperCase();
     const normCode = this.normalizePartMatchCode(cleanCode);
@@ -4622,45 +4795,48 @@ var PalletTrackDbService = class _PalletTrackDbService {
       };
     }
     const distinctDeliveries = new Set(candidates.map((c) => c.deliveryId));
-    if (distinctDeliveries.size > 1 || candidates.length > 1) {
-      if (distinctDeliveries.size > 1) {
-        return {
-          status: "ambiguous",
-          ambiguous: true,
-          matched: true,
-          message: `Part "${cleanCode}" appears in ${distinctDeliveries.size} dockets in group "${group.name}". Please select which docket to allocate this scan to.`,
-          conflictCandidates: candidates.map((c) => ({
-            deliveryId: c.deliveryId,
-            docketNumber: c.docketNumber,
-            supplier: c.supplier,
-            partId: c.part.id,
-            partNumber: c.part.part_number,
-            itemNumber: c.part.item_number,
-            description: c.part.description,
-            requiredQuantity: c.part.required_quantity,
-            receivedQuantity: c.part.received_quantity,
-            status: c.part.status,
-            matchedMode: c.matchedMode
-          }))
-        };
-      }
+    if (distinctDeliveries.size > 1) {
+      return {
+        status: "ambiguous",
+        ambiguous: true,
+        matched: true,
+        message: `Part "${cleanCode}" appears in ${distinctDeliveries.size} dockets in group "${group.name}". Please select which docket to allocate this scan to.`,
+        conflictCandidates: candidates.map((c) => ({
+          deliveryId: c.deliveryId,
+          docketNumber: c.docketNumber,
+          supplier: c.supplier,
+          partId: c.part.id,
+          partNumber: c.part.part_number,
+          itemNumber: c.part.item_number,
+          description: c.part.description,
+          requiredQuantity: c.part.required_quantity,
+          receivedQuantity: c.part.received_quantity,
+          status: c.part.status,
+          matchedMode: c.matchedMode
+        }))
+      };
     }
     const chosen = candidates.find((c) => c.part.status === "outstanding") || candidates[0];
     const qtyToCommit = input.receivedQuantity !== void 0 ? Number(input.receivedQuantity) : chosen.part.required_quantity;
-    const commitRes = await this.updatePartReceivedQuantity(chosen.deliveryId, chosen.part.id, {
-      receivedQuantity: qtyToCommit,
-      mode: input.mode,
-      idempotencyKey: input.idempotencyKey,
-      scannedVia: input.scannedVia || "qr",
-      scannedCode: cleanCode,
-      status: "received",
-      notes: input.notes,
-      rawOcrText: input.rawOcrText,
-      userId: input.userId,
-      employeeName: input.employeeName,
-      employeeRole: input.employeeRole,
-      eventAction: "group_part_scan"
-    });
+    const commitRes = await this.updatePartReceivedQuantity(
+      chosen.deliveryId,
+      chosen.part.id,
+      {
+        receivedQuantity: qtyToCommit,
+        mode: input.mode,
+        idempotencyKey: input.idempotencyKey,
+        scannedVia: input.scannedVia || "qr",
+        scannedCode: cleanCode,
+        status: "received",
+        notes: input.notes,
+        rawOcrText: input.rawOcrText,
+        userId: input.userId,
+        employeeName: input.employeeName,
+        employeeRole: input.employeeRole,
+        eventAction: "group_part_scan"
+      },
+      bizId
+    );
     return {
       ...commitRes,
       matched: true,
@@ -4673,8 +4849,10 @@ var PalletTrackDbService = class _PalletTrackDbService {
   /**
    * Record a scan event directly into the audit log
    */
-  async recordScanEvent(deliveryId, input) {
-    const delivery = await this.db.prepare("SELECT id FROM deliveries WHERE id = ?").bind(deliveryId).first();
+  async recordScanEvent(deliveryId, input, businessId) {
+    await this.ensureSchemaReady();
+    const bizId = this.requireBusinessId(businessId);
+    const delivery = await this.db.prepare("SELECT id FROM deliveries WHERE id = ? AND business_id = ?").bind(deliveryId, bizId).first();
     if (!delivery) {
       throw new Error(`Delivery not found: ${deliveryId}`);
     }
@@ -4684,12 +4862,13 @@ var PalletTrackDbService = class _PalletTrackDbService {
     const normScanType = this.normalizeScanType(input.scanType);
     await this.db.prepare(
       `INSERT INTO scan_events (
-          id, delivery_id, part_id, user_id, timestamp, code,
+          id, business_id, delivery_id, part_id, user_id, timestamp, code,
           scan_type, scan_status, quantity_added, received_quantity_after,
           scan_result, raw_ocr_text, employee_name, employee_role, event_action
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).bind(
       scanId,
+      bizId,
       deliveryId,
       input.partId || null,
       input.userId || null,
@@ -4723,17 +4902,20 @@ var PalletTrackDbService = class _PalletTrackDbService {
     };
   }
   /**
-   * Retrieve scan history for a delivery
+   * Retrieve scan history for a delivery (tenant-scoped)
    */
-  async getScanHistory(deliveryId) {
-    const res = await this.db.prepare("SELECT * FROM scan_events WHERE delivery_id = ? ORDER BY timestamp DESC LIMIT 500").bind(deliveryId).all();
+  async getScanHistory(deliveryId, businessId) {
+    await this.ensureSchemaReady();
+    const bizId = this.requireBusinessId(businessId);
+    const res = await this.db.prepare("SELECT * FROM scan_events WHERE delivery_id = ? AND business_id = ? ORDER BY timestamp DESC LIMIT 500").bind(deliveryId, bizId).all();
     return (res.results || []).map((s) => this.mapScanRow(s));
   }
   /**
-   * Safe migration helper for existing localStorage / IndexedDB deliveries.
-   * Checks for existing deliveries by ID and case-insensitive Docket Number to prevent conflicting duplicates.
+   * Safe migration helper for existing localStorage / IndexedDB deliveries scoped to a business.
    */
-  async migrateLocalDeliveries(deliveries) {
+  async migrateLocalDeliveries(deliveries, businessId) {
+    await this.ensureSchemaReady();
+    const bizId = this.requireBusinessId(businessId);
     if (!Array.isArray(deliveries) || deliveries.length === 0) {
       return { importedCount: 0, skippedCount: 0, importedIds: [], existingIds: [] };
     }
@@ -4751,15 +4933,22 @@ var PalletTrackDbService = class _PalletTrackDbService {
         continue;
       }
       const existing = await this.db.prepare(
-        "SELECT id FROM deliveries WHERE id = ? OR LOWER(TRIM(docket_number)) = LOWER(TRIM(?))"
-      ).bind(cleanId, del.docketNumber.trim()).first();
+        "SELECT id FROM deliveries WHERE business_id = ? AND (id = ? OR LOWER(TRIM(docket_number)) = LOWER(TRIM(?)))"
+      ).bind(bizId, cleanId, del.docketNumber.trim()).first();
       if (existing) {
         existingIds.push(cleanId || del.docketNumber);
         if (cleanId) seenIdsInBatch.add(cleanId);
         seenDocketsInBatch.add(normDocket);
         continue;
       }
-      const created = await this.createDelivery(del);
+      let safeInput = del;
+      if (cleanId) {
+        const globalIdExists = await this.db.prepare("SELECT id FROM deliveries WHERE id = ?").bind(cleanId).first();
+        if (globalIdExists) {
+          safeInput = { ...del, id: void 0 };
+        }
+      }
+      const created = await this.createDelivery(safeInput, bizId);
       if (cleanId) seenIdsInBatch.add(cleanId);
       if (created?.id) seenIdsInBatch.add(created.id);
       seenDocketsInBatch.add(normDocket);
@@ -4774,18 +4963,13 @@ var PalletTrackDbService = class _PalletTrackDbService {
   }
   static {
     // ==========================================
-    // PHASE 2: AUTHENTICATION, SUPER ADMIN & RBAC
+    // MULTI-BUSINESS SCHEMA BOOTSTRAP & MIGRATION
     // ==========================================
     this.verifiedDbs = /* @__PURE__ */ new WeakSet();
   }
   static {
     this.inFlightSchemaInit = /* @__PURE__ */ new WeakMap();
   }
-  /**
-   * Ensures all required D1 tables and columns exist on the connected database.
-   * Uses a per-database in-flight Promise mutex and a single-query fast probe so
-   * Cloudflare Workers never exceeds subrequest limits or times out on cold starts.
-   */
   async ensureSchemaReady() {
     if (_PalletTrackDbService.verifiedDbs.has(this.db)) return;
     const existingPromise = _PalletTrackDbService.inFlightSchemaInit.get(this.db);
@@ -4802,14 +4986,20 @@ var PalletTrackDbService = class _PalletTrackDbService {
     try {
       await this.db.prepare(
         `SELECT
-            (SELECT COUNT(*) FROM (SELECT id, employee_code, role, active FROM users LIMIT 1)) +
-            (SELECT COUNT(*) FROM (SELECT id FROM sessions LIMIT 1)) +
-            (SELECT COUNT(*) FROM (SELECT id, revision, manually_edited, original_ocr_values, last_edited_by, last_edited_at, version, last_scanned_by_id, last_scanned_by_name FROM delivery_parts LIMIT 1)) +
-            (SELECT COUNT(*) FROM (SELECT id, version, needs_review, review_reason FROM deliveries LIMIT 1)) +
-            (SELECT COUNT(*) FROM (SELECT id, idempotency_key, sequence_number FROM scan_events LIMIT 1)) +
-            (SELECT COUNT(*) FROM (SELECT id, name FROM docket_groups LIMIT 1)) +
-            (SELECT COUNT(*) FROM (SELECT group_id, delivery_id FROM docket_group_items LIMIT 1)) +
-            (SELECT COUNT(*) FROM (SELECT seq, id FROM realtime_events LIMIT 1)) AS schema_ready`
+            (SELECT COUNT(*) FROM (SELECT id, name, settings_json, active FROM businesses LIMIT 1)) +
+            (SELECT COUNT(*) FROM (SELECT id, business_id, user_id, role, active FROM business_memberships LIMIT 1)) +
+            (SELECT COUNT(*) FROM (SELECT id, business_id, code, role, status FROM business_invites LIMIT 1)) +
+            (SELECT COUNT(*) FROM (SELECT id, employee_code, role, active, business_id FROM users LIMIT 1)) +
+            (SELECT COUNT(*) FROM (SELECT id, last_allocated_number FROM employee_id_sequence LIMIT 1)) +
+            (SELECT COUNT(*) FROM (SELECT employee_code, sequence_number FROM allocated_employee_ids LIMIT 1)) +
+            (SELECT COUNT(*) FROM (SELECT id, active_business_id, pending_account_bindings_json FROM sessions LIMIT 1)) +
+            (SELECT COUNT(*) FROM (SELECT id, business_id, revision, manually_edited, original_ocr_values, last_edited_by, last_edited_at, version, last_scanned_by_id, last_scanned_by_name FROM delivery_parts LIMIT 1)) +
+            (SELECT COUNT(*) FROM (SELECT id, business_id, version, needs_review, review_reason FROM deliveries LIMIT 1)) +
+            (SELECT COUNT(*) FROM (SELECT id, business_id, idempotency_key, sequence_number FROM scan_events LIMIT 1)) +
+            (SELECT COUNT(*) FROM (SELECT id, business_id, name FROM docket_groups LIMIT 1)) +
+            (SELECT COUNT(*) FROM (SELECT group_id, delivery_id, business_id FROM docket_group_items LIMIT 1)) +
+            (SELECT COUNT(*) FROM (SELECT seq, id, business_id FROM realtime_events LIMIT 1)) +
+            (SELECT COUNT(*) FROM (SELECT id, business_id, delivery_ids_json FROM scanning_sessions LIMIT 1)) AS schema_ready`
       ).first();
       return true;
     } catch {
@@ -4817,203 +5007,245 @@ var PalletTrackDbService = class _PalletTrackDbService {
     }
   }
   async runSchemaBootstrap() {
-    if (await this.probeSchemaColumns()) {
-      _PalletTrackDbService.verifiedDbs.add(this.db);
-      return;
-    }
-    const createStatements = [
-      `CREATE TABLE IF NOT EXISTS users (
-        id TEXT PRIMARY KEY,
-        employee_name TEXT NOT NULL,
-        employee_code TEXT UNIQUE,
-        pin_hash TEXT,
-        pin_salt TEXT,
-        role TEXT NOT NULL DEFAULT 'employee',
-        active INTEGER NOT NULL DEFAULT 1,
-        failed_login_attempts INTEGER NOT NULL DEFAULT 0,
-        locked_until TEXT,
-        last_login_at TEXT,
-        created_by TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      )`,
-      `CREATE TABLE IF NOT EXISTS sessions (
-        id TEXT PRIMARY KEY,
-        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        created_at TEXT NOT NULL,
-        expires_at TEXT NOT NULL,
-        last_activity_at TEXT NOT NULL,
-        user_agent TEXT,
-        ip_address TEXT
-      )`,
-      `CREATE TABLE IF NOT EXISTS deliveries (
-        id TEXT PRIMARY KEY,
-        docket_number TEXT NOT NULL,
-        supplier TEXT NOT NULL,
-        purchase_order_number TEXT,
-        delivery_date TEXT NOT NULL,
-        delivery_status TEXT NOT NULL DEFAULT 'receiving',
-        carrier TEXT,
-        pallet_count INTEGER NOT NULL DEFAULT 1,
-        supplier_profile TEXT NOT NULL DEFAULT 'laser_central',
-        notes TEXT,
-        version INTEGER NOT NULL DEFAULT 1,
-        needs_review INTEGER NOT NULL DEFAULT 0,
-        review_reason TEXT,
-        created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      )`,
-      `CREATE TABLE IF NOT EXISTS delivery_parts (
-        id TEXT PRIMARY KEY,
-        delivery_id TEXT NOT NULL REFERENCES deliveries(id) ON DELETE CASCADE,
-        part_number TEXT NOT NULL,
-        item_number TEXT NOT NULL,
-        docket_line_index INTEGER NOT NULL DEFAULT 1,
-        description TEXT NOT NULL,
-        revision TEXT,
-        required_quantity INTEGER NOT NULL DEFAULT 1,
-        received_quantity INTEGER NOT NULL DEFAULT 0,
-        verification_status TEXT NOT NULL DEFAULT 'unscanned',
-        status TEXT NOT NULL DEFAULT 'outstanding',
-        material TEXT,
-        thickness TEXT,
-        dimensions TEXT,
-        weight TEXT,
-        pallet_number TEXT,
-        scanned_at TEXT,
-        scanned_via TEXT,
-        scanned_code TEXT,
-        last_scanned_by_id TEXT,
-        last_scanned_by_name TEXT,
-        notes TEXT,
-        flagged_for_review INTEGER NOT NULL DEFAULT 0,
-        ocr_confidence TEXT,
-        manually_edited INTEGER NOT NULL DEFAULT 0,
-        original_ocr_values TEXT,
-        last_edited_by TEXT,
-        last_edited_at TEXT,
-        version INTEGER NOT NULL DEFAULT 1,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      )`,
-      `CREATE TABLE IF NOT EXISTS scan_events (
-        id TEXT PRIMARY KEY,
-        delivery_id TEXT NOT NULL REFERENCES deliveries(id) ON DELETE CASCADE,
-        part_id TEXT REFERENCES delivery_parts(id) ON DELETE SET NULL,
-        user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
-        employee_name TEXT,
-        employee_role TEXT,
-        event_action TEXT NOT NULL DEFAULT 'part_scan',
-        timestamp TEXT NOT NULL,
-        code TEXT NOT NULL,
-        scan_type TEXT NOT NULL,
-        scan_status TEXT NOT NULL,
-        quantity_added INTEGER NOT NULL DEFAULT 0,
-        received_quantity_after INTEGER,
-        scan_result TEXT,
-        raw_ocr_text TEXT,
-        idempotency_key TEXT,
-        sequence_number INTEGER,
-        created_at TEXT NOT NULL DEFAULT (DATETIME('now'))
-      )`,
-      `CREATE TABLE IF NOT EXISTS m1_synchronisations (
-        id TEXT PRIMARY KEY,
-        delivery_id TEXT NOT NULL REFERENCES deliveries(id) ON DELETE CASCADE,
-        m1_receipt_reference TEXT,
-        sync_status TEXT NOT NULL DEFAULT 'pending',
-        submission_timestamp TEXT,
-        response_info TEXT,
-        error_info TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      )`,
-      `CREATE TABLE IF NOT EXISTS realtime_events (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT,
-        id TEXT NOT NULL UNIQUE,
-        event_type TEXT NOT NULL,
-        delivery_id TEXT,
-        part_id TEXT,
-        user_id TEXT,
-        employee_name TEXT,
-        employee_role TEXT,
-        delivery_version INTEGER,
-        payload TEXT NOT NULL,
-        created_at TEXT NOT NULL
-      )`,
-      `CREATE TABLE IF NOT EXISTS docket_groups (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      )`,
-      `CREATE TABLE IF NOT EXISTS docket_group_items (
-        group_id TEXT NOT NULL REFERENCES docket_groups(id) ON DELETE CASCADE,
-        delivery_id TEXT NOT NULL REFERENCES deliveries(id) ON DELETE CASCADE,
-        added_by TEXT REFERENCES users(id) ON DELETE SET NULL,
-        added_at TEXT NOT NULL,
-        PRIMARY KEY (group_id, delivery_id)
-      )`
-    ];
-    const indexStatements = [
-      "CREATE INDEX IF NOT EXISTS idx_users_active ON users(active)",
-      "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_employee_code ON users(employee_code)",
-      "CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)",
-      "CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at)",
-      "CREATE INDEX IF NOT EXISTS idx_deliveries_docket ON deliveries(docket_number)",
-      "CREATE INDEX IF NOT EXISTS idx_deliveries_status ON deliveries(delivery_status)",
-      "CREATE INDEX IF NOT EXISTS idx_deliveries_created_at ON deliveries(created_at DESC)",
-      "CREATE INDEX IF NOT EXISTS idx_parts_delivery ON delivery_parts(delivery_id)",
-      "CREATE INDEX IF NOT EXISTS idx_parts_part_number ON delivery_parts(part_number)",
-      "CREATE INDEX IF NOT EXISTS idx_parts_item_number ON delivery_parts(item_number)",
-      "CREATE INDEX IF NOT EXISTS idx_parts_status ON delivery_parts(delivery_id, status)",
-      "CREATE INDEX IF NOT EXISTS idx_scans_delivery ON scan_events(delivery_id)",
-      "CREATE INDEX IF NOT EXISTS idx_scans_part ON scan_events(part_id)",
-      "CREATE INDEX IF NOT EXISTS idx_scans_user ON scan_events(user_id)",
-      "CREATE INDEX IF NOT EXISTS idx_scans_timestamp ON scan_events(timestamp DESC)",
-      "CREATE UNIQUE INDEX IF NOT EXISTS idx_scan_events_idempotency ON scan_events(idempotency_key) WHERE idempotency_key IS NOT NULL",
-      "CREATE INDEX IF NOT EXISTS idx_m1_delivery ON m1_synchronisations(delivery_id)",
-      "CREATE INDEX IF NOT EXISTS idx_realtime_events_seq ON realtime_events(seq ASC)",
-      "CREATE INDEX IF NOT EXISTS idx_realtime_events_delivery_seq ON realtime_events(delivery_id, seq ASC)",
-      "CREATE INDEX IF NOT EXISTS idx_docket_groups_created_at ON docket_groups(created_at DESC)",
-      "CREATE INDEX IF NOT EXISTS idx_docket_group_items_delivery ON docket_group_items(delivery_id)",
-      "CREATE INDEX IF NOT EXISTS idx_docket_group_items_group ON docket_group_items(group_id)"
-    ];
-    const schemaBootstrapStatements = [...createStatements, ...indexStatements];
-    try {
-      await this.db.exec(`${schemaBootstrapStatements.join(";\n")};`);
-    } catch {
-      try {
-        await this.db.batch(createStatements.map((sql) => this.db.prepare(sql)));
-        await this.db.batch(indexStatements.map((sql) => this.db.prepare(sql)));
-      } catch {
-        for (const sql of schemaBootstrapStatements) {
-          try {
-            await this.db.prepare(sql).run();
-          } catch (e) {
-            console.warn("Schema bootstrap notice:", e);
-          }
+    const alreadyHasAllColumns = await this.probeSchemaColumns();
+    if (!alreadyHasAllColumns) {
+      const createStatements = [
+        `CREATE TABLE IF NOT EXISTS businesses (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          slug TEXT UNIQUE,
+          industry TEXT,
+          abn TEXT,
+          contact_email TEXT,
+          contact_phone TEXT,
+          address TEXT,
+          settings_json TEXT,
+          owner_user_id TEXT,
+          active INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )`,
+        `CREATE TABLE IF NOT EXISTS users (
+          id TEXT PRIMARY KEY,
+          employee_name TEXT NOT NULL,
+          employee_code TEXT UNIQUE,
+          pin_hash TEXT,
+          pin_salt TEXT,
+          role TEXT NOT NULL DEFAULT 'employee',
+          active INTEGER NOT NULL DEFAULT 1,
+          failed_login_attempts INTEGER NOT NULL DEFAULT 0,
+          locked_until TEXT,
+          last_login_at TEXT,
+          must_change_pin INTEGER NOT NULL DEFAULT 0,
+          business_id TEXT,
+          created_by TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )`,
+        `CREATE TABLE IF NOT EXISTS employee_id_sequence (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          last_allocated_number INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL
+        )`,
+        `CREATE TABLE IF NOT EXISTS allocated_employee_ids (
+          employee_code TEXT PRIMARY KEY,
+          sequence_number INTEGER,
+          user_id TEXT,
+          allocated_at TEXT NOT NULL
+        )`,
+        `CREATE TABLE IF NOT EXISTS business_memberships (
+          id TEXT PRIMARY KEY,
+          business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          role TEXT NOT NULL DEFAULT 'employee',
+          active INTEGER NOT NULL DEFAULT 1,
+          invited_by TEXT,
+          joined_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE(business_id, user_id)
+        )`,
+        `CREATE TABLE IF NOT EXISTS business_invites (
+          id TEXT PRIMARY KEY,
+          business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+          code TEXT NOT NULL UNIQUE,
+          role TEXT NOT NULL DEFAULT 'employee',
+          employee_name_hint TEXT,
+          created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+          accepted_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+          status TEXT NOT NULL DEFAULT 'pending',
+          expires_at TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )`,
+        `CREATE TABLE IF NOT EXISTS sessions (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          active_business_id TEXT,
+          pending_account_bindings_json TEXT,
+          created_at TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          last_activity_at TEXT NOT NULL,
+          user_agent TEXT,
+          ip_address TEXT
+        )`,
+        `CREATE TABLE IF NOT EXISTS deliveries (
+          id TEXT PRIMARY KEY,
+          business_id TEXT NOT NULL DEFAULT 'biz_default',
+          docket_number TEXT NOT NULL,
+          supplier TEXT NOT NULL,
+          purchase_order_number TEXT,
+          delivery_date TEXT NOT NULL,
+          delivery_status TEXT NOT NULL DEFAULT 'receiving',
+          carrier TEXT,
+          pallet_count INTEGER NOT NULL DEFAULT 1,
+          supplier_profile TEXT NOT NULL DEFAULT 'laser_central',
+          notes TEXT,
+          version INTEGER NOT NULL DEFAULT 1,
+          needs_review INTEGER NOT NULL DEFAULT 0,
+          review_reason TEXT,
+          created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )`,
+        `CREATE TABLE IF NOT EXISTS delivery_parts (
+          id TEXT PRIMARY KEY,
+          business_id TEXT NOT NULL DEFAULT 'biz_default',
+          delivery_id TEXT NOT NULL REFERENCES deliveries(id) ON DELETE CASCADE,
+          part_number TEXT NOT NULL,
+          item_number TEXT NOT NULL,
+          docket_line_index INTEGER NOT NULL DEFAULT 1,
+          description TEXT NOT NULL,
+          revision TEXT,
+          required_quantity INTEGER NOT NULL DEFAULT 1,
+          received_quantity INTEGER NOT NULL DEFAULT 0,
+          verification_status TEXT NOT NULL DEFAULT 'unscanned',
+          status TEXT NOT NULL DEFAULT 'outstanding',
+          material TEXT,
+          thickness TEXT,
+          dimensions TEXT,
+          weight TEXT,
+          pallet_number TEXT,
+          scanned_at TEXT,
+          scanned_via TEXT,
+          scanned_code TEXT,
+          last_scanned_by_id TEXT,
+          last_scanned_by_name TEXT,
+          notes TEXT,
+          flagged_for_review INTEGER NOT NULL DEFAULT 0,
+          ocr_confidence TEXT,
+          manually_edited INTEGER NOT NULL DEFAULT 0,
+          original_ocr_values TEXT,
+          last_edited_by TEXT,
+          last_edited_at TEXT,
+          version INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )`,
+        `CREATE TABLE IF NOT EXISTS scan_events (
+          id TEXT PRIMARY KEY,
+          business_id TEXT NOT NULL DEFAULT 'biz_default',
+          delivery_id TEXT NOT NULL REFERENCES deliveries(id) ON DELETE CASCADE,
+          part_id TEXT REFERENCES delivery_parts(id) ON DELETE SET NULL,
+          user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+          employee_name TEXT,
+          employee_role TEXT,
+          event_action TEXT NOT NULL DEFAULT 'part_scan',
+          timestamp TEXT NOT NULL,
+          code TEXT NOT NULL,
+          scan_type TEXT NOT NULL,
+          scan_status TEXT NOT NULL,
+          quantity_added INTEGER NOT NULL DEFAULT 0,
+          received_quantity_after INTEGER,
+          scan_result TEXT,
+          raw_ocr_text TEXT,
+          idempotency_key TEXT,
+          sequence_number INTEGER,
+          created_at TEXT NOT NULL DEFAULT (DATETIME('now'))
+        )`,
+        `CREATE TABLE IF NOT EXISTS m1_synchronisations (
+          id TEXT PRIMARY KEY,
+          business_id TEXT NOT NULL DEFAULT 'biz_default',
+          delivery_id TEXT NOT NULL REFERENCES deliveries(id) ON DELETE CASCADE,
+          m1_receipt_reference TEXT,
+          sync_status TEXT NOT NULL DEFAULT 'pending',
+          submission_timestamp TEXT,
+          response_info TEXT,
+          error_info TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )`,
+        `CREATE TABLE IF NOT EXISTS realtime_events (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          id TEXT NOT NULL UNIQUE,
+          business_id TEXT NOT NULL DEFAULT 'biz_default',
+          event_type TEXT NOT NULL,
+          delivery_id TEXT,
+          part_id TEXT,
+          user_id TEXT,
+          employee_name TEXT,
+          employee_role TEXT,
+          delivery_version INTEGER,
+          payload TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        )`,
+        `CREATE TABLE IF NOT EXISTS docket_groups (
+          id TEXT PRIMARY KEY,
+          business_id TEXT NOT NULL DEFAULT 'biz_default',
+          name TEXT NOT NULL,
+          created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )`,
+        `CREATE TABLE IF NOT EXISTS docket_group_items (
+          group_id TEXT NOT NULL REFERENCES docket_groups(id) ON DELETE CASCADE,
+          delivery_id TEXT NOT NULL REFERENCES deliveries(id) ON DELETE CASCADE,
+          business_id TEXT NOT NULL DEFAULT 'biz_default',
+          added_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+          added_at TEXT NOT NULL,
+          PRIMARY KEY (group_id, delivery_id)
+        )`,
+        `CREATE TABLE IF NOT EXISTS scanning_sessions (
+          id TEXT PRIMARY KEY,
+          business_id TEXT NOT NULL DEFAULT 'biz_default',
+          delivery_id TEXT,
+          delivery_ids_json TEXT,
+          group_id TEXT,
+          user_id TEXT,
+          employee_name TEXT,
+          started_at TEXT NOT NULL,
+          ended_at TEXT,
+          last_heartbeat_at TEXT NOT NULL,
+          active_duration_ms INTEGER NOT NULL DEFAULT 0,
+          intervals_json TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'completed',
+          client_clock_offset_ms INTEGER DEFAULT 0,
+          server_received_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )`
+      ];
+      for (const sql of createStatements) {
+        try {
+          await this.db.prepare(sql).run();
+        } catch (e) {
+          console.warn("Schema table creation notice:", e);
         }
       }
-    }
-    const allColumnsPresentAfterCreate = await this.probeSchemaColumns();
-    if (!allColumnsPresentAfterCreate) {
       const alterCols = [
         { table: "users", col: "employee_code", sql: "ALTER TABLE users ADD COLUMN employee_code TEXT" },
         { table: "users", col: "pin_salt", sql: "ALTER TABLE users ADD COLUMN pin_salt TEXT" },
         { table: "users", col: "last_login_at", sql: "ALTER TABLE users ADD COLUMN last_login_at TEXT" },
+        { table: "users", col: "must_change_pin", sql: "ALTER TABLE users ADD COLUMN must_change_pin INTEGER NOT NULL DEFAULT 0" },
         { table: "users", col: "failed_login_attempts", sql: "ALTER TABLE users ADD COLUMN failed_login_attempts INTEGER NOT NULL DEFAULT 0" },
         { table: "users", col: "locked_until", sql: "ALTER TABLE users ADD COLUMN locked_until TEXT" },
+        { table: "users", col: "business_id", sql: "ALTER TABLE users ADD COLUMN business_id TEXT" },
         { table: "users", col: "created_by", sql: "ALTER TABLE users ADD COLUMN created_by TEXT" },
-        { table: "scan_events", col: "employee_name", sql: "ALTER TABLE scan_events ADD COLUMN employee_name TEXT" },
-        { table: "scan_events", col: "employee_role", sql: "ALTER TABLE scan_events ADD COLUMN employee_role TEXT" },
-        { table: "scan_events", col: "event_action", sql: "ALTER TABLE scan_events ADD COLUMN event_action TEXT DEFAULT 'part_scan'" },
-        { table: "scan_events", col: "idempotency_key", sql: "ALTER TABLE scan_events ADD COLUMN idempotency_key TEXT" },
-        { table: "scan_events", col: "sequence_number", sql: "ALTER TABLE scan_events ADD COLUMN sequence_number INTEGER" },
+        { table: "sessions", col: "active_business_id", sql: "ALTER TABLE sessions ADD COLUMN active_business_id TEXT" },
+        { table: "sessions", col: "pending_account_bindings_json", sql: "ALTER TABLE sessions ADD COLUMN pending_account_bindings_json TEXT" },
+        { table: "deliveries", col: "business_id", sql: "ALTER TABLE deliveries ADD COLUMN business_id TEXT NOT NULL DEFAULT 'biz_default'" },
         { table: "deliveries", col: "version", sql: "ALTER TABLE deliveries ADD COLUMN version INTEGER NOT NULL DEFAULT 1" },
         { table: "deliveries", col: "needs_review", sql: "ALTER TABLE deliveries ADD COLUMN needs_review INTEGER NOT NULL DEFAULT 0" },
         { table: "deliveries", col: "review_reason", sql: "ALTER TABLE deliveries ADD COLUMN review_reason TEXT" },
+        { table: "delivery_parts", col: "business_id", sql: "ALTER TABLE delivery_parts ADD COLUMN business_id TEXT NOT NULL DEFAULT 'biz_default'" },
         { table: "delivery_parts", col: "revision", sql: "ALTER TABLE delivery_parts ADD COLUMN revision TEXT" },
         { table: "delivery_parts", col: "manually_edited", sql: "ALTER TABLE delivery_parts ADD COLUMN manually_edited INTEGER NOT NULL DEFAULT 0" },
         { table: "delivery_parts", col: "original_ocr_values", sql: "ALTER TABLE delivery_parts ADD COLUMN original_ocr_values TEXT" },
@@ -5021,26 +5253,47 @@ var PalletTrackDbService = class _PalletTrackDbService {
         { table: "delivery_parts", col: "last_edited_at", sql: "ALTER TABLE delivery_parts ADD COLUMN last_edited_at TEXT" },
         { table: "delivery_parts", col: "version", sql: "ALTER TABLE delivery_parts ADD COLUMN version INTEGER NOT NULL DEFAULT 1" },
         { table: "delivery_parts", col: "last_scanned_by_id", sql: "ALTER TABLE delivery_parts ADD COLUMN last_scanned_by_id TEXT" },
-        { table: "delivery_parts", col: "last_scanned_by_name", sql: "ALTER TABLE delivery_parts ADD COLUMN last_scanned_by_name TEXT" }
+        { table: "delivery_parts", col: "last_scanned_by_name", sql: "ALTER TABLE delivery_parts ADD COLUMN last_scanned_by_name TEXT" },
+        { table: "scan_events", col: "business_id", sql: "ALTER TABLE scan_events ADD COLUMN business_id TEXT NOT NULL DEFAULT 'biz_default'" },
+        { table: "scan_events", col: "employee_name", sql: "ALTER TABLE scan_events ADD COLUMN employee_name TEXT" },
+        { table: "scan_events", col: "employee_role", sql: "ALTER TABLE scan_events ADD COLUMN employee_role TEXT" },
+        { table: "scan_events", col: "event_action", sql: "ALTER TABLE scan_events ADD COLUMN event_action TEXT DEFAULT 'part_scan'" },
+        { table: "scan_events", col: "idempotency_key", sql: "ALTER TABLE scan_events ADD COLUMN idempotency_key TEXT" },
+        { table: "scan_events", col: "sequence_number", sql: "ALTER TABLE scan_events ADD COLUMN sequence_number INTEGER" },
+        { table: "m1_synchronisations", col: "business_id", sql: "ALTER TABLE m1_synchronisations ADD COLUMN business_id TEXT NOT NULL DEFAULT 'biz_default'" },
+        { table: "realtime_events", col: "business_id", sql: "ALTER TABLE realtime_events ADD COLUMN business_id TEXT NOT NULL DEFAULT 'biz_default'" },
+        { table: "docket_groups", col: "business_id", sql: "ALTER TABLE docket_groups ADD COLUMN business_id TEXT NOT NULL DEFAULT 'biz_default'" },
+        { table: "docket_group_items", col: "business_id", sql: "ALTER TABLE docket_group_items ADD COLUMN business_id TEXT NOT NULL DEFAULT 'biz_default'" },
+        { table: "scanning_sessions", col: "business_id", sql: "ALTER TABLE scanning_sessions ADD COLUMN business_id TEXT NOT NULL DEFAULT 'biz_default'" }
+      ];
+      const tablesToInspect = [
+        "users",
+        "sessions",
+        "deliveries",
+        "delivery_parts",
+        "scan_events",
+        "m1_synchronisations",
+        "realtime_events",
+        "docket_groups",
+        "docket_group_items",
+        "scanning_sessions"
       ];
       try {
-        const pragmaBatch = await this.db.batch([
-          this.db.prepare("PRAGMA table_info(users)"),
-          this.db.prepare("PRAGMA table_info(scan_events)"),
-          this.db.prepare("PRAGMA table_info(deliveries)"),
-          this.db.prepare("PRAGMA table_info(delivery_parts)")
-        ]);
-        const existingByTable = {
-          users: new Set((pragmaBatch[0]?.results || []).map((r) => r.name)),
-          scan_events: new Set((pragmaBatch[1]?.results || []).map((r) => r.name)),
-          deliveries: new Set((pragmaBatch[2]?.results || []).map((r) => r.name)),
-          delivery_parts: new Set((pragmaBatch[3]?.results || []).map((r) => r.name))
-        };
+        const pragmaBatch = await this.db.batch(
+          tablesToInspect.map((t) => this.db.prepare(`PRAGMA table_info(${t})`))
+        );
+        const existingByTable = {};
+        tablesToInspect.forEach((t, idx) => {
+          existingByTable[t] = new Set((pragmaBatch[idx]?.results || []).map((r) => r.name));
+        });
         const missingAlters = alterCols.filter(
           (item) => existingByTable[item.table] && existingByTable[item.table].size > 0 && !existingByTable[item.table].has(item.col)
         );
-        if (missingAlters.length > 0) {
-          await this.db.batch(missingAlters.map((item) => this.db.prepare(item.sql)));
+        for (const item of missingAlters) {
+          try {
+            await this.db.prepare(item.sql).run();
+          } catch {
+          }
         }
       } catch {
         for (const item of alterCols) {
@@ -5050,20 +5303,1015 @@ var PalletTrackDbService = class _PalletTrackDbService {
           }
         }
       }
+      const indexStatements = [
+        "CREATE INDEX IF NOT EXISTS idx_businesses_active ON businesses(active)",
+        "CREATE INDEX IF NOT EXISTS idx_memberships_business ON business_memberships(business_id, active)",
+        "CREATE INDEX IF NOT EXISTS idx_memberships_user ON business_memberships(user_id, active)",
+        "CREATE INDEX IF NOT EXISTS idx_invites_business ON business_invites(business_id, status)",
+        "CREATE INDEX IF NOT EXISTS idx_users_active ON users(active)",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at)",
+        "CREATE INDEX IF NOT EXISTS idx_deliveries_business ON deliveries(business_id, created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_deliveries_business_docket ON deliveries(business_id, docket_number)",
+        "CREATE INDEX IF NOT EXISTS idx_deliveries_docket ON deliveries(docket_number)",
+        "CREATE INDEX IF NOT EXISTS idx_deliveries_status ON deliveries(delivery_status)",
+        "CREATE INDEX IF NOT EXISTS idx_deliveries_created_at ON deliveries(created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_parts_business_delivery ON delivery_parts(business_id, delivery_id)",
+        "CREATE INDEX IF NOT EXISTS idx_parts_delivery ON delivery_parts(delivery_id)",
+        "CREATE INDEX IF NOT EXISTS idx_parts_part_number ON delivery_parts(part_number)",
+        "CREATE INDEX IF NOT EXISTS idx_parts_item_number ON delivery_parts(item_number)",
+        "CREATE INDEX IF NOT EXISTS idx_parts_status ON delivery_parts(delivery_id, status)",
+        "CREATE INDEX IF NOT EXISTS idx_scans_business_delivery ON scan_events(business_id, delivery_id)",
+        "CREATE INDEX IF NOT EXISTS idx_scans_delivery ON scan_events(delivery_id)",
+        "CREATE INDEX IF NOT EXISTS idx_scans_part ON scan_events(part_id)",
+        "CREATE INDEX IF NOT EXISTS idx_scans_user ON scan_events(user_id)",
+        "CREATE INDEX IF NOT EXISTS idx_scans_timestamp ON scan_events(timestamp DESC)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_scan_events_idempotency ON scan_events(idempotency_key) WHERE idempotency_key IS NOT NULL",
+        "CREATE INDEX IF NOT EXISTS idx_m1_delivery ON m1_synchronisations(delivery_id)",
+        "CREATE INDEX IF NOT EXISTS idx_realtime_events_seq ON realtime_events(seq ASC)",
+        "CREATE INDEX IF NOT EXISTS idx_realtime_events_business_seq ON realtime_events(business_id, seq ASC)",
+        "CREATE INDEX IF NOT EXISTS idx_realtime_events_delivery_seq ON realtime_events(delivery_id, seq ASC)",
+        "CREATE INDEX IF NOT EXISTS idx_docket_groups_business ON docket_groups(business_id, created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_docket_groups_created_at ON docket_groups(created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_docket_group_items_delivery ON docket_group_items(delivery_id)",
+        "CREATE INDEX IF NOT EXISTS idx_docket_group_items_group ON docket_group_items(group_id)",
+        "CREATE INDEX IF NOT EXISTS idx_scanning_sessions_business_updated ON scanning_sessions(business_id, updated_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_scanning_sessions_updated ON scanning_sessions(updated_at DESC)"
+      ];
+      for (const sql of indexStatements) {
+        try {
+          await this.db.prepare(sql).run();
+        } catch {
+        }
+      }
     }
+    await this.ensureGlobalEmployeeIdAllocatorAndAudit();
+    await this.migrateLegacyDataToDefaultBusiness();
+    await this.ensureSuperAdminAccount();
     _PalletTrackDbService.verifiedDbs.add(this.db);
   }
   /**
+   * Provision the global platform Super Admin account (SUPER-01) with unlimited access
+   * across all businesses. Uses server-configured SUPER_ADMIN_PIN (defaulting to '0000'
+   * with must_change_pin = 1 so the Super Admin can personalize their passcode on first sign-in).
+   * Once customized, an existing Super Admin's chosen passcode is never overwritten on restart.
+   */
+  async ensureSuperAdminAccount() {
+    const rawEnvPin = (this.defaultSuperAdminPin || "").trim() || (typeof process !== "undefined" && process.env?.SUPER_ADMIN_PIN ? String(process.env.SUPER_ADMIN_PIN).trim() : "");
+    const initialPin = /^\d{4}$/.test(rawEnvPin) ? rawEnvPin : "0000";
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const existing = await this.db.prepare("SELECT * FROM users WHERE UPPER(TRIM(employee_code)) = 'SUPER-01' LIMIT 1").first();
+    if (!existing) {
+      const userId = "usr_super_admin_primary";
+      const { hash, salt } = await hashPin(initialPin);
+      const requireInitialChange = initialPin === "0000" ? 1 : 0;
+      await this.db.prepare(
+        `INSERT INTO users (
+            id, employee_name, employee_code, pin_hash, pin_salt, role, active,
+            failed_login_attempts, locked_until, must_change_pin, business_id, created_by, created_at, updated_at
+          ) VALUES (?, ?, 'SUPER-01', ?, ?, 'super_admin', 1, 0, NULL, ?, NULL, 'SUPER_ADMIN_DEFAULT', ?, ?)`
+      ).bind(userId, "Super Admin", hash, salt, requireInitialChange, now, now).run();
+      await this.recordAllocatedEmployeeId("SUPER-01", userId);
+      return;
+    }
+    await this.recordAllocatedEmployeeId("SUPER-01", existing.id);
+    if (existing.role !== "super_admin" || !existing.active || existing.business_id !== null) {
+      await this.db.prepare(
+        `UPDATE users
+           SET role = 'super_admin', active = 1, business_id = NULL, updated_at = ?
+           WHERE id = ?`
+      ).bind(now, existing.id).run();
+    }
+    const isManagedSuperAdmin = existing.created_by === "SUPER_ADMIN_DEFAULT" || existing.created_by === "USER_CUSTOMIZED";
+    if (!isManagedSuperAdmin || !existing.pin_hash || !existing.pin_salt) {
+      const { hash, salt } = await hashPin(initialPin);
+      const requireInitialChange = initialPin === "0000" ? 1 : 0;
+      await this.db.prepare(
+        `UPDATE users
+           SET pin_hash = ?, pin_salt = ?, must_change_pin = ?, failed_login_attempts = 0,
+               locked_until = NULL, created_by = 'SUPER_ADMIN_DEFAULT', updated_at = ?
+           WHERE id = ?`
+      ).bind(hash, salt, requireInitialChange, now, existing.id).run();
+    }
+  }
+  /**
+   * Format a sequential integer as EMP-001, EMP-002, ..., EMP-999, EMP-1000, ...
+   */
+  static formatSequentialEmployeeId(sequenceNumber) {
+    const safeNum = Math.max(1, Math.floor(sequenceNumber));
+    return `EMP-${String(safeNum).padStart(3, "0")}`;
+  }
+  /**
+   * Extract numeric suffix from EMP-NNN / EMP-NN identifiers so sequence stays ahead of existing records.
+   */
+  static extractEmployeeSequenceNumber(code) {
+    const clean = (code || "").trim().toUpperCase();
+    const match = /^EMP-(\d+)$/.exec(clean);
+    if (!match) return null;
+    const parsed = parseInt(match[1], 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  /**
+   * Atomically allocate the next globally unique sequential Employee ID (EMP-001, EMP-002, ...)
+   * across ALL businesses on the platform.
+   *
+   * Guarantees:
+   * - Uses atomic SQLite/D1 `UPDATE ... RETURNING` on `employee_id_sequence` to handle concurrent creation safely.
+   * - Permanently records every allocated ID in `allocated_employee_ids` so IDs are NEVER reused even after deletion.
+   * - Double-checks `users` across the entire platform before returning.
+   */
+  async allocateNextEmployeeId(userId) {
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    await this.db.prepare(
+      "INSERT OR IGNORE INTO employee_id_sequence (id, last_allocated_number, updated_at) VALUES (1, 0, ?)"
+    ).bind(now).run();
+    for (let attempt = 0; attempt < 50; attempt++) {
+      const seqRow = await this.db.prepare(
+        "UPDATE employee_id_sequence SET last_allocated_number = last_allocated_number + 1, updated_at = ? WHERE id = 1 RETURNING last_allocated_number"
+      ).bind(now).first();
+      const nextNum = Number(seqRow?.last_allocated_number || 0);
+      if (!Number.isFinite(nextNum) || nextNum <= 0) {
+        throw new Error("Failed to advance global Employee ID sequence.");
+      }
+      const candidate = _PalletTrackDbService.formatSequentialEmployeeId(nextNum);
+      const existingUser = await this.db.prepare(
+        "SELECT id FROM users WHERE UPPER(TRIM(employee_code)) = ? AND id != ? LIMIT 1"
+      ).bind(candidate, _PalletTrackDbService.SETUP_GUARD_ID).first();
+      if (existingUser) {
+        await this.db.prepare(
+          "INSERT OR IGNORE INTO allocated_employee_ids (employee_code, sequence_number, user_id, allocated_at) VALUES (?, ?, ?, ?)"
+        ).bind(candidate, nextNum, existingUser.id, now).run();
+        continue;
+      }
+      try {
+        await this.db.prepare(
+          "INSERT INTO allocated_employee_ids (employee_code, sequence_number, user_id, allocated_at) VALUES (?, ?, ?, ?)"
+        ).bind(candidate, nextNum, userId || null, now).run();
+        return candidate;
+      } catch (err) {
+        const msg = String(err?.message || "");
+        if (/UNIQUE|PRIMARY KEY|constraint/i.test(msg)) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error("Unable to allocate a globally unique Employee ID after repeated attempts.");
+  }
+  /**
+   * Record an existing or system-provisioned Employee ID in the permanent never-reuse ledger
+   * and advance the global sequence past its numeric value if applicable.
+   */
+  async recordAllocatedEmployeeId(code, userId) {
+    const clean = (code || "").trim().toUpperCase();
+    if (!clean) return;
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const seqNum = _PalletTrackDbService.extractEmployeeSequenceNumber(clean);
+    await this.db.prepare(
+      "INSERT OR IGNORE INTO employee_id_sequence (id, last_allocated_number, updated_at) VALUES (1, 0, ?)"
+    ).bind(now).run();
+    if (seqNum !== null) {
+      await this.db.prepare(
+        "UPDATE employee_id_sequence SET last_allocated_number = ?, updated_at = ? WHERE id = 1 AND last_allocated_number < ?"
+      ).bind(seqNum, now, seqNum).run();
+    }
+    await this.db.prepare(
+      "INSERT OR IGNORE INTO allocated_employee_ids (employee_code, sequence_number, user_id, allocated_at) VALUES (?, ?, ?, ?)"
+    ).bind(clean, seqNum, userId || null, now).run();
+  }
+  /**
+   * Audit existing users across all businesses for duplicate Employee IDs,
+   * safely resolve any duplicates by assigning the next sequential EMP-XXX ID
+   * without breaking accounts/PINs/memberships, seed the monotonic sequence and never-reuse ledger,
+   * and enforce global uniqueness at the database level.
+   */
+  async ensureGlobalEmployeeIdAllocatorAndAudit() {
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    await this.db.prepare(
+      `CREATE TABLE IF NOT EXISTS employee_id_sequence (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          last_allocated_number INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL
+        )`
+    ).run();
+    await this.db.prepare(
+      `CREATE TABLE IF NOT EXISTS allocated_employee_ids (
+          employee_code TEXT PRIMARY KEY,
+          sequence_number INTEGER,
+          user_id TEXT,
+          allocated_at TEXT NOT NULL
+        )`
+    ).run();
+    await this.db.prepare(
+      "INSERT OR IGNORE INTO employee_id_sequence (id, last_allocated_number, updated_at) VALUES (1, 0, ?)"
+    ).bind(now).run();
+    const userColsRes = await this.db.prepare("PRAGMA table_info(users)").all();
+    const hasUsersBusinessIdCol = (userColsRes.results || []).some(
+      (c) => c.name === "business_id"
+    );
+    const usersRes = await this.db.prepare(
+      hasUsersBusinessIdCol ? `SELECT id, employee_name, employee_code, role, business_id, created_at
+             FROM users
+             WHERE id != ?
+               AND employee_code IS NOT NULL
+               AND TRIM(employee_code) != ''
+             ORDER BY
+               CASE WHEN role = 'super_admin' THEN 0 WHEN business_id = 'biz_default' THEN 1 ELSE 2 END ASC,
+               created_at ASC,
+               id ASC` : `SELECT id, employee_name, employee_code, role, NULL as business_id, created_at
+             FROM users
+             WHERE id != ?
+               AND employee_code IS NOT NULL
+               AND TRIM(employee_code) != ''
+             ORDER BY
+               CASE WHEN role = 'super_admin' THEN 0 ELSE 1 END ASC,
+               created_at ASC,
+               id ASC`
+    ).bind(_PalletTrackDbService.SETUP_GUARD_ID).all();
+    const allUsers = usersRes.results || [];
+    const currentSeqRow = await this.db.prepare("SELECT last_allocated_number FROM employee_id_sequence WHERE id = 1").first();
+    const ledgerMaxRow = await this.db.prepare("SELECT MAX(sequence_number) as max_seq FROM allocated_employee_ids").first();
+    let maxSeq = Math.max(
+      Number(currentSeqRow?.last_allocated_number || 0),
+      Number(ledgerMaxRow?.max_seq || 0)
+    );
+    for (const u of allUsers) {
+      const seqNum = _PalletTrackDbService.extractEmployeeSequenceNumber(u.employee_code);
+      if (seqNum !== null && seqNum > maxSeq) {
+        maxSeq = seqNum;
+      }
+    }
+    await this.db.prepare(
+      "UPDATE employee_id_sequence SET last_allocated_number = ?, updated_at = ? WHERE id = 1 AND last_allocated_number < ?"
+    ).bind(maxSeq, now, maxSeq).run();
+    const seenCodes = /* @__PURE__ */ new Set();
+    const resolutions = [];
+    for (const u of allUsers) {
+      const normalizedCode = u.employee_code.trim().toUpperCase();
+      if (!seenCodes.has(normalizedCode)) {
+        seenCodes.add(normalizedCode);
+        if (u.employee_code !== normalizedCode) {
+          await this.db.prepare("UPDATE users SET employee_code = ?, updated_at = ? WHERE id = ?").bind(normalizedCode, now, u.id).run();
+        }
+        await this.recordAllocatedEmployeeId(normalizedCode, u.id);
+      } else {
+        const nextCode = await this.allocateNextEmployeeId(u.id);
+        seenCodes.add(nextCode);
+        await this.db.prepare("UPDATE users SET employee_code = ?, updated_at = ? WHERE id = ?").bind(nextCode, now, u.id).run();
+        resolutions.push({
+          userId: u.id,
+          employeeName: u.employee_name,
+          businessId: u.business_id || null,
+          previousEmployeeCode: normalizedCode,
+          newEmployeeCode: nextCode
+        });
+        console.info(
+          `[EmployeeID Audit] Resolved duplicate Employee ID "${normalizedCode}" for ${u.employee_name} (${u.id}) -> "${nextCode}"`
+        );
+      }
+    }
+    try {
+      const idxInfo = await this.db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_users_employee_code'").first();
+      const hasGlobalUniqueIdx = Boolean(
+        idxInfo?.sql && /CREATE\s+UNIQUE\s+INDEX/i.test(idxInfo.sql) && /UPPER\(TRIM\(employee_code\)\)/i.test(idxInfo.sql)
+      );
+      if (!hasGlobalUniqueIdx) {
+        await this.db.prepare("DROP INDEX IF EXISTS idx_users_employee_code").run();
+        await this.db.prepare(
+          "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_employee_code ON users(UPPER(TRIM(employee_code))) WHERE employee_code IS NOT NULL AND TRIM(employee_code) != ''"
+        ).run();
+      }
+    } catch (err) {
+      console.warn("Global employee_code unique index enforcement notice:", err);
+    }
+    return {
+      totalUsersAudited: allUsers.length,
+      duplicatesFound: resolutions.length,
+      resolutions
+    };
+  }
+  /**
+   * Idempotent, non-destructive migration of pre-existing single-tenant data into `biz_default`.
+   * Preserves all existing users, PIN hashes, roles, deliveries, parts, scan events, groups,
+   * scanning sessions, and active sessions.
+   */
+  async migrateLegacyDataToDefaultBusiness() {
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const defaultBizId = _PalletTrackDbService.DEFAULT_BUSINESS_ID;
+    try {
+      const existingBizCountRes = await this.db.prepare("SELECT COUNT(*) as count FROM businesses").first();
+      const existingBizCount = Number(existingBizCountRes?.count || 0);
+      const defaultBiz = await this.db.prepare("SELECT id FROM businesses WHERE id = ?").bind(defaultBizId).first();
+      const hasLegacyDataRes = await this.db.prepare(
+        `SELECT
+            (SELECT COUNT(*) FROM users WHERE id != ?) +
+            (SELECT COUNT(*) FROM deliveries) +
+            (SELECT COUNT(*) FROM docket_groups) +
+            (SELECT COUNT(*) FROM scanning_sessions) AS total`
+      ).bind(_PalletTrackDbService.SETUP_GUARD_ID).first();
+      const hasLegacyData = Number(hasLegacyDataRes?.total || 0) > 0;
+      if (!defaultBiz && (hasLegacyData || existingBizCount === 0)) {
+        const defaultSettings = {
+          siteName: "Workshop 1",
+          siteCode: "WS-01",
+          defaultSupplierProfile: "laser_central",
+          allowEmployeeDocketUpload: false,
+          requirePinForManualOverride: false
+        };
+        await this.db.prepare(
+          `INSERT OR IGNORE INTO businesses (
+              id, name, slug, industry, settings_json, active, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 1, ?, ?)`
+        ).bind(
+          defaultBizId,
+          _PalletTrackDbService.DEFAULT_BUSINESS_NAME,
+          "default-workshop",
+          "Manufacturing & Fabrication",
+          JSON.stringify(defaultSettings),
+          now,
+          now
+        ).run();
+      }
+      const tenantTables = [
+        "deliveries",
+        "delivery_parts",
+        "scan_events",
+        "m1_synchronisations",
+        "realtime_events",
+        "docket_groups",
+        "docket_group_items",
+        "scanning_sessions"
+      ];
+      for (const table of tenantTables) {
+        try {
+          await this.db.prepare(`UPDATE ${table} SET business_id = ? WHERE business_id IS NULL OR TRIM(business_id) = ''`).bind(defaultBizId).run();
+        } catch {
+        }
+      }
+      const unlinkedUsersRes = await this.db.prepare(
+        `SELECT u.id, u.role, u.active, u.business_id
+           FROM users u
+           WHERE u.id != ?
+             AND (u.pin_hash IS NOT NULL OR u.employee_code IS NOT NULL)
+             AND LOWER(COALESCE(u.role, 'employee')) != 'super_admin'
+             AND NOT EXISTS (
+               SELECT 1 FROM business_memberships bm WHERE bm.user_id = u.id
+             )`
+      ).bind(_PalletTrackDbService.SETUP_GUARD_ID).all();
+      for (const u of unlinkedUsersRes.results || []) {
+        const targetBizId = (u.business_id || "").trim() || defaultBizId;
+        const bizExists = await this.db.prepare("SELECT id FROM businesses WHERE id = ?").bind(targetBizId).first();
+        const resolvedBizId = bizExists ? targetBizId : defaultBizId;
+        const memberRole = this.normalizeMemberRole(u.role);
+        const membershipId = `mem_mig_${u.id}_${resolvedBizId}`;
+        await this.db.prepare(
+          `INSERT OR IGNORE INTO business_memberships (
+              id, business_id, user_id, role, active, invited_by, joined_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'LEGACY_MIGRATION', ?, ?)`
+        ).bind(membershipId, resolvedBizId, u.id, memberRole, u.active ? 1 : 0, now, now).run();
+        if (!u.business_id || !u.business_id.trim()) {
+          await this.db.prepare("UPDATE users SET business_id = ? WHERE id = ?").bind(resolvedBizId, u.id).run();
+        }
+      }
+      const orphanSessionsRes = await this.db.prepare(
+        `SELECT s.id as session_id, s.user_id, u.role, u.business_id
+           FROM sessions s
+           JOIN users u ON s.user_id = u.id
+           WHERE s.active_business_id IS NULL OR TRIM(s.active_business_id) = ''`
+      ).all();
+      for (const s of orphanSessionsRes.results || []) {
+        const userRole = this.normalizeRole(s.role);
+        if (userRole === "super_admin") {
+          await this.db.prepare("UPDATE sessions SET active_business_id = ? WHERE id = ?").bind(defaultBizId, s.session_id).run();
+        } else {
+          const memberships = await this.db.prepare("SELECT business_id FROM business_memberships WHERE user_id = ? AND active = 1 LIMIT 2").bind(s.user_id).all();
+          const list = memberships.results || [];
+          if (list.length === 1) {
+            await this.db.prepare("UPDATE sessions SET active_business_id = ? WHERE id = ?").bind(list[0].business_id, s.session_id).run();
+          } else if (list.length === 0 && s.business_id) {
+            await this.db.prepare("UPDATE sessions SET active_business_id = ? WHERE id = ?").bind(s.business_id, s.session_id).run();
+          }
+        }
+      }
+    } catch (err) {
+      console.warn("Legacy multi-business migration notice:", err);
+    }
+  }
+  /**
    * Normalizes legacy role names ('operator' / 'receiver') to 'employee' while preserving
-   * 'super_admin', 'admin', and 'supervisor'.
+   * 'super_admin', 'business_owner', 'admin', and 'supervisor'.
    */
   normalizeRole(role) {
     const r = (role || "").trim().toLowerCase();
     if (r === "super_admin") return "super_admin";
+    if (r === "business_owner" || r === "owner") return "business_owner";
     if (r === "admin") return "admin";
     if (r === "supervisor") return "supervisor";
     if (r === "employee" || r === "operator" || r === "receiver") return "employee";
     return "employee";
+  }
+  normalizeMemberRole(role) {
+    const r = this.normalizeRole(role);
+    if (r === "super_admin") return "business_owner";
+    if (r === "operator") return "employee";
+    return r;
+  }
+  slugifyBusinessName(name) {
+    const base = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48);
+    return `${base || "business"}-${Math.random().toString(36).slice(2, 6)}`;
+  }
+  parseBusinessSettings(raw) {
+    if (!raw) {
+      return {
+        siteName: "Main Workshop",
+        siteCode: "WS-01",
+        defaultSupplierProfile: "laser_central",
+        allowEmployeeDocketUpload: false,
+        requirePinForManualOverride: false
+      };
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      return {
+        siteName: typeof parsed.siteName === "string" ? parsed.siteName : "Main Workshop",
+        siteCode: typeof parsed.siteCode === "string" ? parsed.siteCode : "WS-01",
+        defaultSupplierProfile: parsed.defaultSupplierProfile === "gci" || parsed.defaultSupplierProfile === "ocr_label" ? parsed.defaultSupplierProfile : "laser_central",
+        allowEmployeeDocketUpload: Boolean(parsed.allowEmployeeDocketUpload),
+        requirePinForManualOverride: Boolean(parsed.requirePinForManualOverride)
+      };
+    } catch {
+      return {
+        siteName: "Main Workshop",
+        siteCode: "WS-01",
+        defaultSupplierProfile: "laser_central",
+        allowEmployeeDocketUpload: false,
+        requirePinForManualOverride: false
+      };
+    }
+  }
+  /**
+   * List all businesses a user has active access to.
+   * - `super_admin` sees all active businesses across the platform.
+   * - Other users see only businesses where they have an active membership.
+   */
+  async listUserBusinesses(userId, globalRole) {
+    await this.ensureSchemaReady();
+    if (globalRole === "super_admin") {
+      const res2 = await this.db.prepare(
+        `SELECT b.id, b.name, b.slug, b.industry, b.settings_json, b.active,
+                  (SELECT COUNT(*) FROM business_memberships bm WHERE bm.business_id = b.id AND bm.active = 1) as member_count
+           FROM businesses b
+           WHERE b.active = 1
+           ORDER BY b.created_at ASC`
+      ).all();
+      return (res2.results || []).map((b) => {
+        const parsed = this.parseBusinessSettings(b.settings_json);
+        return {
+          id: b.id,
+          name: b.name,
+          slug: b.slug || null,
+          industry: b.industry || null,
+          siteName: parsed.siteName || null,
+          siteCode: parsed.siteCode || null,
+          role: "super_admin",
+          active: Boolean(b.active),
+          memberCount: Number(b.member_count || 0)
+        };
+      });
+    }
+    const res = await this.db.prepare(
+      `SELECT b.id, b.name, b.slug, b.industry, b.settings_json, b.active, bm.role as member_role,
+                (SELECT COUNT(*) FROM business_memberships bm2 WHERE bm2.business_id = b.id AND bm2.active = 1) as member_count
+         FROM business_memberships bm
+         JOIN businesses b ON bm.business_id = b.id
+         WHERE bm.user_id = ? AND bm.active = 1 AND b.active = 1
+         ORDER BY bm.joined_at ASC`
+    ).bind(userId).all();
+    return (res.results || []).map((b) => {
+      const parsed = this.parseBusinessSettings(b.settings_json);
+      return {
+        id: b.id,
+        name: b.name,
+        slug: b.slug || null,
+        industry: b.industry || null,
+        siteName: parsed.siteName || null,
+        siteCode: parsed.siteCode || null,
+        role: this.normalizeMemberRole(b.member_role),
+        active: Boolean(b.active),
+        memberCount: Number(b.member_count || 0)
+      };
+    });
+  }
+  /**
+   * Register a brand-new isolated business workspace and assign the creator as `business_owner`.
+   * Returns a live session scoped directly to the newly created business.
+   */
+  async registerBusiness(input) {
+    await this.ensureSchemaReady();
+    const businessName = (input.businessName || "").trim();
+    const ownerName = (input.ownerName || "").trim();
+    const ownerPin = (input.ownerPin || "").trim();
+    if (businessName.length < 2 || businessName.length > 100) {
+      throw new Error("Business name must be between 2 and 100 characters.");
+    }
+    if (!ownerName) throw new Error("Business owner full name is required.");
+    if (!/^\d{4}$/.test(ownerPin)) {
+      throw new Error("Owner passcode must be exactly 4 numeric digits.");
+    }
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const businessId = `biz_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const slug = this.slugifyBusinessName(businessName);
+    const userId = `usr_owner_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const membershipId = `mem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const ownerCode = await this.allocateNextEmployeeId(userId);
+    const { hash, salt } = await hashPin(ownerPin);
+    const settings = {
+      siteName: (input.siteName || "").trim() || "Main Workshop",
+      siteCode: (input.siteCode || "").trim().toUpperCase() || "WS-01",
+      defaultSupplierProfile: "laser_central",
+      allowEmployeeDocketUpload: false,
+      requirePinForManualOverride: false
+    };
+    const token = generateSessionToken();
+    const tokenHash = await hashSessionToken(token);
+    const expiresAt = new Date(Date.now() + 8 * 3600 * 1e3).toISOString();
+    await this.db.batch([
+      this.db.prepare(
+        `INSERT INTO businesses (
+            id, name, slug, industry, abn, contact_email, contact_phone, address,
+            settings_json, owner_user_id, active, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+      ).bind(
+        businessId,
+        businessName,
+        slug,
+        (input.industry || "").trim() || null,
+        (input.abn || "").trim() || null,
+        (input.contactEmail || "").trim() || null,
+        (input.contactPhone || "").trim() || null,
+        (input.address || "").trim() || null,
+        JSON.stringify(settings),
+        userId,
+        now,
+        now
+      ),
+      this.db.prepare(
+        `INSERT INTO users (
+            id, employee_name, employee_code, pin_hash, pin_salt, role, active,
+            failed_login_attempts, locked_until, last_login_at, business_id, created_by, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, 'business_owner', 1, 0, NULL, ?, ?, 'SELF_REGISTRATION', ?, ?)`
+      ).bind(userId, ownerName, ownerCode, hash, salt, now, businessId, now, now),
+      this.db.prepare(
+        `INSERT INTO business_memberships (
+            id, business_id, user_id, role, active, invited_by, joined_at, updated_at
+          ) VALUES (?, ?, ?, 'business_owner', 1, 'SELF_REGISTRATION', ?, ?)`
+      ).bind(membershipId, businessId, userId, now, now),
+      this.db.prepare(
+        `INSERT INTO sessions (
+            id, user_id, active_business_id, created_at, expires_at, last_activity_at, user_agent, ip_address
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(tokenHash, userId, businessId, now, expiresAt, now, input.userAgent || null, input.ipAddress || null)
+    ]);
+    const businessSummary = {
+      id: businessId,
+      name: businessName,
+      slug,
+      industry: (input.industry || "").trim() || null,
+      siteName: settings.siteName || null,
+      siteCode: settings.siteCode || null,
+      role: "business_owner",
+      active: true,
+      memberCount: 1
+    };
+    const user = {
+      id: userId,
+      employeeName: ownerName,
+      employeeCode: ownerCode,
+      role: "business_owner",
+      globalRole: "business_owner",
+      activeBusinessId: businessId,
+      activeBusinessName: businessName,
+      businesses: [businessSummary],
+      active: true,
+      lastLoginAt: now,
+      createdAt: now
+    };
+    return {
+      business: businessSummary,
+      user,
+      token,
+      expiresAt,
+      requiresBusinessSelection: false
+    };
+  }
+  /**
+   * Switch an authenticated session's active business workspace.
+   * Enforces server-side membership validation (or global super_admin access).
+   */
+  async switchBusiness(token, actor, targetBusinessId) {
+    await this.ensureSchemaReady();
+    const cleanTargetId = (targetBusinessId || "").trim();
+    if (!cleanTargetId) {
+      throw new Error("Target business ID is required.");
+    }
+    const tokenHash = await hashSessionToken(token);
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const sessionRow = await this.db.prepare("SELECT user_id, pending_account_bindings_json FROM sessions WHERE id = ?").bind(tokenHash).first();
+    if (sessionRow?.pending_account_bindings_json) {
+      let bindings = {};
+      try {
+        const parsed = JSON.parse(sessionRow.pending_account_bindings_json);
+        if (parsed && typeof parsed === "object") {
+          bindings = parsed;
+        }
+      } catch {
+        bindings = {};
+      }
+      const boundUserId = bindings[cleanTargetId];
+      if (!boundUserId) {
+        const err = new Error("Forbidden: You do not have access to this business workspace.");
+        err.status = 403;
+        throw err;
+      }
+      const boundUser = await this.db.prepare("SELECT * FROM users WHERE id = ?").bind(boundUserId).first();
+      if (!boundUser || !boundUser.active) {
+        const err = new Error("Forbidden: Account is no longer active for this business workspace.");
+        err.status = 403;
+        throw err;
+      }
+      const boundGlobalRole = this.normalizeRole(boundUser.role);
+      const boundBusinesses = await this.listUserBusinesses(boundUser.id, boundGlobalRole);
+      const matched2 = boundBusinesses.find((b) => b.id === cleanTargetId && b.active);
+      if (!matched2) {
+        const err = new Error("Forbidden: You do not have access to this business workspace.");
+        err.status = 403;
+        throw err;
+      }
+      await this.db.prepare(
+        "UPDATE sessions SET user_id = ?, active_business_id = ?, pending_account_bindings_json = NULL, last_activity_at = ? WHERE id = ?"
+      ).bind(boundUser.id, cleanTargetId, now, tokenHash).run();
+      const effectiveRole2 = boundGlobalRole === "super_admin" ? "super_admin" : matched2.role;
+      return {
+        id: boundUser.id,
+        employeeName: boundUser.employee_name,
+        employeeCode: boundUser.employee_code,
+        role: effectiveRole2,
+        globalRole: boundGlobalRole,
+        activeBusinessId: matched2.id,
+        activeBusinessName: matched2.name,
+        businesses: boundBusinesses,
+        active: Boolean(boundUser.active),
+        lastLoginAt: boundUser.last_login_at || now,
+        mustChangePin: Boolean(boundUser.must_change_pin),
+        createdAt: boundUser.created_at
+      };
+    }
+    const businesses = await this.listUserBusinesses(actor.id, actor.globalRole);
+    const matched = businesses.find((b) => b.id === cleanTargetId && b.active);
+    if (!matched) {
+      const err = new Error("Forbidden: You do not have access to this business workspace.");
+      err.status = 403;
+      throw err;
+    }
+    await this.db.prepare(
+      "UPDATE sessions SET active_business_id = ?, pending_account_bindings_json = NULL, last_activity_at = ? WHERE id = ?"
+    ).bind(cleanTargetId, now, tokenHash).run();
+    const effectiveRole = actor.globalRole === "super_admin" ? "super_admin" : matched.role;
+    return {
+      ...actor,
+      role: effectiveRole,
+      activeBusinessId: matched.id,
+      activeBusinessName: matched.name,
+      businesses
+    };
+  }
+  async getBusinessProfile(businessId) {
+    await this.ensureSchemaReady();
+    const bizId = this.requireBusinessId(businessId);
+    const biz = await this.db.prepare("SELECT * FROM businesses WHERE id = ?").bind(bizId).first();
+    if (!biz) {
+      throw new Error(`Business not found: ${bizId}`);
+    }
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    const [countRow, deliveryRow, lockedRow, pendingInvitesRow] = await Promise.all([
+      this.db.prepare("SELECT COUNT(*) as count FROM business_memberships WHERE business_id = ? AND active = 1").bind(bizId).first(),
+      this.db.prepare("SELECT COUNT(*) as count FROM deliveries WHERE business_id = ?").bind(bizId).first(),
+      this.db.prepare(
+        `SELECT COUNT(*) as count
+           FROM business_memberships bm
+           JOIN users u ON bm.user_id = u.id
+           WHERE bm.business_id = ? AND bm.active = 1 AND u.locked_until IS NOT NULL AND u.locked_until > ?`
+      ).bind(bizId, nowIso).first(),
+      this.db.prepare("SELECT COUNT(*) as count FROM business_invites WHERE business_id = ? AND status = 'pending'").bind(bizId).first()
+    ]);
+    let ownerRow = null;
+    if (biz.owner_user_id) {
+      ownerRow = await this.db.prepare("SELECT employee_name, employee_code FROM users WHERE id = ?").bind(biz.owner_user_id).first();
+    }
+    if (!ownerRow) {
+      ownerRow = await this.db.prepare(
+        `SELECT u.employee_name, u.employee_code
+           FROM business_memberships bm
+           JOIN users u ON bm.user_id = u.id
+           WHERE bm.business_id = ? AND bm.role = 'business_owner' AND bm.active = 1
+           ORDER BY bm.joined_at ASC
+           LIMIT 1`
+      ).bind(bizId).first();
+    }
+    const parsedSettings = this.parseBusinessSettings(biz.settings_json);
+    return {
+      id: biz.id,
+      name: biz.name,
+      slug: biz.slug || null,
+      industry: biz.industry || null,
+      abn: biz.abn || null,
+      contactEmail: biz.contact_email || null,
+      contactPhone: biz.contact_phone || null,
+      address: biz.address || null,
+      siteName: parsedSettings.siteName || null,
+      siteCode: parsedSettings.siteCode || null,
+      settings: parsedSettings,
+      ownerUserId: biz.owner_user_id || null,
+      ownerName: ownerRow?.employee_name || null,
+      ownerEmployeeCode: ownerRow?.employee_code || null,
+      active: Boolean(biz.active),
+      memberCount: Number(countRow?.count || 0),
+      deliveryCount: Number(deliveryRow?.count || 0),
+      lockedMembersCount: Number(lockedRow?.count || 0),
+      pendingInvitesCount: Number(pendingInvitesRow?.count || 0),
+      createdAt: biz.created_at,
+      updatedAt: biz.updated_at
+    };
+  }
+  async updateBusinessProfile(businessId, updates, actor) {
+    await this.ensureSchemaReady();
+    const bizId = this.requireBusinessId(businessId);
+    if (!this.isAdminOrOwner(actor.role)) {
+      const err = new Error("Forbidden: Business Owner or Administrator privileges are required to update business settings.");
+      err.status = 403;
+      throw err;
+    }
+    const existing = await this.db.prepare("SELECT * FROM businesses WHERE id = ?").bind(bizId).first();
+    if (!existing) {
+      throw new Error(`Business not found: ${bizId}`);
+    }
+    const nextName = updates.name !== void 0 ? updates.name.trim() : existing.name;
+    if (!nextName || nextName.length < 2 || nextName.length > 100) {
+      throw new Error("Business name must be between 2 and 100 characters.");
+    }
+    const prevSettings = this.parseBusinessSettings(existing.settings_json);
+    const nextSettings = {
+      ...prevSettings,
+      ...updates.settings || {},
+      ...updates.siteName !== void 0 ? { siteName: updates.siteName.trim() } : {},
+      ...updates.siteCode !== void 0 ? { siteCode: updates.siteCode.trim().toUpperCase() } : {}
+    };
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    await this.db.prepare(
+      `UPDATE businesses
+         SET name = ?, industry = ?, abn = ?, contact_email = ?, contact_phone = ?, address = ?,
+             settings_json = ?, updated_at = ?
+         WHERE id = ?`
+    ).bind(
+      nextName,
+      updates.industry !== void 0 ? updates.industry.trim() || null : existing.industry || null,
+      updates.abn !== void 0 ? updates.abn.trim() || null : existing.abn || null,
+      updates.contactEmail !== void 0 ? updates.contactEmail.trim() || null : existing.contact_email || null,
+      updates.contactPhone !== void 0 ? updates.contactPhone.trim() || null : existing.contact_phone || null,
+      updates.address !== void 0 ? updates.address.trim() || null : existing.address || null,
+      JSON.stringify(nextSettings),
+      now,
+      bizId
+    ).run();
+    return await this.getBusinessProfile(bizId);
+  }
+  async listBusinessInvites(businessId, actor) {
+    await this.ensureSchemaReady();
+    const bizId = this.requireBusinessId(businessId);
+    if (!this.isAdminOrOwner(actor.role)) {
+      const err = new Error("Forbidden: Business Owner or Administrator privileges are required.");
+      err.status = 403;
+      throw err;
+    }
+    const res = await this.db.prepare(
+      `SELECT i.*, u.employee_name as created_by_name
+         FROM business_invites i
+         LEFT JOIN users u ON i.created_by = u.id
+         WHERE i.business_id = ?
+         ORDER BY i.created_at DESC
+         LIMIT 100`
+    ).bind(bizId).all();
+    const nowMs = Date.now();
+    return (res.results || []).map((row) => {
+      const expired = row.status === "pending" && new Date(row.expires_at).getTime() < nowMs;
+      return {
+        id: row.id,
+        businessId: row.business_id,
+        inviteCode: row.code,
+        code: row.code,
+        role: this.normalizeMemberRole(row.role),
+        employeeNameHint: row.employee_name_hint || null,
+        createdBy: row.created_by || null,
+        createdByName: row.created_by_name || null,
+        acceptedBy: row.accepted_by || null,
+        status: expired ? "expired" : row.status,
+        expiresAt: row.expires_at,
+        createdAt: row.created_at
+      };
+    });
+  }
+  async createBusinessInvite(businessId, input, actor) {
+    await this.ensureSchemaReady();
+    const bizId = this.requireBusinessId(businessId);
+    if (!this.isAdminOrOwner(actor.role)) {
+      const err = new Error("Forbidden: Business Owner or Administrator privileges are required to invite employees.");
+      err.status = 403;
+      throw err;
+    }
+    const role = this.normalizeMemberRole(input.role || "employee");
+    if (role === "business_owner" && actor.role !== "business_owner" && actor.role !== "super_admin") {
+      const err = new Error("Forbidden: Only a Business Owner or Super Admin can invite another Business Owner.");
+      err.status = 403;
+      throw err;
+    }
+    const expiryMs = input.expiresInHours !== void 0 && Number(input.expiresInHours) > 0 ? Math.max(1, Math.min(30 * 24, Math.floor(Number(input.expiresInHours)))) * 3600 * 1e3 : Math.max(1, Math.min(30, Math.floor(Number(input.expiresInDays) || 7))) * 24 * 3600 * 1e3;
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const expiresAt = new Date(Date.now() + expiryMs).toISOString();
+    const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let randomPart = "";
+    for (let i = 0; i < 8; i++) {
+      randomPart += alphabet[Math.floor(Math.random() * alphabet.length)];
+    }
+    const code = `${randomPart.slice(0, 4)}-${randomPart.slice(4)}`;
+    const inviteId = `inv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    await this.db.prepare(
+      `INSERT INTO business_invites (
+          id, business_id, code, role, employee_name_hint, created_by, status, expires_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`
+    ).bind(
+      inviteId,
+      bizId,
+      code,
+      role,
+      (input.employeeNameHint || "").trim() || null,
+      actor.id,
+      expiresAt,
+      now,
+      now
+    ).run();
+    return {
+      id: inviteId,
+      businessId: bizId,
+      inviteCode: code,
+      code,
+      role,
+      employeeNameHint: (input.employeeNameHint || "").trim() || null,
+      createdBy: actor.id,
+      createdByName: actor.employeeName,
+      acceptedBy: null,
+      status: "pending",
+      expiresAt,
+      createdAt: now
+    };
+  }
+  async revokeBusinessInvite(businessId, inviteId, actor) {
+    await this.ensureSchemaReady();
+    const bizId = this.requireBusinessId(businessId);
+    if (!this.isAdminOrOwner(actor.role)) {
+      const err = new Error("Forbidden: Business Owner or Administrator privileges are required.");
+      err.status = 403;
+      throw err;
+    }
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    await this.db.prepare(
+      `UPDATE business_invites
+         SET status = 'revoked', updated_at = ?
+         WHERE id = ? AND business_id = ? AND status = 'pending'`
+    ).bind(now, inviteId, bizId).run();
+    return { success: true, id: inviteId };
+  }
+  /**
+   * Accept a business invite code:
+   * - If `existingAccount` is true (or matching employeeCode + valid PIN is provided), links the existing account to the business.
+   * - Otherwise creates a new employee account with the supplied credentials and links them to the business.
+   */
+  async acceptBusinessInvite(input) {
+    await this.ensureSchemaReady();
+    const cleanCode = (input.inviteCode || "").trim().toUpperCase();
+    const requestedEmpCode = (input.employeeCode || "").trim().toUpperCase();
+    const empName = (input.employeeName || "").trim();
+    const pin = (input.pin || "").trim();
+    if (!cleanCode) throw new Error("Invite code is required.");
+    if (input.existingAccount && !requestedEmpCode) {
+      throw new Error("Your existing Employee ID is required.");
+    }
+    if (!/^\d{4}$/.test(pin)) throw new Error("Passcode must be exactly 4 numeric digits.");
+    const invite = await this.db.prepare(
+      `SELECT i.*, b.name as business_name, b.active as business_active
+         FROM business_invites i
+         JOIN businesses b ON i.business_id = b.id
+         WHERE UPPER(TRIM(i.code)) = ?`
+    ).bind(cleanCode).first();
+    if (!invite || !invite.business_active) {
+      throw new Error("Invite code is invalid or no longer available.");
+    }
+    if (invite.status !== "pending") {
+      throw new Error("This invite code has already been used or revoked.");
+    }
+    if (new Date(invite.expires_at).getTime() < Date.now()) {
+      throw new Error("This invite code has expired. Please request a new invite from your Business Owner or Admin.");
+    }
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const memberRole = this.normalizeMemberRole(invite.role);
+    let userId = "";
+    let finalName = empName;
+    let finalEmpCode = "";
+    let globalRole = memberRole;
+    let matchedExistingUser = null;
+    if (input.existingAccount) {
+      const existingUser = await this.db.prepare("SELECT * FROM users WHERE UPPER(TRIM(employee_code)) = ? AND id != ?").bind(requestedEmpCode, _PalletTrackDbService.SETUP_GUARD_ID).first();
+      if (!existingUser || !existingUser.active) {
+        throw new Error(`No active account found with Employee ID "${requestedEmpCode}".`);
+      }
+      if (existingUser.locked_until && new Date(existingUser.locked_until).getTime() > Date.now()) {
+        const remainingMinutes = Math.max(
+          1,
+          Math.ceil((new Date(existingUser.locked_until).getTime() - Date.now()) / 6e4)
+        );
+        throw new Error(
+          `Account locked due to failed attempts. Please try again in ${remainingMinutes} minute(s) or ask a supervisor or administrator to unlock your account.`
+        );
+      }
+      const pinMatches = await verifyPin(pin, existingUser.pin_hash || "", existingUser.pin_salt || "");
+      if (!pinMatches) {
+        throw new Error("Invalid Employee ID or 4-digit passcode for your existing account.");
+      }
+      matchedExistingUser = existingUser;
+      userId = existingUser.id;
+      finalName = existingUser.employee_name;
+      finalEmpCode = existingUser.employee_code;
+      globalRole = this.normalizeRole(existingUser.role);
+    } else {
+      if (!empName) {
+        throw new Error("Full name is required to create your employee account.");
+      }
+      const { hash, salt } = await hashPin(pin);
+      userId = `usr_${memberRole}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      finalEmpCode = await this.allocateNextEmployeeId(userId);
+      await this.db.prepare(
+        `INSERT INTO users (
+            id, employee_name, employee_code, pin_hash, pin_salt, role, active,
+            failed_login_attempts, locked_until, last_login_at, business_id, created_by, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, ?, 'INVITE', ?, ?)`
+      ).bind(userId, empName, finalEmpCode, hash, salt, memberRole, now, invite.business_id, now, now).run();
+    }
+    const membershipId = `mem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    await this.db.batch([
+      this.db.prepare(
+        `INSERT INTO business_memberships (
+            id, business_id, user_id, role, active, invited_by, joined_at, updated_at
+          ) VALUES (?, ?, ?, ?, 1, ?, ?, ?)
+          ON CONFLICT(business_id, user_id) DO UPDATE SET
+            role = excluded.role,
+            active = 1,
+            updated_at = excluded.updated_at`
+      ).bind(membershipId, invite.business_id, userId, memberRole, invite.created_by || "INVITE", now, now),
+      this.db.prepare(
+        `UPDATE business_invites
+           SET status = 'accepted', accepted_by = ?, updated_at = ?
+           WHERE id = ?`
+      ).bind(userId, now, invite.id)
+    ]);
+    const token = generateSessionToken();
+    const tokenHash = await hashSessionToken(token);
+    const expiresAt = new Date(Date.now() + 8 * 3600 * 1e3).toISOString();
+    await this.db.prepare(
+      `INSERT INTO sessions (
+          id, user_id, active_business_id, created_at, expires_at, last_activity_at, user_agent, ip_address
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(tokenHash, userId, invite.business_id, now, expiresAt, now, input.userAgent || null, input.ipAddress || null).run();
+    const businesses = await this.listUserBusinesses(userId, globalRole);
+    const activeBiz = businesses.find((b) => b.id === invite.business_id);
+    const user = {
+      id: userId,
+      employeeName: finalName,
+      employeeCode: finalEmpCode,
+      role: globalRole === "super_admin" ? "super_admin" : memberRole,
+      globalRole,
+      activeBusinessId: invite.business_id,
+      activeBusinessName: activeBiz?.name || invite.business_name,
+      businesses,
+      active: true,
+      lastLoginAt: now,
+      createdAt: matchedExistingUser?.created_at || now
+    };
+    return {
+      user,
+      token,
+      expiresAt,
+      activeBusiness: activeBiz || null,
+      requiresBusinessSelection: false
+    };
   }
   /**
    * Check if a Super Admin or Admin exists in the system (first-time setup check)
@@ -5071,7 +6319,7 @@ var PalletTrackDbService = class _PalletTrackDbService {
   async getProvisionStatus() {
     await this.ensureSchemaReady();
     const superAdminRes = await this.db.prepare("SELECT COUNT(*) as count FROM users WHERE role = 'super_admin' AND active = 1").first();
-    const adminRes = await this.db.prepare("SELECT COUNT(*) as count FROM users WHERE role IN ('super_admin', 'admin') AND active = 1").first();
+    const adminRes = await this.db.prepare("SELECT COUNT(*) as count FROM users WHERE role IN ('super_admin', 'business_owner', 'admin') AND active = 1").first();
     const totalRes = await this.db.prepare("SELECT COUNT(*) as count FROM users WHERE pin_hash IS NOT NULL").first();
     let superAdminCount = Number(superAdminRes?.count || 0);
     const adminCount = Number(adminRes?.count || 0);
@@ -5100,13 +6348,6 @@ var PalletTrackDbService = class _PalletTrackDbService {
     this.SETUP_LOCKOUT_MS = 15 * 60 * 1e3;
   }
   // 15 minutes
-  /**
-   * Provision the initial Super Admin account.
-   * - Permanently disabled once a Super Admin or Admin exists.
-   * - Fails closed if INITIAL_SETUP_SECRET is missing or weak/predictable.
-   * - Rate-limited in D1 (max 5 failed attempts per 15-minute window).
-   * - Uses constant-time SHA-256 comparison so secret values never leak.
-   */
   async setupInitialAdmin(input) {
     const status = await this.getProvisionStatus();
     if (status.hasSuperAdmin || status.hasAdmin) {
@@ -5201,116 +6442,274 @@ var PalletTrackDbService = class _PalletTrackDbService {
           failed_login_attempts, locked_until, last_login_at, created_by, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).bind(userId, name, code, hash, salt, "super_admin", 1, 0, null, now, "INITIAL_SETUP", now, now).run();
+    await this.recordAllocatedEmployeeId(code, userId);
+    const businesses = await this.listUserBusinesses(userId, "super_admin");
+    const initialBusiness = businesses[0] || null;
     const token = generateSessionToken();
     const tokenHash = await hashSessionToken(token);
     const expiresAt = new Date(Date.now() + 8 * 3600 * 1e3).toISOString();
     await this.db.prepare(
       `INSERT INTO sessions (
-          id, user_id, created_at, expires_at, last_activity_at, user_agent, ip_address
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).bind(tokenHash, userId, now, expiresAt, now, input.userAgent || null, input.ipAddress || null).run();
+          id, user_id, active_business_id, created_at, expires_at, last_activity_at, user_agent, ip_address
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(
+      tokenHash,
+      userId,
+      initialBusiness?.id || null,
+      now,
+      expiresAt,
+      now,
+      input.userAgent || null,
+      input.ipAddress || null
+    ).run();
     return {
       user: {
         id: userId,
         employeeName: name,
         employeeCode: code,
         role: "super_admin",
+        globalRole: "super_admin",
+        activeBusinessId: initialBusiness?.id || null,
+        activeBusinessName: initialBusiness?.name || null,
+        businesses,
         active: true,
         lastLoginAt: now,
         createdBy: "INITIAL_SETUP",
         createdAt: now
       },
       token,
-      expiresAt
+      expiresAt,
+      requiresBusinessSelection: false
     };
   }
   /**
    * Authenticate employee via 4-digit PIN.
-   * Enforces 5-attempt rate-limiting lockout and generic error messages.
+   * - Supports multi-business memberships:
+   *   - 1 business -> opens automatically
+   *   - >1 businesses -> returns `requiresBusinessSelection: true` so the user selects their workspace
+   * - Preserves Super Admin login (typing name or employee ID)
+   * - Enforces 5-attempt rate-limiting lockout (15 minutes)
    */
-  async loginWithPin(employeeCode, pin, userAgent, ipAddress) {
+  async loginWithPin(employeeCode, pin, userAgent, ipAddress, preferredBusinessId) {
     await this.ensureSchemaReady();
-    const code = (employeeCode || "").trim().toUpperCase();
+    const rawIdentifier = (employeeCode || "").trim();
+    const upperIdentifier = rawIdentifier.toUpperCase();
+    const lowerIdentifier = rawIdentifier.toLowerCase();
     const cleanPin = (pin || "").trim();
-    if (!code || !/^\d{4}$/.test(cleanPin)) {
-      throw new Error("Invalid employee identifier or PIN");
+    const cleanPrefBusinessId = (preferredBusinessId || "").trim();
+    if (!rawIdentifier || !/^\d{4}$/.test(cleanPin)) {
+      throw new Error("Invalid Employee ID or passcode");
     }
-    const user = await this.db.prepare("SELECT * FROM users WHERE UPPER(employee_code) = ?").bind(code).first();
-    if (!user) {
+    const codeMatchesRes = await this.db.prepare("SELECT * FROM users WHERE UPPER(TRIM(employee_code)) = ? AND id != ?").bind(upperIdentifier, _PalletTrackDbService.SETUP_GUARD_ID).all();
+    let candidates = codeMatchesRes.results || [];
+    if (candidates.length === 0) {
+      const compactIdentifier = upperIdentifier.replace(/[\s_-]+/g, "");
+      if (compactIdentifier.length >= 2) {
+        const compactMatchesRes = await this.db.prepare(
+          "SELECT * FROM users WHERE REPLACE(REPLACE(REPLACE(UPPER(TRIM(employee_code)), '-', ''), ' ', ''), '_', '') = ? AND id != ?"
+        ).bind(compactIdentifier, _PalletTrackDbService.SETUP_GUARD_ID).all();
+        candidates = compactMatchesRes.results || [];
+      }
+    }
+    if (candidates.length === 0) {
+      const nameMatchesRes = await this.db.prepare(
+        "SELECT * FROM users WHERE LOWER(TRIM(employee_name)) = ? AND pin_hash IS NOT NULL AND id != ?"
+      ).bind(lowerIdentifier, _PalletTrackDbService.SETUP_GUARD_ID).all();
+      candidates = nameMatchesRes.results || [];
+    }
+    if (candidates.length === 0) {
       await hashPin("0000", "00".repeat(16));
-      throw new Error("Invalid employee identifier or PIN");
+      throw new Error("Invalid Employee ID or passcode");
     }
-    if (!user.active) {
+    const activeCandidates = candidates.filter((u) => Boolean(u.active));
+    if (activeCandidates.length === 0) {
       throw new Error("This account has been deactivated. Please contact an administrator.");
     }
     const now = (/* @__PURE__ */ new Date()).toISOString();
-    if (user.locked_until) {
-      const lockTime = new Date(user.locked_until).getTime();
-      if (lockTime > Date.now()) {
-        const remainingMinutes = Math.max(1, Math.ceil((lockTime - Date.now()) / 6e4));
-        throw new Error(
-          `Account locked due to 5 failed attempts. Please try again in ${remainingMinutes} minute(s) or contact an administrator.`
-        );
+    const nowMs = Date.now();
+    const lockedCandidates = [];
+    const verifiedCandidates = [];
+    const failedCandidates = [];
+    for (const candidate of activeCandidates) {
+      if (candidate.locked_until) {
+        const lockTime = new Date(candidate.locked_until).getTime();
+        if (lockTime > nowMs) {
+          lockedCandidates.push(candidate);
+          continue;
+        } else {
+          await this.db.prepare("UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE id = ?").bind(candidate.id).run();
+          candidate.failed_login_attempts = 0;
+          candidate.locked_until = null;
+        }
+      }
+      const isValid = await verifyPin(cleanPin, candidate.pin_hash || "", candidate.pin_salt || "");
+      if (isValid) {
+        verifiedCandidates.push(candidate);
       } else {
-        await this.db.prepare("UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE id = ?").bind(user.id).run();
-        user.failed_login_attempts = 0;
-        user.locked_until = null;
+        failedCandidates.push(candidate);
       }
     }
-    const isValid = await verifyPin(cleanPin, user.pin_hash || "", user.pin_salt || "");
-    if (!isValid) {
-      const newAttempts = (user.failed_login_attempts || 0) + 1;
-      let lockedUntil = null;
-      if (newAttempts >= 5) {
-        lockedUntil = new Date(Date.now() + 15 * 60 * 1e3).toISOString();
-      }
-      await this.db.prepare(
-        "UPDATE users SET failed_login_attempts = ?, locked_until = ?, updated_at = ? WHERE id = ?"
-      ).bind(newAttempts, lockedUntil, now, user.id).run();
-      if (newAttempts >= 5) {
+    if (verifiedCandidates.length === 0) {
+      if (failedCandidates.length === 0 && lockedCandidates.length > 0) {
+        const earliestLock = Math.min(
+          ...lockedCandidates.map((u) => new Date(u.locked_until).getTime())
+        );
+        const remainingMinutes = Math.max(1, Math.ceil((earliestLock - nowMs) / 6e4));
         throw new Error(
-          "Account locked due to 5 consecutive failed attempts. Please try again in 15 minutes or contact an administrator."
+          `Account locked due to 5 failed attempts. Please try again in ${remainingMinutes} minute(s) or ask a supervisor or administrator to unlock your account.`
         );
       }
-      throw new Error("Invalid employee identifier or PIN");
+      let anyLockedNow = false;
+      for (const failed of failedCandidates) {
+        const newAttempts = (failed.failed_login_attempts || 0) + 1;
+        let lockedUntil = null;
+        if (newAttempts >= 5) {
+          lockedUntil = new Date(nowMs + 15 * 60 * 1e3).toISOString();
+          anyLockedNow = true;
+        }
+        await this.db.prepare(
+          "UPDATE users SET failed_login_attempts = ?, locked_until = ?, updated_at = ? WHERE id = ?"
+        ).bind(newAttempts, lockedUntil, now, failed.id).run();
+      }
+      if (anyLockedNow) {
+        throw new Error(
+          "Account locked due to 5 consecutive failed attempts. Please try again in 15 minutes or ask a supervisor or administrator to unlock your account."
+        );
+      }
+      throw new Error("Invalid Employee ID or passcode");
     }
-    await this.db.prepare(
-      "UPDATE users SET failed_login_attempts = 0, locked_until = NULL, last_login_at = ?, updated_at = ? WHERE id = ?"
-    ).bind(now, now, user.id).run();
+    const businessAccessMap = /* @__PURE__ */ new Map();
+    let verifiedSuperAdmin = null;
+    for (const verified of verifiedCandidates) {
+      const gRole = this.normalizeRole(verified.role);
+      if (gRole === "super_admin" && !verifiedSuperAdmin) {
+        verifiedSuperAdmin = verified;
+      }
+      const candBusinesses = await this.listUserBusinesses(verified.id, gRole);
+      for (const biz of candBusinesses) {
+        const existingEntry = businessAccessMap.get(biz.id);
+        if (!existingEntry || gRole === "super_admin") {
+          businessAccessMap.set(biz.id, {
+            summary: biz,
+            user: verified,
+            globalRole: gRole
+          });
+        }
+      }
+    }
+    let businesses = Array.from(businessAccessMap.values()).map(
+      (entry) => entry.summary
+    );
+    if (!verifiedSuperAdmin && businesses.length === 0) {
+      throw new Error(
+        "Your account is not currently assigned to an active business workspace. Please contact your Business Owner or Administrator."
+      );
+    }
+    if (cleanPrefBusinessId && businesses.length > 1) {
+      const prefIdx = businesses.findIndex((b) => b.id === cleanPrefBusinessId);
+      if (prefIdx > 0) {
+        const [prefBiz] = businesses.splice(prefIdx, 1);
+        businesses = [prefBiz, ...businesses];
+      }
+    }
+    let activeBusiness = null;
+    let requiresBusinessSelection = false;
+    let sessionUser = verifiedSuperAdmin || verifiedCandidates[0];
+    let pendingBindingsJson = null;
+    if (verifiedSuperAdmin) {
+      sessionUser = verifiedSuperAdmin;
+      requiresBusinessSelection = true;
+      activeBusiness = null;
+    } else if (businesses.length === 1) {
+      activeBusiness = businesses[0];
+      const matchedEntry = businessAccessMap.get(activeBusiness.id);
+      if (matchedEntry) {
+        sessionUser = matchedEntry.user;
+      }
+    } else if (businesses.length > 1) {
+      requiresBusinessSelection = true;
+      activeBusiness = null;
+      const distinctUserIds = new Set(
+        Array.from(businessAccessMap.values()).map((entry) => entry.user.id)
+      );
+      if (distinctUserIds.size > 1) {
+        const bindings = {};
+        for (const [bizId, entry] of businessAccessMap.entries()) {
+          bindings[bizId] = entry.user.id;
+        }
+        pendingBindingsJson = JSON.stringify(bindings);
+      }
+      const preferredEntry = cleanPrefBusinessId ? businessAccessMap.get(cleanPrefBusinessId) : void 0;
+      if (preferredEntry) {
+        sessionUser = preferredEntry.user;
+      }
+    }
+    const globalRole = this.normalizeRole(sessionUser.role);
+    const effectiveRole = globalRole === "super_admin" ? "super_admin" : activeBusiness ? activeBusiness.role : globalRole;
+    for (const verified of verifiedCandidates) {
+      await this.db.prepare(
+        "UPDATE users SET failed_login_attempts = 0, locked_until = NULL, last_login_at = ?, updated_at = ? WHERE id = ?"
+      ).bind(now, now, verified.id).run();
+    }
     const token = generateSessionToken();
     const tokenHash = await hashSessionToken(token);
     const expiresAt = new Date(Date.now() + 8 * 3600 * 1e3).toISOString();
     await this.db.prepare(
       `INSERT INTO sessions (
-          id, user_id, created_at, expires_at, last_activity_at, user_agent, ip_address
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).bind(tokenHash, user.id, now, expiresAt, now, userAgent || null, ipAddress || null).run();
+          id, user_id, active_business_id, pending_account_bindings_json,
+          created_at, expires_at, last_activity_at, user_agent, ip_address
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(
+      tokenHash,
+      sessionUser.id,
+      activeBusiness?.id || null,
+      pendingBindingsJson,
+      now,
+      expiresAt,
+      now,
+      userAgent || null,
+      ipAddress || null
+    ).run();
+    const isFirstLoginWithDefaultPin = Boolean(sessionUser.must_change_pin) || cleanPin === "0000" && !sessionUser.last_login_at;
+    if (isFirstLoginWithDefaultPin && !sessionUser.must_change_pin) {
+      await this.db.prepare("UPDATE users SET must_change_pin = 1, updated_at = ? WHERE id = ?").bind(now, sessionUser.id).run();
+    }
+    const authenticatedUser = {
+      id: sessionUser.id,
+      employeeName: sessionUser.employee_name,
+      employeeCode: sessionUser.employee_code,
+      role: effectiveRole,
+      globalRole,
+      activeBusinessId: activeBusiness?.id || null,
+      activeBusinessName: activeBusiness?.name || null,
+      businesses,
+      active: Boolean(sessionUser.active),
+      lastLoginAt: now,
+      mustChangePin: isFirstLoginWithDefaultPin,
+      createdAt: sessionUser.created_at
+    };
     return {
-      user: {
-        id: user.id,
-        employeeName: user.employee_name,
-        employeeCode: user.employee_code,
-        role: this.normalizeRole(user.role),
-        active: Boolean(user.active),
-        lastLoginAt: now,
-        createdAt: user.created_at
-      },
+      user: authenticatedUser,
       token,
-      expiresAt
+      expiresAt,
+      activeBusiness,
+      businesses,
+      requiresBusinessSelection
     };
   }
   /**
    * Validate session token from Cookie or Bearer header.
-   * Auto-refreshes last_activity_at and invalidates expired or deactivated sessions.
+   * Hydrates the user's active business and per-business effective role.
    */
   async validateSession(token) {
     if (!token || typeof token !== "string") return null;
     await this.ensureSchemaReady();
     const tokenHash = await hashSessionToken(token);
     const row = await this.db.prepare(
-      `SELECT s.id as session_id, s.expires_at, s.last_activity_at,
+      `SELECT s.id as session_id, s.active_business_id, s.pending_account_bindings_json,
+                s.expires_at, s.last_activity_at,
                 u.id as user_id, u.employee_name, u.employee_code, u.role, u.active,
-                u.locked_until, u.last_login_at, u.created_at
+                u.locked_until, u.last_login_at, u.must_change_pin, u.created_at
          FROM sessions s
          JOIN users u ON s.user_id = u.id
          WHERE s.id = ?`
@@ -5324,21 +6723,164 @@ var PalletTrackDbService = class _PalletTrackDbService {
       await this.db.prepare("DELETE FROM sessions WHERE id = ?").bind(tokenHash).run();
       return null;
     }
+    const globalRole = this.normalizeRole(row.role);
+    if (row.pending_account_bindings_json && !row.active_business_id) {
+      let bindings = {};
+      try {
+        const parsed = JSON.parse(row.pending_account_bindings_json);
+        if (parsed && typeof parsed === "object") {
+          bindings = parsed;
+        }
+      } catch {
+        bindings = {};
+      }
+      const pendingBusinesses = [];
+      const seenBiz = /* @__PURE__ */ new Set();
+      for (const [bizId, boundUserId] of Object.entries(bindings)) {
+        if (!bizId || !boundUserId || seenBiz.has(bizId)) continue;
+        const boundUser = await this.db.prepare("SELECT id, role, active FROM users WHERE id = ?").bind(boundUserId).first();
+        if (!boundUser || !boundUser.active) continue;
+        const boundList = await this.listUserBusinesses(
+          boundUser.id,
+          this.normalizeRole(boundUser.role)
+        );
+        const match = boundList.find((b) => b.id === bizId && b.active);
+        if (match) {
+          seenBiz.add(bizId);
+          pendingBusinesses.push(match);
+        }
+      }
+      if (pendingBusinesses.length === 0) {
+        await this.db.prepare("DELETE FROM sessions WHERE id = ?").bind(tokenHash).run();
+        return null;
+      }
+      const now2 = (/* @__PURE__ */ new Date()).toISOString();
+      await this.db.prepare("UPDATE sessions SET last_activity_at = ? WHERE id = ?").bind(now2, tokenHash).run();
+      return {
+        id: row.user_id,
+        employeeName: row.employee_name,
+        employeeCode: row.employee_code,
+        role: globalRole,
+        globalRole,
+        activeBusinessId: null,
+        activeBusinessName: null,
+        businesses: pendingBusinesses,
+        active: Boolean(row.active),
+        lastLoginAt: row.last_login_at,
+        createdAt: row.created_at
+      };
+    }
+    const businesses = await this.listUserBusinesses(row.user_id, globalRole);
+    if (globalRole !== "super_admin" && businesses.length === 0) {
+      await this.db.prepare("DELETE FROM sessions WHERE id = ?").bind(tokenHash).run();
+      return null;
+    }
+    let activeBiz = businesses.find((b) => b.id === row.active_business_id) || null;
+    if (!activeBiz && globalRole !== "super_admin" && businesses.length === 1) {
+      activeBiz = businesses[0];
+      await this.db.prepare("UPDATE sessions SET active_business_id = ? WHERE id = ?").bind(activeBiz.id, tokenHash).run();
+    } else if (!activeBiz && row.active_business_id) {
+      await this.db.prepare("UPDATE sessions SET active_business_id = NULL WHERE id = ?").bind(tokenHash).run();
+    }
+    const effectiveRole = globalRole === "super_admin" ? "super_admin" : activeBiz ? activeBiz.role : globalRole;
     const now = (/* @__PURE__ */ new Date()).toISOString();
     await this.db.prepare("UPDATE sessions SET last_activity_at = ? WHERE id = ?").bind(now, tokenHash).run();
     return {
       id: row.user_id,
       employeeName: row.employee_name,
       employeeCode: row.employee_code,
-      role: this.normalizeRole(row.role),
+      role: effectiveRole,
+      globalRole,
+      activeBusinessId: activeBiz?.id || null,
+      activeBusinessName: activeBiz?.name || null,
+      businesses,
       active: Boolean(row.active),
       lastLoginAt: row.last_login_at,
+      mustChangePin: Boolean(row.must_change_pin),
       createdAt: row.created_at
     };
   }
   /**
-   * Revoke session on explicit logout
+   * Allow an authenticated user to change their own 4-digit passcode.
+   * - During first sign-in with default passcode '0000' (must_change_pin = 1), allows setting a new personal passcode directly.
+   * - During normal in-app usage (Settings), verifies the user's current 4-digit passcode before updating.
    */
+  async changeOwnPin(actor, input, currentSessionToken) {
+    await this.ensureSchemaReady();
+    const newPin = (input.newPin || "").trim();
+    const currentPin = (input.currentPin || "").trim();
+    if (!/^\d{4}$/.test(newPin)) {
+      const err = new Error("New passcode must be exactly 4 numeric digits.");
+      err.status = 400;
+      throw err;
+    }
+    if (newPin === "0000") {
+      const err = new Error("Please choose a personal 4-digit passcode other than the default 0000.");
+      err.status = 400;
+      throw err;
+    }
+    const userRow = await this.db.prepare(
+      "SELECT id, employee_code, pin_hash, pin_salt, active, must_change_pin FROM users WHERE id = ?"
+    ).bind(actor.id).first();
+    if (!userRow || !userRow.active) {
+      const err = new Error("User account is not active.");
+      err.status = 403;
+      throw err;
+    }
+    const isDefaultFirstLogin = Boolean(userRow.must_change_pin) && Boolean(input.isFirstLoginSetup);
+    if (isDefaultFirstLogin) {
+      const checkPin = currentPin || "0000";
+      if (userRow.pin_hash && userRow.pin_salt) {
+        const matches = await verifyPin(checkPin, userRow.pin_hash, userRow.pin_salt);
+        if (!matches) {
+          const err = new Error("Current passcode verification failed.");
+          err.status = 401;
+          throw err;
+        }
+      }
+    } else {
+      if (!/^\d{4}$/.test(currentPin)) {
+        const err = new Error("Enter your current 4-digit passcode to make changes.");
+        err.status = 400;
+        throw err;
+      }
+      if (!userRow.pin_hash || !userRow.pin_salt) {
+        const err = new Error("Passcode is not configured for this account.");
+        err.status = 400;
+        throw err;
+      }
+      const matchesCurrent = await verifyPin(currentPin, userRow.pin_hash, userRow.pin_salt);
+      if (!matchesCurrent) {
+        const err = new Error("Current 4-digit passcode is incorrect.");
+        err.status = 401;
+        throw err;
+      }
+      if (newPin === currentPin) {
+        const err = new Error("New passcode must be different from your current passcode.");
+        err.status = 400;
+        throw err;
+      }
+    }
+    const { hash, salt } = await hashPin(newPin);
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    await this.db.prepare(
+      `UPDATE users
+         SET pin_hash = ?, pin_salt = ?, must_change_pin = 0,
+             failed_login_attempts = 0, locked_until = NULL,
+             created_by = CASE WHEN created_by IN ('SUPER_ADMIN_DEFAULT', 'INITIAL_SETUP') THEN 'USER_CUSTOMIZED' ELSE created_by END,
+             updated_at = ?
+         WHERE id = ?`
+    ).bind(hash, salt, now, actor.id).run();
+    if (currentSessionToken) {
+      const currentTokenHash = await hashSessionToken(currentSessionToken);
+      await this.db.prepare("DELETE FROM sessions WHERE user_id = ? AND id != ?").bind(actor.id, currentTokenHash).run();
+    }
+    return {
+      success: true,
+      mustChangePin: false,
+      message: "Your 4-digit passcode has been updated."
+    };
+  }
   async revokeSession(token) {
     if (!token) return;
     await this.ensureSchemaReady();
@@ -5346,90 +6888,199 @@ var PalletTrackDbService = class _PalletTrackDbService {
     await this.db.prepare("DELETE FROM sessions WHERE id = ?").bind(tokenHash).run();
   }
   /**
-   * List all users (excluding hashes and salts) with activity stats
+   * List employees belonging to `businessId` with per-business scan activity stats.
+   * Super Admins are only included when requested by a Super Admin.
    */
-  async listUsers() {
+  async listUsers(businessId, actor) {
     await this.ensureSchemaReady();
-    const query = `
-      SELECT u.id, u.employee_name, u.employee_code, u.role, u.active,
-             u.failed_login_attempts, u.locked_until, u.last_login_at,
-             u.created_by, u.created_at, u.updated_at,
-             COUNT(s.id) as total_scans,
-             MAX(s.timestamp) as last_scan_at
-      FROM users u
-      LEFT JOIN scan_events s ON u.id = s.user_id
-      WHERE u.employee_code IS NOT NULL OR u.pin_hash IS NOT NULL
-      GROUP BY u.id
-      ORDER BY
-        CASE u.role
-          WHEN 'super_admin' THEN 1
-          WHEN 'admin' THEN 2
-          WHEN 'supervisor' THEN 3
-          ELSE 4
-        END ASC,
-        u.employee_name ASC
-    `;
-    const res = await this.db.prepare(query).all();
-    return (res.results || []).map((u) => ({
-      id: u.id,
-      employeeName: u.employee_name,
-      employeeCode: u.employee_code || u.id,
-      role: this.normalizeRole(u.role),
-      active: Boolean(u.active),
-      failedLoginAttempts: Number(u.failed_login_attempts) || 0,
-      lockedUntil: u.locked_until || null,
-      lastLoginAt: u.last_login_at || null,
-      createdBy: u.created_by || null,
-      createdAt: u.created_at,
-      updatedAt: u.updated_at,
-      totalScans: Number(u.total_scans) || 0,
-      lastScanAt: u.last_scan_at || null
-    }));
+    const bizId = this.requireBusinessId(businessId);
+    const includeSuperAdmins = actor?.globalRole === "super_admin";
+    const membersRes = await this.db.prepare(
+      `SELECT u.id, u.employee_name, u.employee_code, bm.role as member_role, u.role as global_role,
+                bm.active as member_active, u.active as user_active,
+                u.failed_login_attempts, u.locked_until, u.last_login_at,
+                u.created_by, u.created_at, u.updated_at,
+                COUNT(s.id) as total_scans,
+                MAX(s.timestamp) as last_scan_at
+         FROM business_memberships bm
+         JOIN users u ON bm.user_id = u.id
+         LEFT JOIN scan_events s ON u.id = s.user_id AND s.business_id = ?
+         WHERE bm.business_id = ?
+           AND u.id != ?
+         GROUP BY u.id
+         ORDER BY
+           CASE bm.role
+             WHEN 'business_owner' THEN 1
+             WHEN 'admin' THEN 2
+             WHEN 'supervisor' THEN 3
+             ELSE 4
+           END ASC,
+           u.employee_name ASC`
+    ).bind(bizId, bizId, _PalletTrackDbService.SETUP_GUARD_ID).all();
+    const list = (membersRes.results || []).map((u) => {
+      const lockedUntil = u.locked_until || null;
+      const isLocked = Boolean(lockedUntil && new Date(lockedUntil).getTime() > Date.now());
+      return {
+        id: u.id,
+        employeeName: u.employee_name,
+        employeeCode: u.employee_code || u.id,
+        role: this.normalizeMemberRole(u.member_role),
+        globalRole: this.normalizeRole(u.global_role),
+        active: Boolean(u.member_active) && Boolean(u.user_active),
+        failedLoginAttempts: Number(u.failed_login_attempts) || 0,
+        lockedUntil: isLocked ? lockedUntil : null,
+        lastLoginAt: u.last_login_at || null,
+        createdBy: u.created_by || null,
+        createdAt: u.created_at,
+        updatedAt: u.updated_at,
+        totalScans: Number(u.total_scans) || 0,
+        lastScanAt: u.last_scan_at || null
+      };
+    });
+    if (includeSuperAdmins) {
+      const superRes = await this.db.prepare(
+        `SELECT u.id, u.employee_name, u.employee_code, u.role, u.active,
+                  u.failed_login_attempts, u.locked_until, u.last_login_at,
+                  u.created_by, u.created_at, u.updated_at,
+                  COUNT(s.id) as total_scans,
+                  MAX(s.timestamp) as last_scan_at
+           FROM users u
+           LEFT JOIN scan_events s ON u.id = s.user_id AND s.business_id = ?
+           WHERE LOWER(COALESCE(u.role, '')) = 'super_admin'
+             AND u.id != ?
+           GROUP BY u.id
+           ORDER BY u.employee_name ASC`
+      ).bind(bizId, _PalletTrackDbService.SETUP_GUARD_ID).all();
+      const seenIds = new Set(list.map((x) => x.id));
+      for (const u of superRes.results || []) {
+        if (seenIds.has(u.id)) continue;
+        const lockedUntil = u.locked_until || null;
+        const isLocked = Boolean(lockedUntil && new Date(lockedUntil).getTime() > Date.now());
+        list.unshift({
+          id: u.id,
+          employeeName: u.employee_name,
+          employeeCode: u.employee_code || u.id,
+          role: "super_admin",
+          globalRole: "super_admin",
+          active: Boolean(u.active),
+          failedLoginAttempts: Number(u.failed_login_attempts) || 0,
+          lockedUntil: isLocked ? lockedUntil : null,
+          lastLoginAt: u.last_login_at || null,
+          createdBy: u.created_by || null,
+          createdAt: u.created_at,
+          updatedAt: u.updated_at,
+          totalScans: Number(u.total_scans) || 0,
+          lastScanAt: u.last_scan_at || null
+        });
+      }
+    }
+    return list;
   }
   /**
-   * Create a new user account (Super Admin or Admin).
-   * Supports creating unlimited Admin, Supervisor, and Employee accounts.
-   * Only a Super Admin can create another Super Admin.
+   * Public login dropdown directory scoped strictly to a single business.
+   * Returns ONLY active, provisioned non-super_admin members of that business.
    */
-  async createUser(input, actor) {
+  async listLoginDirectory(businessId) {
     await this.ensureSchemaReady();
+    let targetBusinessId = (businessId || "").trim();
+    if (!targetBusinessId) {
+      const defaultBiz = await this.db.prepare("SELECT id FROM businesses WHERE id = ? AND active = 1").bind(_PalletTrackDbService.DEFAULT_BUSINESS_ID).first();
+      if (defaultBiz?.id) {
+        targetBusinessId = defaultBiz.id;
+      }
+    }
+    if (!targetBusinessId) {
+      return { businessId: null, businessName: null, users: [] };
+    }
+    const biz = await this.db.prepare("SELECT id, name FROM businesses WHERE (id = ? OR LOWER(slug) = LOWER(?)) AND active = 1").bind(targetBusinessId, targetBusinessId).first();
+    if (!biz) {
+      return { businessId: null, businessName: null, users: [] };
+    }
+    const res = await this.db.prepare(
+      `SELECT u.id, u.employee_name, u.employee_code
+         FROM business_memberships bm
+         JOIN users u ON bm.user_id = u.id
+         WHERE bm.business_id = ?
+           AND bm.active = 1
+           AND u.active = 1
+           AND u.pin_hash IS NOT NULL
+           AND u.employee_code IS NOT NULL
+           AND TRIM(u.employee_code) != ''
+           AND u.id != ?
+           AND LOWER(COALESCE(u.role, 'employee')) != 'super_admin'
+         ORDER BY u.employee_name COLLATE NOCASE ASC, u.employee_code ASC`
+    ).bind(biz.id, _PalletTrackDbService.SETUP_GUARD_ID).all();
+    return {
+      businessId: biz.id,
+      businessName: biz.name,
+      users: (res.results || []).filter((row) => Boolean(row.employee_name && row.employee_code)).map((row) => ({
+        id: row.id,
+        employeeName: String(row.employee_name).trim(),
+        employeeCode: String(row.employee_code).trim().toUpperCase()
+      }))
+    };
+  }
+  /**
+   * Create a new employee account inside `businessId` (or Super Admin globally).
+   * Enforces 5-tier RBAC hierarchy:
+   * - Only Super Admin can create a Super Admin.
+   * - Only Super Admin or Business Owner can assign `business_owner`.
+   * - Admin can create Admin, Supervisor, and Employee within their business.
+   */
+  async createUser(input, actor, businessId) {
+    await this.ensureSchemaReady();
+    const bizId = this.requireBusinessId(businessId);
     const name = (input.employeeName || "").trim();
-    const code = (input.employeeCode || "").trim().toUpperCase();
     const pin = (input.pin || "").trim();
-    const rawRole = (input.role || "employee").trim().toLowerCase();
-    const role = rawRole === "operator" ? "employee" : rawRole;
+    const role = this.normalizeRole(input.role || "employee");
     if (!name) throw new Error("Employee name is required");
-    if (!code) throw new Error("Employee identifier is required");
-    if (!["super_admin", "admin", "supervisor", "employee"].includes(role)) {
-      throw new Error("Invalid role specified. Allowed roles: super_admin, admin, supervisor, employee");
+    if (!["super_admin", "business_owner", "admin", "supervisor", "employee"].includes(role)) {
+      throw new Error("Invalid role specified.");
     }
     if (!/^\d{4}$/.test(pin)) {
-      throw new Error("PIN must be exactly 4 numeric digits");
+      throw new Error("Passcode must be exactly 4 numeric digits");
     }
-    const status = await this.getProvisionStatus();
-    if (!status.hasSuperAdmin && !status.hasAdmin) {
-      throw new Error("Initial Super Admin setup must be completed before creating user accounts.");
+    if (!this.isAdminOrOwner(actor.role)) {
+      const err = new Error("Forbidden: Business Owner or Administrator privileges are required to create user accounts.");
+      err.status = 403;
+      throw err;
     }
-    if (!actor || actor.role !== "super_admin" && actor.role !== "admin") {
-      throw new Error("Forbidden: Administrator privileges are required to create user accounts.");
+    if (role === "super_admin" && actor.globalRole !== "super_admin") {
+      const err = new Error("Forbidden: Only a Super Admin can create a Super Admin account.");
+      err.status = 403;
+      throw err;
     }
-    if (role === "super_admin" && actor.role !== "super_admin") {
-      throw new Error("Forbidden: Only a Super Admin can create a Super Admin account.");
-    }
-    const existing = await this.db.prepare("SELECT id FROM users WHERE UPPER(employee_code) = ?").bind(code).first();
-    if (existing) {
-      throw new Error(`An account with identifier "${code}" already exists.`);
+    if (role === "business_owner" && actor.role !== "business_owner" && actor.globalRole !== "super_admin") {
+      const err = new Error("Forbidden: Only a Business Owner or Super Admin can assign the Business Owner role.");
+      err.status = 403;
+      throw err;
     }
     const { hash, salt } = await hashPin(pin);
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const userId = `usr_${role}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    const createdBy = actor ? `${actor.employeeName} (${actor.employeeCode})` : "SYSTEM";
-    await this.db.prepare(
-      `INSERT INTO users (
-          id, employee_name, employee_code, pin_hash, pin_salt, role, active,
-          failed_login_attempts, locked_until, created_by, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 1, 0, null, ?, ?, ?)`
-    ).bind(userId, name, code, hash, salt, role, createdBy, now, now).run();
+    const createdBy = `${actor.employeeName} (${actor.employeeCode})`;
+    const assignedBusinessId = role === "super_admin" ? null : bizId;
+    const code = await this.allocateNextEmployeeId(userId);
+    const mustChangePinFlag = pin === "0000" ? 1 : 0;
+    const stmts = [
+      this.db.prepare(
+        `INSERT INTO users (
+            id, employee_name, employee_code, pin_hash, pin_salt, role, active,
+            failed_login_attempts, locked_until, must_change_pin, business_id, created_by, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, ?, ?, ?, ?)`
+      ).bind(userId, name, code, hash, salt, role, mustChangePinFlag, assignedBusinessId, createdBy, now, now)
+    ];
+    if (role !== "super_admin") {
+      const membershipId = `mem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      stmts.push(
+        this.db.prepare(
+          `INSERT INTO business_memberships (
+              id, business_id, user_id, role, active, invited_by, joined_at, updated_at
+            ) VALUES (?, ?, ?, ?, 1, ?, ?, ?)`
+        ).bind(membershipId, bizId, userId, role, actor.id, now, now)
+      );
+    }
+    await this.db.batch(stmts);
     return {
       id: userId,
       employeeName: name,
@@ -5442,70 +7093,226 @@ var PalletTrackDbService = class _PalletTrackDbService {
     };
   }
   /**
-   * Update user details (Name, identifier, role, active status).
-   * Enforces strict protection so Admin cannot remove, deactivate, or downgrade a Super Admin.
+   * Update an employee within `businessId`.
+   * Strictly verifies the target user belongs to `businessId` (unless Super Admin acting on Super Admin).
    */
-  async updateUser(userId, updates, actor) {
+  async updateUser(userId, updates, actor, businessId) {
     await this.ensureSchemaReady();
+    const bizId = this.requireBusinessId(businessId);
+    if (!this.isAdminOrOwner(actor.role)) {
+      const err = new Error("Forbidden: Business Owner or Administrator privileges are required.");
+      err.status = 403;
+      throw err;
+    }
     const existing = await this.db.prepare("SELECT * FROM users WHERE id = ?").bind(userId).first();
     if (!existing) {
       throw new Error(`User not found: ${userId}`);
     }
-    const targetRole = this.normalizeRole(existing.role);
-    const requestedRole = updates.role !== void 0 ? this.normalizeRole(updates.role) : targetRole;
-    if (targetRole === "super_admin" && actor && actor.role !== "super_admin") {
-      throw new Error("Forbidden: Administrators cannot modify, deactivate, or downgrade a Super Admin account.");
+    const targetGlobalRole = this.normalizeRole(existing.role);
+    const membership = await this.db.prepare("SELECT * FROM business_memberships WHERE business_id = ? AND user_id = ?").bind(bizId, userId).first();
+    if (targetGlobalRole !== "super_admin" && !membership) {
+      const err = new Error("User not found in this business.");
+      err.status = 404;
+      throw err;
     }
-    if (requestedRole === "super_admin" && actor && actor.role !== "super_admin") {
-      throw new Error("Forbidden: Only a Super Admin can assign the Super Admin role.");
+    const currentEffectiveRole = targetGlobalRole === "super_admin" ? "super_admin" : this.normalizeMemberRole(membership?.role);
+    const requestedRole = updates.role !== void 0 ? this.normalizeRole(updates.role) : currentEffectiveRole;
+    if (currentEffectiveRole === "super_admin" && actor.globalRole !== "super_admin") {
+      const err = new Error("Forbidden: Cannot modify, deactivate, or downgrade a Super Admin account.");
+      err.status = 403;
+      throw err;
     }
-    if (targetRole === "super_admin" && updates.active === false) {
+    if (requestedRole === "super_admin" && actor.globalRole !== "super_admin") {
+      const err = new Error("Forbidden: Only a Super Admin can assign the Super Admin role.");
+      err.status = 403;
+      throw err;
+    }
+    if ((currentEffectiveRole === "business_owner" || requestedRole === "business_owner") && actor.role !== "business_owner" && actor.globalRole !== "super_admin") {
+      const err = new Error("Forbidden: Only a Business Owner or Super Admin can modify Business Owner roles.");
+      err.status = 403;
+      throw err;
+    }
+    if (currentEffectiveRole === "super_admin" && (updates.active === false || requestedRole !== "super_admin")) {
       const otherSuperAdmins = await this.db.prepare("SELECT COUNT(*) as count FROM users WHERE role = 'super_admin' AND active = 1 AND id != ?").bind(userId).first();
       if ((otherSuperAdmins?.count || 0) <= 0) {
-        throw new Error("Cannot deactivate the primary active Super Admin account.");
+        throw new Error("Cannot deactivate or downgrade the primary active Super Admin account.");
       }
     }
-    if (targetRole === "super_admin" && requestedRole !== "super_admin") {
-      const otherSuperAdmins = await this.db.prepare("SELECT COUNT(*) as count FROM users WHERE role = 'super_admin' AND active = 1 AND id != ?").bind(userId).first();
-      if ((otherSuperAdmins?.count || 0) <= 0) {
-        throw new Error("Cannot downgrade the primary active Super Admin account.");
+    if (currentEffectiveRole === "business_owner" && (updates.active === false || requestedRole !== "business_owner")) {
+      const otherOwners = await this.db.prepare(
+        "SELECT COUNT(*) as count FROM business_memberships WHERE business_id = ? AND role = 'business_owner' AND active = 1 AND user_id != ?"
+      ).bind(bizId, userId).first();
+      if ((otherOwners?.count || 0) <= 0) {
+        throw new Error("Cannot deactivate or downgrade the sole Business Owner of this business.");
       }
     }
-    if (updates.employeeCode) {
-      const code = updates.employeeCode.trim().toUpperCase();
-      const duplicate = await this.db.prepare("SELECT id FROM users WHERE UPPER(employee_code) = ? AND id != ?").bind(code, userId).first();
-      if (duplicate) {
-        throw new Error(`Employee identifier "${code}" is already in use.`);
-      }
+    const newCode = existing.employee_code;
+    if (updates.employeeCode !== void 0 && updates.employeeCode.trim().toUpperCase() !== (existing.employee_code || "").trim().toUpperCase()) {
+      const err = new Error(
+        "Employee IDs are automatically allocated and permanently assigned. They cannot be manually edited."
+      );
+      err.status = 400;
+      throw err;
     }
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const newName = updates.employeeName !== void 0 ? updates.employeeName.trim() : existing.employee_name;
-    const newCode = updates.employeeCode !== void 0 ? updates.employeeCode.trim().toUpperCase() : existing.employee_code;
-    const newRole = requestedRole;
-    const newActive = updates.active !== void 0 ? updates.active ? 1 : 0 : existing.active;
-    await this.db.prepare(
-      `UPDATE users
-         SET employee_name = ?, employee_code = ?, role = ?, active = ?, updated_at = ?
-         WHERE id = ?`
-    ).bind(newName, newCode, newRole, newActive, now, userId).run();
-    if (newActive === 0) {
-      await this.db.prepare("DELETE FROM sessions WHERE user_id = ?").bind(userId).run();
+    const newActiveInt = updates.active !== void 0 ? updates.active ? 1 : 0 : membership ? membership.active : existing.active;
+    if (targetGlobalRole === "super_admin") {
+      await this.db.prepare(
+        "UPDATE users SET employee_name = ?, employee_code = ?, role = ?, active = ?, updated_at = ? WHERE id = ?"
+      ).bind(newName, newCode, requestedRole, newActiveInt, now, userId).run();
+      if (newActiveInt === 0) {
+        await this.db.prepare("DELETE FROM sessions WHERE user_id = ?").bind(userId).run();
+      }
+    } else {
+      const memberRole = this.normalizeMemberRole(requestedRole);
+      const otherMembershipsRes = await this.db.prepare("SELECT COUNT(*) as count FROM business_memberships WHERE user_id = ? AND business_id != ?").bind(userId, bizId).first();
+      const belongsToOtherBusinesses = Number(otherMembershipsRes?.count || 0) > 0;
+      await this.db.prepare(
+        "UPDATE business_memberships SET role = ?, active = ?, updated_at = ? WHERE business_id = ? AND user_id = ?"
+      ).bind(memberRole, newActiveInt, now, bizId, userId).run();
+      if (belongsToOtherBusinesses) {
+        await this.db.prepare("UPDATE users SET employee_name = ?, employee_code = ?, updated_at = ? WHERE id = ?").bind(newName, newCode, now, userId).run();
+      } else {
+        await this.db.prepare(
+          "UPDATE users SET employee_name = ?, employee_code = ?, role = ?, active = ?, updated_at = ? WHERE id = ?"
+        ).bind(newName, newCode, memberRole, newActiveInt, now, userId).run();
+      }
+      if (newActiveInt === 0) {
+        await this.db.prepare("DELETE FROM sessions WHERE user_id = ? AND active_business_id = ?").bind(userId, bizId).run();
+      }
     }
     return {
       id: userId,
       employeeName: newName,
       employeeCode: newCode,
-      role: newRole,
-      active: Boolean(newActive),
+      role: requestedRole,
+      active: Boolean(newActiveInt),
       updatedAt: now
     };
   }
   /**
-   * Reset employee 4-digit PIN (Super Admin or Admin).
-   * Admin cannot reset a Super Admin's PIN.
+   * Remove a current 15-minute PIN lockout for a user in this business.
+   * Authorized roles: supervisor, admin, business_owner, super_admin.
    */
-  async resetUserPin(userId, newPin, actor) {
+  async unlockUserAccount(userId, actor, businessId) {
     await this.ensureSchemaReady();
+    const bizId = this.requireBusinessId(businessId);
+    if (!this.isSupervisorOrAdmin(actor.role)) {
+      const err = new Error(
+        "Forbidden: Supervisor or Administrator privileges are required to unlock a locked account."
+      );
+      err.status = 403;
+      throw err;
+    }
+    const existing = await this.db.prepare("SELECT id, employee_name, employee_code, role, failed_login_attempts, locked_until FROM users WHERE id = ?").bind(userId).first();
+    if (!existing) {
+      const err = new Error(`User not found: ${userId}`);
+      err.status = 404;
+      throw err;
+    }
+    const targetGlobalRole = this.normalizeRole(existing.role);
+    if (targetGlobalRole === "super_admin") {
+      if (actor.globalRole !== "super_admin") {
+        const err = new Error("Forbidden: Only a Super Admin can unlock a Super Admin account.");
+        err.status = 403;
+        throw err;
+      }
+    } else {
+      const membership = await this.db.prepare("SELECT id FROM business_memberships WHERE business_id = ? AND user_id = ?").bind(bizId, userId).first();
+      if (!membership) {
+        const err = new Error("User not found in this business.");
+        err.status = 404;
+        throw err;
+      }
+    }
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    await this.db.prepare(
+      "UPDATE users SET failed_login_attempts = 0, locked_until = NULL, updated_at = ? WHERE id = ?"
+    ).bind(now, userId).run();
+    return {
+      success: true,
+      userId,
+      employeeName: existing.employee_name,
+      employeeCode: existing.employee_code,
+      message: `Lockout removed for ${existing.employee_name}. They can now sign in immediately.`
+    };
+  }
+  /**
+   * Manually lock a user's account inside `businessId` (Business Owner, Admin, Super Admin)
+   * and immediately revoke their active sessions in this business.
+   */
+  async lockUserAccount(userId, actor, businessId, durationMinutes = 15) {
+    await this.ensureSchemaReady();
+    const bizId = this.requireBusinessId(businessId);
+    if (!this.isAdminOrOwner(actor.role)) {
+      const err = new Error(
+        "Forbidden: Business Owner or Administrator privileges are required to lock an account."
+      );
+      err.status = 403;
+      throw err;
+    }
+    if (userId === actor.id) {
+      throw new Error("You cannot lock your own account.");
+    }
+    const existing = await this.db.prepare("SELECT id, employee_name, employee_code, role FROM users WHERE id = ?").bind(userId).first();
+    if (!existing) {
+      const err = new Error(`User not found: ${userId}`);
+      err.status = 404;
+      throw err;
+    }
+    const targetGlobalRole = this.normalizeRole(existing.role);
+    if (targetGlobalRole === "super_admin") {
+      if (actor.globalRole !== "super_admin") {
+        const err = new Error("Forbidden: Only a Super Admin can lock a Super Admin account.");
+        err.status = 403;
+        throw err;
+      }
+    } else {
+      const membership = await this.db.prepare("SELECT role FROM business_memberships WHERE business_id = ? AND user_id = ?").bind(bizId, userId).first();
+      if (!membership) {
+        const err = new Error("User not found in this business.");
+        err.status = 404;
+        throw err;
+      }
+      if (this.normalizeMemberRole(membership.role) === "business_owner" && actor.role !== "business_owner" && actor.globalRole !== "super_admin") {
+        const err = new Error("Forbidden: Only a Business Owner or Super Admin can lock a Business Owner account.");
+        err.status = 403;
+        throw err;
+      }
+    }
+    const safeMinutes = Math.max(1, Math.min(525600, Math.round(Number(durationMinutes) || 15)));
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const lockedUntilIso = new Date(nowMs + safeMinutes * 6e4).toISOString();
+    await this.db.batch([
+      this.db.prepare(
+        "UPDATE users SET failed_login_attempts = 5, locked_until = ?, updated_at = ? WHERE id = ?"
+      ).bind(lockedUntilIso, nowIso, userId),
+      this.db.prepare("DELETE FROM sessions WHERE user_id = ? AND (active_business_id = ? OR active_business_id IS NULL)").bind(userId, bizId)
+    ]);
+    const durationLabel = safeMinutes >= 5e5 ? "until manually unlocked" : safeMinutes >= 1440 ? `for ${Math.round(safeMinutes / 1440)} day(s)` : safeMinutes >= 60 ? `for ${Math.round(safeMinutes / 60)} hour(s)` : `for ${safeMinutes} minutes`;
+    return {
+      success: true,
+      userId,
+      employeeName: existing.employee_name,
+      employeeCode: existing.employee_code,
+      lockedUntil: lockedUntilIso,
+      message: `${existing.employee_name} has been locked ${durationLabel} and signed out.`
+    };
+  }
+  /**
+   * Reset employee 4-digit PIN (Super Admin, Business Owner, or Admin).
+   * Strictly scoped to members of `businessId`.
+   */
+  async resetUserPin(userId, newPin, actor, businessId) {
+    await this.ensureSchemaReady();
+    const bizId = this.requireBusinessId(businessId);
+    if (!this.isAdminOrOwner(actor.role)) {
+      const err = new Error("Forbidden: Business Owner or Administrator privileges are required to reset PINs.");
+      err.status = 403;
+      throw err;
+    }
     const pin = (newPin || "").trim();
     if (!/^\d{4}$/.test(pin)) {
       throw new Error("PIN must be exactly 4 numeric digits");
@@ -5514,44 +7321,328 @@ var PalletTrackDbService = class _PalletTrackDbService {
     if (!existing) {
       throw new Error(`User not found: ${userId}`);
     }
-    const targetRole = this.normalizeRole(existing.role);
-    if (targetRole === "super_admin" && actor && actor.role !== "super_admin") {
-      throw new Error("Forbidden: Administrators cannot reset a Super Admin PIN.");
+    const targetGlobalRole = this.normalizeRole(existing.role);
+    if (targetGlobalRole === "super_admin" && actor.globalRole !== "super_admin") {
+      const err = new Error("Forbidden: Administrators cannot reset a Super Admin PIN.");
+      err.status = 403;
+      throw err;
+    }
+    if (targetGlobalRole !== "super_admin") {
+      const membership = await this.db.prepare("SELECT role FROM business_memberships WHERE business_id = ? AND user_id = ?").bind(bizId, userId).first();
+      if (!membership) {
+        const err = new Error("User not found in this business.");
+        err.status = 404;
+        throw err;
+      }
+      if (this.normalizeMemberRole(membership.role) === "business_owner" && actor.role !== "business_owner" && actor.globalRole !== "super_admin") {
+        const err = new Error("Forbidden: Only a Business Owner or Super Admin can reset a Business Owner PIN.");
+        err.status = 403;
+        throw err;
+      }
     }
     const { hash, salt } = await hashPin(pin);
     const now = (/* @__PURE__ */ new Date()).toISOString();
+    const mustChangePinFlag = pin === "0000" ? 1 : 0;
     await this.db.prepare(
       `UPDATE users
-         SET pin_hash = ?, pin_salt = ?, failed_login_attempts = 0, locked_until = NULL, updated_at = ?
+         SET pin_hash = ?, pin_salt = ?, must_change_pin = ?, failed_login_attempts = 0, locked_until = NULL, updated_at = ?
          WHERE id = ?`
-    ).bind(hash, salt, now, userId).run();
+    ).bind(hash, salt, mustChangePinFlag, now, userId).run();
     await this.db.prepare("DELETE FROM sessions WHERE user_id = ?").bind(userId).run();
     return { success: true, message: "PIN reset successfully." };
   }
   /**
-   * Delete an employee account safely while preserving historical scan records.
-   * Admin cannot delete a Super Admin. The last active Super Admin cannot be deleted.
+   * Remove an employee from `businessId` safely while preserving historical scan records.
+   * If the user belongs to another business, only their membership in `businessId` is removed.
    */
-  async deleteUser(userId, actor) {
+  async deleteUser(userId, actor, businessId) {
     await this.ensureSchemaReady();
+    const bizId = this.requireBusinessId(businessId);
+    if (!this.isAdminOrOwner(actor.role)) {
+      const err = new Error("Forbidden: Business Owner or Administrator privileges are required to remove employees.");
+      err.status = 403;
+      throw err;
+    }
     const existing = await this.db.prepare("SELECT * FROM users WHERE id = ?").bind(userId).first();
     if (!existing) {
       throw new Error(`User not found: ${userId}`);
     }
-    const targetRole = this.normalizeRole(existing.role);
-    if (targetRole === "super_admin" && actor && actor.role !== "super_admin") {
-      throw new Error("Forbidden: Administrators cannot remove a Super Admin account.");
-    }
-    if (targetRole === "super_admin") {
+    const targetGlobalRole = this.normalizeRole(existing.role);
+    if (targetGlobalRole === "super_admin") {
+      if (actor.globalRole !== "super_admin") {
+        const err = new Error("Forbidden: Administrators cannot remove a Super Admin account.");
+        err.status = 403;
+        throw err;
+      }
       const otherSuperAdmins = await this.db.prepare("SELECT COUNT(*) as count FROM users WHERE role = 'super_admin' AND active = 1 AND id != ?").bind(userId).first();
       if ((otherSuperAdmins?.count || 0) <= 0) {
         throw new Error("Cannot delete the primary active Super Admin account.");
       }
+      await this.db.prepare("DELETE FROM sessions WHERE user_id = ?").bind(userId).run();
+      await this.db.prepare("UPDATE scan_events SET user_id = NULL WHERE user_id = ?").bind(userId).run();
+      await this.db.prepare("DELETE FROM users WHERE id = ?").bind(userId).run();
+      return { success: true, message: "Super Admin deleted successfully while preserving scan audit history." };
     }
-    await this.db.prepare("DELETE FROM sessions WHERE user_id = ?").bind(userId).run();
-    await this.db.prepare("UPDATE scan_events SET user_id = NULL WHERE user_id = ?").bind(userId).run();
-    await this.db.prepare("DELETE FROM users WHERE id = ?").bind(userId).run();
-    return { success: true, message: "User deleted successfully while preserving scan audit history." };
+    const membership = await this.db.prepare("SELECT role FROM business_memberships WHERE business_id = ? AND user_id = ?").bind(bizId, userId).first();
+    if (!membership) {
+      const err = new Error("User not found in this business.");
+      err.status = 404;
+      throw err;
+    }
+    const memberRole = this.normalizeMemberRole(membership.role);
+    if (memberRole === "business_owner" && actor.role !== "business_owner" && actor.globalRole !== "super_admin") {
+      const err = new Error("Forbidden: Only a Business Owner or Super Admin can remove a Business Owner.");
+      err.status = 403;
+      throw err;
+    }
+    if (memberRole === "business_owner") {
+      const otherOwners = await this.db.prepare(
+        "SELECT COUNT(*) as count FROM business_memberships WHERE business_id = ? AND role = 'business_owner' AND active = 1 AND user_id != ?"
+      ).bind(bizId, userId).first();
+      if ((otherOwners?.count || 0) <= 0) {
+        throw new Error("Cannot remove the sole Business Owner of this business.");
+      }
+    }
+    await this.db.batch([
+      this.db.prepare("DELETE FROM business_memberships WHERE business_id = ? AND user_id = ?").bind(bizId, userId),
+      this.db.prepare("DELETE FROM sessions WHERE user_id = ? AND active_business_id = ?").bind(userId, bizId)
+    ]);
+    const remainingMemberships = await this.db.prepare("SELECT COUNT(*) as count FROM business_memberships WHERE user_id = ?").bind(userId).first();
+    if (Number(remainingMemberships?.count || 0) === 0) {
+      await this.db.prepare("DELETE FROM sessions WHERE user_id = ?").bind(userId).run();
+      await this.db.prepare("UPDATE scan_events SET user_id = NULL WHERE user_id = ?").bind(userId).run();
+      await this.db.prepare("DELETE FROM users WHERE id = ?").bind(userId).run();
+      return { success: true, message: "User removed successfully while preserving scan audit history." };
+    }
+    return {
+      success: true,
+      message: "Employee removed from this business. Their access to other businesses remains intact."
+    };
+  }
+  static {
+    // =========================================================================
+    // DASHBOARD SCANNING TIME ANALYTICS (TENANT-SCOPED)
+    // =========================================================================
+    this.scanningSessionsReadyDbs = /* @__PURE__ */ new WeakSet();
+  }
+  async ensureScanningSessionsTable() {
+    await this.ensureSchemaReady();
+    if (_PalletTrackDbService.scanningSessionsReadyDbs.has(this.db)) return;
+    await this.db.prepare(
+      `CREATE TABLE IF NOT EXISTS scanning_sessions (
+          id TEXT PRIMARY KEY,
+          business_id TEXT NOT NULL DEFAULT 'biz_default',
+          delivery_id TEXT,
+          delivery_ids_json TEXT,
+          group_id TEXT,
+          user_id TEXT,
+          employee_name TEXT,
+          started_at TEXT NOT NULL,
+          ended_at TEXT,
+          last_heartbeat_at TEXT NOT NULL,
+          active_duration_ms INTEGER NOT NULL DEFAULT 0,
+          intervals_json TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'completed',
+          client_clock_offset_ms INTEGER DEFAULT 0,
+          server_received_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )`
+    ).run();
+    await this.db.prepare(
+      "CREATE INDEX IF NOT EXISTS idx_scanning_sessions_business_updated ON scanning_sessions(business_id, updated_at DESC)"
+    ).run();
+    _PalletTrackDbService.scanningSessionsReadyDbs.add(this.db);
+  }
+  async listScanningSessions(businessId, limit = 1e3) {
+    await this.ensureScanningSessionsTable();
+    const bizId = this.requireBusinessId(businessId);
+    const safeLimit = Math.max(1, Math.min(2e3, Math.floor(limit) || 1e3));
+    const { results } = await this.db.prepare(
+      `SELECT id, business_id, delivery_id, delivery_ids_json, group_id, user_id, employee_name,
+                started_at, ended_at, last_heartbeat_at, active_duration_ms, intervals_json,
+                status, client_clock_offset_ms, server_received_at, updated_at
+         FROM scanning_sessions
+         WHERE business_id = ?
+         ORDER BY updated_at DESC
+         LIMIT ?`
+    ).bind(bizId, safeLimit).all();
+    return (results || []).map((row) => {
+      let intervals = [];
+      let deliveryIds = [];
+      try {
+        const parsed = JSON.parse(String(row.intervals_json || "[]"));
+        if (Array.isArray(parsed)) {
+          intervals = parsed.filter(
+            (iv) => iv && typeof iv.startMs === "number" && typeof iv.endMs === "number" && iv.endMs > iv.startMs
+          );
+        }
+      } catch {
+        intervals = [];
+      }
+      try {
+        const parsedIds = JSON.parse(String(row.delivery_ids_json || "[]"));
+        if (Array.isArray(parsedIds)) {
+          deliveryIds = parsedIds.filter((id) => typeof id === "string");
+        }
+      } catch {
+        deliveryIds = [];
+      }
+      const deliveryId = typeof row.delivery_id === "string" ? row.delivery_id : null;
+      if (deliveryId && !deliveryIds.includes(deliveryId)) {
+        deliveryIds.unshift(deliveryId);
+      }
+      const rawStatus = String(row.status || "completed");
+      const status = rawStatus === "active" || rawStatus === "paused" || rawStatus === "completed" || rawStatus === "interrupted" ? rawStatus : "completed";
+      return {
+        id: String(row.id),
+        businessId: String(row.business_id || bizId),
+        deliveryId,
+        deliveryIds,
+        groupId: typeof row.group_id === "string" ? row.group_id : null,
+        userId: typeof row.user_id === "string" ? row.user_id : null,
+        employeeName: typeof row.employee_name === "string" ? row.employee_name : null,
+        startedAt: String(row.started_at),
+        endedAt: typeof row.ended_at === "string" ? row.ended_at : null,
+        lastHeartbeatAt: String(row.last_heartbeat_at || row.updated_at || row.started_at),
+        activeDurationMs: Math.max(0, Number(row.active_duration_ms) || 0),
+        intervals,
+        status,
+        syncStatus: "synced",
+        clientClockOffsetMs: Number(row.client_clock_offset_ms) || 0,
+        serverReceivedAt: String(row.server_received_at || row.updated_at),
+        updatedAt: String(row.updated_at)
+      };
+    });
+  }
+  async syncScanningSessions(rawSessions, actor, businessId) {
+    await this.ensureScanningSessionsTable();
+    const bizId = this.requireBusinessId(businessId);
+    const serverTimestamp = (/* @__PURE__ */ new Date()).toISOString();
+    const syncedIds = [];
+    const batch = Array.isArray(rawSessions) ? rawSessions.slice(0, 100) : [];
+    const allowedStatuses = /* @__PURE__ */ new Set(["active", "paused", "completed", "interrupted"]);
+    for (const item of batch) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item;
+      const id = typeof rec.id === "string" ? rec.id.trim().slice(0, 120) : "";
+      if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) continue;
+      const rawIntervals = Array.isArray(rec.intervals) ? rec.intervals.slice(0, 500) : [];
+      const cleanedIntervals = [];
+      for (const iv of rawIntervals) {
+        if (!iv || typeof iv !== "object") continue;
+        const startMs = Math.floor(Number(iv.startMs));
+        const endMs = Math.floor(Number(iv.endMs));
+        if (Number.isFinite(startMs) && Number.isFinite(endMs) && startMs > 0 && endMs > startMs && endMs - startMs <= 24 * 60 * 60 * 1e3) {
+          cleanedIntervals.push({ startMs, endMs });
+        }
+      }
+      if (cleanedIntervals.length === 0) continue;
+      cleanedIntervals.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+      const mergedIntervals = [cleanedIntervals[0]];
+      for (let i = 1; i < cleanedIntervals.length; i++) {
+        const next = cleanedIntervals[i];
+        const prev = mergedIntervals[mergedIntervals.length - 1];
+        if (next.startMs <= prev.endMs) {
+          prev.endMs = Math.max(prev.endMs, next.endMs);
+        } else {
+          mergedIntervals.push(next);
+        }
+      }
+      const deliveryId = typeof rec.deliveryId === "string" && rec.deliveryId.trim() ? rec.deliveryId.trim().slice(0, 120) : null;
+      const deliveryIdsSet = /* @__PURE__ */ new Set();
+      if (deliveryId) deliveryIdsSet.add(deliveryId);
+      if (Array.isArray(rec.deliveryIds)) {
+        for (const dId of rec.deliveryIds.slice(0, 50)) {
+          if (typeof dId === "string" && dId.trim()) {
+            deliveryIdsSet.add(dId.trim().slice(0, 120));
+          }
+        }
+      }
+      const groupId = typeof rec.groupId === "string" && rec.groupId.trim() ? rec.groupId.trim().slice(0, 120) : null;
+      const startedAt = typeof rec.startedAt === "string" && Number.isFinite(Date.parse(rec.startedAt)) ? rec.startedAt : new Date(mergedIntervals[0].startMs).toISOString();
+      const endedAt = typeof rec.endedAt === "string" && Number.isFinite(Date.parse(rec.endedAt)) ? rec.endedAt : null;
+      const lastHeartbeatAt = typeof rec.lastHeartbeatAt === "string" && Number.isFinite(Date.parse(rec.lastHeartbeatAt)) ? rec.lastHeartbeatAt : serverTimestamp;
+      const updatedAt = typeof rec.updatedAt === "string" && Number.isFinite(Date.parse(rec.updatedAt)) ? rec.updatedAt : serverTimestamp;
+      const status = typeof rec.status === "string" && allowedStatuses.has(rec.status) ? rec.status : "completed";
+      const clientClockOffsetMs = Number.isFinite(Number(rec.clientClockOffsetMs)) ? Math.round(Number(rec.clientClockOffsetMs)) : 0;
+      const existing = await this.db.prepare("SELECT business_id, intervals_json, delivery_ids_json FROM scanning_sessions WHERE id = ?").bind(id).first();
+      if (existing && existing.business_id && existing.business_id !== bizId) {
+        continue;
+      }
+      let finalIntervals = mergedIntervals;
+      if (existing?.intervals_json) {
+        try {
+          const prevParsed = JSON.parse(existing.intervals_json);
+          if (Array.isArray(prevParsed) && prevParsed.length > 0) {
+            const combined = [...prevParsed, ...mergedIntervals].filter(
+              (iv) => iv && typeof iv.startMs === "number" && typeof iv.endMs === "number" && iv.endMs > iv.startMs
+            ).sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+            const union = [];
+            for (const iv of combined) {
+              if (union.length === 0 || iv.startMs > union[union.length - 1].endMs) {
+                union.push({ startMs: iv.startMs, endMs: iv.endMs });
+              } else {
+                union[union.length - 1].endMs = Math.max(union[union.length - 1].endMs, iv.endMs);
+              }
+            }
+            if (union.length > 0) {
+              finalIntervals = union;
+            }
+          }
+        } catch {
+        }
+      }
+      if (existing?.delivery_ids_json) {
+        try {
+          const prevIds = JSON.parse(existing.delivery_ids_json);
+          if (Array.isArray(prevIds)) {
+            for (const pid of prevIds) {
+              if (typeof pid === "string" && pid.trim()) deliveryIdsSet.add(pid.trim());
+            }
+          }
+        } catch {
+        }
+      }
+      const finalDurationMs = finalIntervals.reduce((acc, iv) => acc + (iv.endMs - iv.startMs), 0);
+      await this.db.prepare(
+        `INSERT INTO scanning_sessions (
+            id, business_id, delivery_id, delivery_ids_json, group_id, user_id, employee_name,
+            started_at, ended_at, last_heartbeat_at, active_duration_ms, intervals_json,
+            status, client_clock_offset_ms, server_received_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            delivery_id = COALESCE(excluded.delivery_id, scanning_sessions.delivery_id),
+            delivery_ids_json = excluded.delivery_ids_json,
+            group_id = COALESCE(excluded.group_id, scanning_sessions.group_id),
+            ended_at = COALESCE(excluded.ended_at, scanning_sessions.ended_at),
+            last_heartbeat_at = excluded.last_heartbeat_at,
+            active_duration_ms = excluded.active_duration_ms,
+            intervals_json = excluded.intervals_json,
+            status = excluded.status,
+            server_received_at = excluded.server_received_at,
+            updated_at = excluded.updated_at
+          WHERE scanning_sessions.business_id = excluded.business_id`
+      ).bind(
+        id,
+        bizId,
+        deliveryId,
+        JSON.stringify(Array.from(deliveryIdsSet)),
+        groupId,
+        actor.id,
+        actor.employeeName,
+        startedAt,
+        endedAt,
+        lastHeartbeatAt,
+        finalDurationMs,
+        JSON.stringify(finalIntervals),
+        status,
+        clientClockOffsetMs,
+        serverTimestamp,
+        updatedAt
+      ).run();
+      syncedIds.push(id);
+    }
+    return { syncedIds, serverTimestamp };
   }
 };
 
@@ -5562,6 +7653,7 @@ var STALE_CONNECTION_TIMEOUT_MS = 45e3;
 var PalletTrackRealtimeBroker = class {
   constructor(options) {
     this.clients = /* @__PURE__ */ new Map();
+    this.latestSeqByBusiness = /* @__PURE__ */ new Map();
     this.latestSeq = 0;
     this.heartbeatTimer = null;
     this.disableIntervalTimer = Boolean(options?.disableIntervalTimer);
@@ -5569,17 +7661,29 @@ var PalletTrackRealtimeBroker = class {
   setDurableObjectForwarder(fn) {
     this.durableObjectForwarder = fn;
   }
-  getConnectedClientCount() {
-    return this.clients.size;
+  getConnectedClientCount(businessId) {
+    if (!businessId) return this.clients.size;
+    let count = 0;
+    for (const c of this.clients.values()) {
+      if (c.businessId === businessId) count++;
+    }
+    return count;
   }
   isHeartbeatRunning() {
     return this.heartbeatTimer !== null;
   }
-  /**
-   * Lazily starts the periodic heartbeat timer inside an active request/connection context.
-   * Safe against duplicate timers and no-ops when no clients are connected or when Durable Object
-   * native alarms are managing the heartbeat schedule.
-   */
+  getBusinessSeq(businessId) {
+    return this.latestSeqByBusiness.get(businessId) || 0;
+  }
+  bumpBusinessSeq(businessId, seq) {
+    const prev = this.latestSeqByBusiness.get(businessId) || 0;
+    if (seq > prev) {
+      this.latestSeqByBusiness.set(businessId, seq);
+    }
+    if (seq > this.latestSeq) {
+      this.latestSeq = seq;
+    }
+  }
   startHeartbeat() {
     if (this.disableIntervalTimer) return;
     if (this.heartbeatTimer !== null) return;
@@ -5595,9 +7699,6 @@ var PalletTrackRealtimeBroker = class {
       this.heartbeatTimer = null;
     }
   }
-  /**
-   * Stops and clears the active heartbeat interval timer when no clients remain connected.
-   */
   stopHeartbeat() {
     if (this.heartbeatTimer !== null) {
       clearInterval(this.heartbeatTimer);
@@ -5611,17 +7712,23 @@ var PalletTrackRealtimeBroker = class {
     }
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
-    let changed = false;
-    const affectedDeliveries = /* @__PURE__ */ new Set();
+    const affectedByBiz = /* @__PURE__ */ new Map();
+    const markAffected = (businessId, deliveryId) => {
+      let set = affectedByBiz.get(businessId);
+      if (!set) {
+        set = /* @__PURE__ */ new Set();
+        affectedByBiz.set(businessId, set);
+      }
+      set.add(deliveryId);
+    };
     for (const [connId, client] of this.clients.entries()) {
       if (client.socket.readyState !== WS_OPEN || nowMs - client.lastPongMs > STALE_CONNECTION_TIMEOUT_MS) {
-        affectedDeliveries.add(client.activeDeliveryId);
+        markAffected(client.businessId, client.activeDeliveryId);
         try {
           client.socket.close(4e3, "Heartbeat timeout");
         } catch {
         }
         this.clients.delete(connId);
-        changed = true;
         continue;
       }
       try {
@@ -5629,33 +7736,37 @@ var PalletTrackRealtimeBroker = class {
           JSON.stringify({
             type: "ping",
             timestamp: nowIso,
-            latestSeq: this.latestSeq
+            latestSeq: this.getBusinessSeq(client.businessId)
           })
         );
       } catch {
-        affectedDeliveries.add(client.activeDeliveryId);
+        markAffected(client.businessId, client.activeDeliveryId);
         this.clients.delete(connId);
-        changed = true;
       }
     }
     if (this.clients.size === 0) {
       this.stopHeartbeat();
     }
-    if (changed) {
-      for (const delId of affectedDeliveries) {
-        this.broadcastPresenceUpdate(delId);
+    for (const [bizId, deliveries] of affectedByBiz.entries()) {
+      for (const delId of deliveries) {
+        this.broadcastPresenceUpdate(bizId, delId);
       }
-      this.broadcastPresenceUpdate(null);
+      this.broadcastPresenceUpdate(bizId, null);
     }
   }
   /**
-   * Register a newly authenticated WebSocket connection
+   * Register a newly authenticated WebSocket connection strictly scoped to `businessId`.
    */
-  registerClient(socket, user, sessionToken, initialDeliveryId, lastSeq, db) {
+  registerClient(socket, user, sessionToken, businessId, initialDeliveryId, lastSeq, db) {
+    const cleanBizId = (businessId || user.activeBusinessId || "").trim();
+    if (!cleanBizId) {
+      throw new Error("Cannot register realtime client without an active businessId.");
+    }
     const connectionId = `ws_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     const client = {
       connectionId,
+      businessId: cleanBizId,
       socket,
       user,
       sessionToken,
@@ -5667,35 +7778,39 @@ var PalletTrackRealtimeBroker = class {
     };
     this.clients.set(connectionId, client);
     this.startHeartbeat();
+    const bizSeq = this.getBusinessSeq(cleanBizId);
     this.safeSend(socket, {
       type: "connected",
       connectionId,
+      businessId: cleanBizId,
       user: {
         id: user.id,
         employeeName: user.employeeName,
         employeeCode: user.employeeCode,
         role: user.role
       },
-      latestSeq: this.latestSeq,
-      currentSequenceNumber: this.latestSeq,
-      presence: this.getPresenceSummary(initialDeliveryId || null),
+      latestSeq: bizSeq,
+      currentSequenceNumber: bizSeq,
+      presence: this.getPresenceSummary(cleanBizId, initialDeliveryId || null),
       timestamp: nowIso
     });
     if (db) {
       this.lastDb = db;
-      this.getLatestSequenceNumber(db).then(async (latestDbSeq) => {
+      this.getLatestSequenceNumber(db, cleanBizId).then(async (latestDbSeq) => {
         if (typeof lastSeq === "number" && lastSeq > 0 && latestDbSeq > lastSeq) {
           const missedEvents = await this.getEventsSince(
             db,
+            cleanBizId,
             lastSeq,
             initialDeliveryId || void 0
           );
           if (missedEvents.length > 0) {
             this.safeSend(socket, {
               type: "sync_catchup",
+              businessId: cleanBizId,
               sinceSeq: lastSeq,
               latestSeq: latestDbSeq,
-              presence: this.getPresenceSummary(initialDeliveryId || null),
+              presence: this.getPresenceSummary(cleanBizId, initialDeliveryId || null),
               events: missedEvents,
               timestamp: (/* @__PURE__ */ new Date()).toISOString()
             });
@@ -5710,15 +7825,12 @@ var PalletTrackRealtimeBroker = class {
       }).catch(() => {
       });
     }
-    this.broadcastPresenceUpdate(initialDeliveryId || null);
+    this.broadcastPresenceUpdate(cleanBizId, initialDeliveryId || null);
     if (initialDeliveryId) {
-      this.broadcastPresenceUpdate(null);
+      this.broadcastPresenceUpdate(cleanBizId, null);
     }
     return connectionId;
   }
-  /**
-   * Remove a disconnected client and broadcast updated worker presence
-   */
   unregisterClient(connectionId) {
     const existing = this.clients.get(connectionId);
     if (!existing) {
@@ -5728,23 +7840,29 @@ var PalletTrackRealtimeBroker = class {
       return;
     }
     const prevDeliveryId = existing.activeDeliveryId;
+    const bizId = existing.businessId;
     this.clients.delete(connectionId);
     if (this.clients.size === 0) {
       this.stopHeartbeat();
     }
-    this.broadcastPresenceUpdate(prevDeliveryId);
+    this.broadcastPresenceUpdate(bizId, prevDeliveryId);
     if (prevDeliveryId !== null) {
-      this.broadcastPresenceUpdate(null);
+      this.broadcastPresenceUpdate(bizId, null);
     }
   }
   /**
-   * Immediately disconnect all active WebSockets for a deactivated or logged-out user
+   * Immediately disconnect active WebSockets for a deactivated or removed user (optionally scoped to one business).
    */
-  disconnectUser(userId, reason = "Session ended or account deactivated") {
-    const affectedDeliveries = /* @__PURE__ */ new Set();
+  disconnectUser(userId, reason = "Session ended or account deactivated", businessId) {
+    const affectedByBiz = /* @__PURE__ */ new Map();
     for (const [connId, client] of this.clients.entries()) {
-      if (client.user.id === userId) {
-        affectedDeliveries.add(client.activeDeliveryId);
+      if (client.user.id === userId && (!businessId || client.businessId === businessId)) {
+        let set = affectedByBiz.get(client.businessId);
+        if (!set) {
+          set = /* @__PURE__ */ new Set();
+          affectedByBiz.set(client.businessId, set);
+        }
+        set.add(client.activeDeliveryId);
         this.safeSend(client.socket, {
           type: "auth_revoked",
           reason,
@@ -5760,24 +7878,26 @@ var PalletTrackRealtimeBroker = class {
     if (this.clients.size === 0) {
       this.stopHeartbeat();
     }
-    for (const delId of affectedDeliveries) {
-      this.broadcastPresenceUpdate(delId);
-    }
-    if (affectedDeliveries.size > 0) {
-      this.broadcastPresenceUpdate(null);
+    for (const [bizId, deliveries] of affectedByBiz.entries()) {
+      for (const delId of deliveries) {
+        this.broadcastPresenceUpdate(bizId, delId);
+      }
+      this.broadcastPresenceUpdate(bizId, null);
     }
   }
-  /**
-   * Disconnect a specific session token on logout
-   */
-  disconnectSessionToken(sessionToken) {
+  disconnectSessionToken(sessionToken, reason = "Logged out") {
     if (!sessionToken) return;
-    const affectedDeliveries = /* @__PURE__ */ new Set();
+    const affectedByBiz = /* @__PURE__ */ new Map();
     for (const [connId, client] of this.clients.entries()) {
       if (client.sessionToken === sessionToken) {
-        affectedDeliveries.add(client.activeDeliveryId);
+        let set = affectedByBiz.get(client.businessId);
+        if (!set) {
+          set = /* @__PURE__ */ new Set();
+          affectedByBiz.set(client.businessId, set);
+        }
+        set.add(client.activeDeliveryId);
         try {
-          client.socket.close(4001, "Logged out");
+          client.socket.close(4001, reason);
         } catch {
         }
         this.clients.delete(connId);
@@ -5786,16 +7906,13 @@ var PalletTrackRealtimeBroker = class {
     if (this.clients.size === 0) {
       this.stopHeartbeat();
     }
-    for (const delId of affectedDeliveries) {
-      this.broadcastPresenceUpdate(delId);
-    }
-    if (affectedDeliveries.size > 0) {
-      this.broadcastPresenceUpdate(null);
+    for (const [bizId, deliveries] of affectedByBiz.entries()) {
+      for (const delId of deliveries) {
+        this.broadcastPresenceUpdate(bizId, delId);
+      }
+      this.broadcastPresenceUpdate(bizId, null);
     }
   }
-  /**
-   * Handle incoming WebSocket message from a connected client
-   */
   async handleClientMessage(connectionId, rawMessage, db) {
     const client = this.clients.get(connectionId);
     if (!client) return;
@@ -5809,9 +7926,10 @@ var PalletTrackRealtimeBroker = class {
       return;
     }
     if (!msg || typeof msg.type !== "string") return;
+    const bizId = client.businessId;
     switch (msg.type) {
       case "ping": {
-        const latestSeq = db ? await this.getLatestSequenceNumber(db) : this.latestSeq;
+        const latestSeq = db ? await this.getLatestSequenceNumber(db, bizId) : this.getBusinessSeq(bizId);
         this.safeSend(client.socket, {
           type: "pong",
           timestamp: (/* @__PURE__ */ new Date()).toISOString(),
@@ -5829,12 +7947,12 @@ var PalletTrackRealtimeBroker = class {
         client.activeDeliveryId = nextDeliveryId;
         client.status = nextStatus;
         if (prevDeliveryId !== nextDeliveryId) {
-          if (prevDeliveryId) this.broadcastPresenceUpdate(prevDeliveryId);
-          if (nextDeliveryId) this.broadcastPresenceUpdate(nextDeliveryId);
+          if (prevDeliveryId) this.broadcastPresenceUpdate(bizId, prevDeliveryId);
+          if (nextDeliveryId) this.broadcastPresenceUpdate(bizId, nextDeliveryId);
         } else if (nextDeliveryId) {
-          this.broadcastPresenceUpdate(nextDeliveryId);
+          this.broadcastPresenceUpdate(bizId, nextDeliveryId);
         }
-        this.broadcastPresenceUpdate(null);
+        this.broadcastPresenceUpdate(bizId, null);
         break;
       }
       case "leave_delivery": {
@@ -5842,9 +7960,9 @@ var PalletTrackRealtimeBroker = class {
         client.activeDeliveryId = null;
         client.status = "dashboard";
         if (prevDeliveryId) {
-          this.broadcastPresenceUpdate(prevDeliveryId);
+          this.broadcastPresenceUpdate(bizId, prevDeliveryId);
         }
-        this.broadcastPresenceUpdate(null);
+        this.broadcastPresenceUpdate(bizId, null);
         break;
       }
       case "worker_status": {
@@ -5856,9 +7974,9 @@ var PalletTrackRealtimeBroker = class {
         }
         if (statusChanged || msg.lastScanSummary) {
           if (client.activeDeliveryId) {
-            this.broadcastPresenceUpdate(client.activeDeliveryId);
+            this.broadcastPresenceUpdate(bizId, client.activeDeliveryId);
           }
-          this.broadcastPresenceUpdate(null);
+          this.broadcastPresenceUpdate(bizId, null);
         }
         break;
       }
@@ -5870,8 +7988,9 @@ var PalletTrackRealtimeBroker = class {
         }
         const activityEvent = {
           id: `rt_act_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          businessId: bizId,
           type: "worker:scanning_activity",
-          sequenceNumber: this.latestSeq,
+          sequenceNumber: this.getBusinessSeq(bizId),
           deliveryId: client.activeDeliveryId,
           partId: typeof msg.partId === "string" ? msg.partId : void 0,
           userId: client.user.id,
@@ -5885,11 +8004,11 @@ var PalletTrackRealtimeBroker = class {
             summary: msg.summary || `${client.user.employeeName} is scanning`
           }
         };
-        this.broadcastToDeliveryRoom(client.activeDeliveryId, {
+        this.broadcastToDeliveryRoom(bizId, client.activeDeliveryId, {
           type: "event",
           event: activityEvent
         });
-        this.broadcastPresenceUpdate(client.activeDeliveryId);
+        this.broadcastPresenceUpdate(bizId, client.activeDeliveryId);
         break;
       }
       case "sync_request": {
@@ -5897,14 +8016,15 @@ var PalletTrackRealtimeBroker = class {
         this.lastDb = db;
         const sinceSeq = Math.max(0, Number(msg.sinceSeq) || 0);
         const deliveryId = typeof msg.deliveryId === "string" && msg.deliveryId.trim() ? msg.deliveryId.trim() : void 0;
-        const missedEvents = await this.getEventsSince(db, sinceSeq, deliveryId);
-        const latestSeq = await this.getLatestSequenceNumber(db);
+        const missedEvents = await this.getEventsSince(db, bizId, sinceSeq, deliveryId);
+        const latestSeq = await this.getLatestSequenceNumber(db, bizId);
         this.safeSend(client.socket, {
           type: "sync_response",
+          businessId: bizId,
           sinceSeq,
           latestSeq,
           events: missedEvents,
-          presence: this.getPresenceSummary(client.activeDeliveryId),
+          presence: this.getPresenceSummary(bizId, client.activeDeliveryId),
           timestamp: (/* @__PURE__ */ new Date()).toISOString()
         });
         break;
@@ -5912,14 +8032,16 @@ var PalletTrackRealtimeBroker = class {
     }
   }
   /**
-   * Build live worker presence summary for a specific delivery room and globally
+   * Build live worker presence summary strictly scoped to `businessId`.
    */
-  getPresenceSummary(deliveryId = null) {
+  getPresenceSummary(businessId, deliveryId = null) {
     const allDevices = [];
     for (const client of this.clients.values()) {
+      if (client.businessId !== businessId) continue;
       if (client.socket.readyState !== WS_OPEN) continue;
       allDevices.push({
         connectionId: client.connectionId,
+        businessId: client.businessId,
         userId: client.user.id,
         employeeName: client.user.employeeName,
         employeeCode: client.user.employeeCode,
@@ -5946,6 +8068,7 @@ var PalletTrackRealtimeBroker = class {
     const roomDevices = deliveryId ? allDevices.filter((d) => d.activeDeliveryId === deliveryId) : allDevices;
     const roomUniqueWorkers = dedupByUser(roomDevices);
     return {
+      businessId,
       deliveryId,
       connectedWorkersCount: allUniqueWorkers.length,
       deliveryWorkersCount: roomUniqueWorkers.length,
@@ -5957,20 +8080,22 @@ var PalletTrackRealtimeBroker = class {
     };
   }
   /**
-   * Broadcast presence update to clients in a delivery room (or globally if deliveryId is null)
+   * Broadcast presence update strictly to clients belonging to `businessId`.
    */
-  broadcastPresenceUpdate(deliveryId = null) {
+  broadcastPresenceUpdate(businessId, deliveryId = null) {
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     for (const client of this.clients.values()) {
+      if (client.businessId !== businessId) continue;
       if (client.socket.readyState !== WS_OPEN) continue;
       if (deliveryId !== null && client.activeDeliveryId !== deliveryId) {
         continue;
       }
-      const summary = this.getPresenceSummary(client.activeDeliveryId);
+      const summary = this.getPresenceSummary(businessId, client.activeDeliveryId);
       const event = {
         id: `rt_pres_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        businessId,
         type: "presence:updated",
-        sequenceNumber: this.latestSeq,
+        sequenceNumber: this.getBusinessSeq(businessId),
         deliveryId: client.activeDeliveryId || void 0,
         timestamp: nowIso,
         payload: summary
@@ -5982,11 +8107,14 @@ var PalletTrackRealtimeBroker = class {
     }
   }
   /**
-   * Persist an authoritative state-change event to D1 `realtime_events`, assign a monotonic
-   * sequenceNumber, update the scanning worker's live activity summary, and broadcast to
-   * all connected clients immediately.
+   * Persist an authoritative business-scoped event to `realtime_events` and broadcast
+   * strictly to connected clients in the same `businessId`.
    */
   async publishEvent(db, input) {
+    const bizId = (input.businessId || "").trim();
+    if (!bizId) {
+      throw new Error("businessId is required to publish a realtime event.");
+    }
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     const eventId = `rt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const payloadJson = JSON.stringify(input.payload || {});
@@ -5994,11 +8122,12 @@ var PalletTrackRealtimeBroker = class {
     try {
       const insertRes = await db.prepare(
         `INSERT INTO realtime_events (
-            id, event_type, delivery_id, part_id, user_id, employee_name, employee_role,
+            id, business_id, event_type, delivery_id, part_id, user_id, employee_name, employee_role,
             delivery_version, payload, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).bind(
         eventId,
+        bizId,
         input.type,
         input.deliveryId || null,
         input.partId || null,
@@ -6013,21 +8142,19 @@ var PalletTrackRealtimeBroker = class {
       if (Number.isFinite(lastRowId) && lastRowId > 0) {
         seq = lastRowId;
       } else {
-        const row = await db.prepare("SELECT seq FROM realtime_events WHERE id = ?").bind(eventId).first();
+        const row = await db.prepare("SELECT seq FROM realtime_events WHERE id = ? AND business_id = ?").bind(eventId, bizId).first();
         if (row?.seq) {
           seq = Number(row.seq);
         }
       }
-      if (seq > this.latestSeq) {
-        this.latestSeq = seq;
-      }
+      this.bumpBusinessSeq(bizId, seq);
       if (seq % 200 === 0 && seq > 2e3) {
         db.prepare("DELETE FROM realtime_events WHERE seq < ?").bind(seq - 2e3).run().catch(() => {
         });
       }
     } catch (err) {
       console.warn("Realtime event persistence fallback notice:", err);
-      this.latestSeq = seq;
+      this.bumpBusinessSeq(bizId, seq);
     }
     if (input.userId && input.deliveryId) {
       let summaryText;
@@ -6045,7 +8172,7 @@ var PalletTrackRealtimeBroker = class {
       }
       if (summaryText) {
         for (const client of this.clients.values()) {
-          if (client.user.id === input.userId) {
+          if (client.businessId === bizId && client.user.id === input.userId) {
             client.lastScanSummary = summaryText;
             client.lastActivityAt = nowIso;
           }
@@ -6054,6 +8181,7 @@ var PalletTrackRealtimeBroker = class {
     }
     const event = {
       id: eventId,
+      businessId: bizId,
       type: input.type,
       sequenceNumber: seq,
       deliveryId: input.deliveryId,
@@ -6073,18 +8201,19 @@ var PalletTrackRealtimeBroker = class {
     return event;
   }
   /**
-   * Broadcast a RealtimeEvent to all connected authenticated WebSocket clients.
+   * Broadcast a RealtimeEvent strictly to connected clients belonging to `event.businessId`.
    */
   broadcastEvent(event) {
-    if (event.sequenceNumber > this.latestSeq) {
-      this.latestSeq = event.sequenceNumber;
-    }
+    const bizId = (event.businessId || "").trim();
+    if (!bizId) return;
+    this.bumpBusinessSeq(bizId, event.sequenceNumber);
     const packet = JSON.stringify({
       type: "event",
       event
     });
     const isRoomScopedOnly = event.type === "worker:scanning_activity" || event.type === "part:duplicate_rejected";
     for (const [connId, client] of this.clients.entries()) {
+      if (client.businessId !== bizId) continue;
       if (client.socket.readyState !== WS_OPEN) {
         this.clients.delete(connId);
         continue;
@@ -6104,9 +8233,10 @@ var PalletTrackRealtimeBroker = class {
       this.stopHeartbeat();
     }
   }
-  broadcastToDeliveryRoom(deliveryId, message) {
+  broadcastToDeliveryRoom(businessId, deliveryId, message) {
     const packet = JSON.stringify(message);
     for (const [connId, client] of this.clients.entries()) {
+      if (client.businessId !== businessId) continue;
       if (client.socket.readyState !== WS_OPEN) {
         this.clients.delete(connId);
         continue;
@@ -6131,25 +8261,28 @@ var PalletTrackRealtimeBroker = class {
     }
   }
   /**
-   * Query missed events since `sinceSeq` from D1 `realtime_events`
+   * Query missed events since `sinceSeq` from D1 `realtime_events`, strictly filtered by `businessId`.
    */
-  async getEventsSince(db, sinceSeq, deliveryId) {
+  async getEventsSince(db, businessId, sinceSeq, deliveryId) {
+    const bizId = (businessId || "").trim();
+    if (!bizId) return [];
     try {
       let rowsRes;
       if (deliveryId) {
         rowsRes = await db.prepare(
           `SELECT * FROM realtime_events
-             WHERE seq > ? AND (delivery_id = ? OR delivery_id IS NULL OR event_type LIKE 'delivery:%' OR event_type LIKE 'deliveries:%' OR event_type LIKE 'group:%')
+             WHERE business_id = ? AND seq > ?
+               AND (delivery_id = ? OR delivery_id IS NULL OR event_type LIKE 'delivery:%' OR event_type LIKE 'deliveries:%' OR event_type LIKE 'group:%')
              ORDER BY seq ASC
              LIMIT 300`
-        ).bind(sinceSeq, deliveryId).all();
+        ).bind(bizId, sinceSeq, deliveryId).all();
       } else {
         rowsRes = await db.prepare(
           `SELECT * FROM realtime_events
-             WHERE seq > ?
+             WHERE business_id = ? AND seq > ?
              ORDER BY seq ASC
              LIMIT 300`
-        ).bind(sinceSeq).all();
+        ).bind(bizId, sinceSeq).all();
       }
       const events = [];
       for (const row of rowsRes.results || []) {
@@ -6159,11 +8292,10 @@ var PalletTrackRealtimeBroker = class {
         } catch {
           parsedPayload = {};
         }
-        if (row.seq > this.latestSeq) {
-          this.latestSeq = row.seq;
-        }
+        this.bumpBusinessSeq(bizId, Number(row.seq));
         events.push({
           id: row.id,
+          businessId: row.business_id || bizId,
           type: row.event_type,
           sequenceNumber: Number(row.seq),
           deliveryId: row.delivery_id || void 0,
@@ -6181,39 +8313,41 @@ var PalletTrackRealtimeBroker = class {
       return [];
     }
   }
-  /**
-   * Synchronises this isolate's sequence number with D1 and broadcasts any new events
-   * written by other Cloudflare Worker isolates since `this.latestSeq` to connected clients.
-   */
-  async syncFromDatabase(db) {
+  async syncFromDatabase(db, businessId) {
     const activeDb = db || this.lastDb;
     if (!activeDb) return [];
     this.lastDb = activeDb;
-    const prevSeq = this.latestSeq;
-    const dbMax = await this.getLatestSequenceNumber(activeDb);
-    if (dbMax > prevSeq) {
-      const missed = await this.getEventsSince(activeDb, prevSeq);
-      for (const ev of missed) {
-        this.broadcastEvent(ev);
+    const targetBusinesses = businessId ? [businessId] : Array.from(new Set(Array.from(this.clients.values()).map((c) => c.businessId)));
+    const allMissed = [];
+    for (const bizId of targetBusinesses) {
+      const prevSeq = this.getBusinessSeq(bizId);
+      const dbMax = await this.getLatestSequenceNumber(activeDb, bizId);
+      if (dbMax > prevSeq) {
+        const missed = await this.getEventsSince(activeDb, bizId, prevSeq);
+        for (const ev of missed) {
+          this.broadcastEvent(ev);
+        }
+        allMissed.push(...missed);
       }
-      return missed;
     }
-    return [];
+    return allMissed;
   }
-  /**
-   * Get the latest sequence number from memory or D1
-   */
-  async getLatestSequenceNumber(db) {
+  async getLatestSequenceNumber(db, businessId) {
     this.lastDb = db;
+    const bizId = (businessId || "").trim();
     try {
-      const row = await db.prepare("SELECT MAX(seq) as max_seq FROM realtime_events").first();
+      const row = bizId ? await db.prepare("SELECT MAX(seq) as max_seq FROM realtime_events WHERE business_id = ?").bind(bizId).first() : await db.prepare("SELECT MAX(seq) as max_seq FROM realtime_events").first();
       const dbMax = Number(row?.max_seq || 0);
+      if (bizId) {
+        this.bumpBusinessSeq(bizId, dbMax);
+        return this.getBusinessSeq(bizId);
+      }
       if (dbMax > this.latestSeq) {
         this.latestSeq = dbMax;
       }
     } catch {
     }
-    return this.latestSeq;
+    return bizId ? this.getBusinessSeq(bizId) : this.latestSeq;
   }
 };
 var _realtimeBrokerInstance = null;
@@ -6245,8 +8379,7 @@ var realtimeBroker = new Proxy(
 var CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, Cookie",
-  "Access-Control-Allow-Credentials": "true"
+  "Access-Control-Allow-Headers": "Content-Type, Authorization"
 };
 function jsonResponse(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
@@ -6306,14 +8439,26 @@ function buildClearCookieHeader() {
   return `pallettrack_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax`;
 }
 function isAdminRole(role) {
-  return role === "super_admin" || role === "admin";
+  const r = (role || "").trim().toLowerCase();
+  return r === "super_admin" || r === "business_owner" || r === "admin";
 }
 function isSupervisorOrAdminRole(role) {
   const r = (role || "").trim().toLowerCase();
-  return r === "super_admin" || r === "admin" || r === "supervisor";
+  return r === "super_admin" || r === "business_owner" || r === "admin" || r === "supervisor";
 }
 function isEmployeeRole(role) {
-  return role === "employee" || role === "operator";
+  const r = (role || "").trim().toLowerCase();
+  return r === "employee" || r === "operator";
+}
+function resolveErrorStatus(err, fallback = 400) {
+  if (typeof err?.status === "number") {
+    const code = err?.code || (err.status === 403 ? "FORBIDDEN" : err.status === 404 ? "NOT_FOUND" : err.status === 409 ? "CONFLICT" : "BAD_REQUEST");
+    return { status: err.status, code };
+  }
+  const msg = String(err?.message || "");
+  if (msg.startsWith("Forbidden:")) return { status: 403, code: "FORBIDDEN" };
+  if (msg.toLowerCase().includes("not found")) return { status: 404, code: "NOT_FOUND" };
+  return { status: fallback, code: err?.code || "BAD_REQUEST" };
 }
 async function handlePalletTrackApiRequest(request, db, env) {
   const url = new URL(request.url);
@@ -6328,10 +8473,12 @@ async function handlePalletTrackApiRequest(request, db, env) {
   if (!path3.startsWith("/api/")) {
     return null;
   }
-  const service = new PalletTrackDbService(db);
+  const defaultSuperAdminPin = env && typeof env === "object" && "SUPER_ADMIN_PIN" in env ? String(env.SUPER_ADMIN_PIN ?? "").trim() : typeof process !== "undefined" && process.env?.SUPER_ADMIN_PIN ? String(process.env.SUPER_ADMIN_PIN).trim() : "";
+  const service = new PalletTrackDbService(db, { defaultSuperAdminPin });
   const userAgent = request.headers.get("user-agent") || void 0;
   const ipAddress = request.headers.get("cf-connecting-ip") || request.headers.get("x-forwarded-for") || void 0;
   const expectedSetupSecret = env && typeof env === "object" && "INITIAL_SETUP_SECRET" in env ? String(env.INITIAL_SETUP_SECRET ?? "").trim() : typeof process !== "undefined" && process.env?.INITIAL_SETUP_SECRET ? String(process.env.INITIAL_SETUP_SECRET).trim() : "";
+  const configuredBusinessId = env && typeof env === "object" && "BUSINESS_ID" in env ? String(env.BUSINESS_ID ?? "").trim() : typeof process !== "undefined" && process.env?.BUSINESS_ID ? String(process.env.BUSINESS_ID).trim() : "";
   try {
     await service.ensureSchemaReady();
     if (path3 === "/api/health") {
@@ -6352,6 +8499,7 @@ async function handlePalletTrackApiRequest(request, db, env) {
           hasAdmin: prov.hasAdmin,
           adminCount: prov.adminCount,
           totalUsers: prov.totalUsers,
+          multiBusiness: true,
           timestamp: (/* @__PURE__ */ new Date()).toISOString()
         });
       } catch (err) {
@@ -6371,6 +8519,86 @@ async function handlePalletTrackApiRequest(request, db, env) {
     if (path3 === "/api/auth/provision-status" && method === "GET") {
       const status = await service.getProvisionStatus();
       return jsonResponse(status);
+    }
+    if (path3 === "/api/auth/login-directory" && method === "GET") {
+      const requestedBizId = (url.searchParams.get("businessId") || url.searchParams.get("business") || "").trim();
+      const targetBizId = requestedBizId || configuredBusinessId || null;
+      const directory = await service.listLoginDirectory(targetBizId);
+      return jsonResponse(
+        {
+          users: directory.users,
+          businessId: directory.businessId,
+          businessName: directory.businessName
+        },
+        200,
+        { "Cache-Control": "no-store" }
+      );
+    }
+    if (path3 === "/api/businesses/register" && method === "POST") {
+      const body = await request.json().catch(() => ({}));
+      try {
+        const result = await service.registerBusiness({
+          businessName: body.businessName,
+          industry: body.industry,
+          abn: body.abn,
+          contactEmail: body.contactEmail,
+          contactPhone: body.contactPhone,
+          address: body.address,
+          siteName: body.siteName,
+          siteCode: body.siteCode,
+          ownerName: body.ownerName,
+          ownerCode: body.ownerCode ?? body.ownerEmployeeCode,
+          ownerPin: body.ownerPin,
+          userAgent,
+          ipAddress
+        });
+        return jsonResponse(
+          {
+            success: true,
+            business: result.business,
+            user: result.user,
+            token: result.token,
+            expiresAt: result.expiresAt,
+            requiresBusinessSelection: false,
+            message: `Business "${result.business.name}" created successfully.`
+          },
+          201,
+          { "Set-Cookie": buildSetCookieHeader(result.token) }
+        );
+      } catch (err) {
+        const { status, code } = resolveErrorStatus(err, 400);
+        return errorResponse(err?.message || "Failed to register business", status, code);
+      }
+    }
+    if (path3 === "/api/businesses/invites/accept" && method === "POST") {
+      const body = await request.json().catch(() => ({}));
+      try {
+        const result = await service.acceptBusinessInvite({
+          inviteCode: body.inviteCode,
+          employeeName: body.employeeName,
+          employeeCode: body.employeeCode,
+          pin: body.pin,
+          existingAccount: Boolean(body.existingAccount) || body.mode === "existing",
+          userAgent,
+          ipAddress
+        });
+        return jsonResponse(
+          {
+            success: true,
+            user: result.user,
+            token: result.token,
+            expiresAt: result.expiresAt,
+            activeBusiness: result.activeBusiness,
+            requiresBusinessSelection: false,
+            message: "Invite accepted successfully."
+          },
+          201,
+          { "Set-Cookie": buildSetCookieHeader(result.token) }
+        );
+      } catch (err) {
+        const { status, code } = resolveErrorStatus(err, 400);
+        return errorResponse(err?.message || "Failed to accept business invite", status, code);
+      }
     }
     if (path3 === "/api/auth/setup-admin" && method === "POST") {
       const body = await request.json().catch(() => ({}));
@@ -6397,6 +8625,7 @@ async function handlePalletTrackApiRequest(request, db, env) {
             user: result.user,
             token: result.token,
             expiresAt: result.expiresAt,
+            requiresBusinessSelection: result.requiresBusinessSelection,
             message: "Initial Super Admin provisioned successfully."
           },
           201,
@@ -6413,26 +8642,35 @@ async function handlePalletTrackApiRequest(request, db, env) {
     }
     if (path3 === "/api/auth/login" && method === "POST") {
       const body = await request.json().catch(() => ({}));
-      const { employeeCode, pin } = body;
+      const { employeeCode, pin, businessId } = body;
       if (!employeeCode || !pin) {
-        return errorResponse("Invalid employee identifier or PIN", 401, "INVALID_CREDENTIALS");
+        return errorResponse("Invalid Employee ID or passcode", 401, "INVALID_CREDENTIALS");
       }
       try {
-        const result = await service.loginWithPin(employeeCode, pin, userAgent, ipAddress);
+        const result = await service.loginWithPin(
+          employeeCode,
+          pin,
+          userAgent,
+          ipAddress,
+          (typeof businessId === "string" ? businessId.trim() : "") || configuredBusinessId || null
+        );
         return jsonResponse(
           {
             success: true,
             user: result.user,
             token: result.token,
-            expiresAt: result.expiresAt
+            expiresAt: result.expiresAt,
+            activeBusiness: result.activeBusiness,
+            businesses: result.businesses,
+            requiresBusinessSelection: result.requiresBusinessSelection
           },
           200,
           { "Set-Cookie": buildSetCookieHeader(result.token) }
         );
       } catch (err) {
-        const msg = err?.message || "Invalid employee identifier or PIN";
+        const msg = err?.message || "Invalid Employee ID or passcode";
         const isLockout = msg.includes("locked");
-        const isDeactivated = msg.includes("deactivated");
+        const isDeactivated = msg.includes("deactivated") || msg.includes("not currently assigned");
         return errorResponse(
           msg,
           isLockout ? 429 : isDeactivated ? 403 : 401,
@@ -6468,18 +8706,11 @@ async function handlePalletTrackApiRequest(request, db, env) {
       }
       return jsonResponse({
         authenticated: true,
-        user
+        user,
+        requiresBusinessSelection: !user.activeBusinessId && (user.globalRole === "super_admin" || user.businesses.length > 0)
       });
     }
     async function authenticateSession() {
-      const prov = await service.getProvisionStatus();
-      if (!prov.hasAdmin) {
-        return errorResponse(
-          "Initial Super Admin setup required before using PartTrack.",
-          428,
-          "SETUP_REQUIRED"
-        );
-      }
       const token = extractToken(request);
       if (!token) {
         return errorResponse(
@@ -6497,41 +8728,207 @@ async function handlePalletTrackApiRequest(request, db, env) {
           { "Set-Cookie": buildClearCookieHeader() }
         );
       }
-      return user;
+      return { user, token };
     }
-    if (path3.startsWith("/api/users")) {
-      const authResult = await authenticateSession();
-      if (authResult instanceof Response) return authResult;
-      const currentUser = authResult;
-      if (!isAdminRole(currentUser.role)) {
+    async function authenticateBusinessSession() {
+      const auth = await authenticateSession();
+      if (auth instanceof Response) return auth;
+      if (!auth.user.activeBusinessId) {
         return errorResponse(
-          "Forbidden: Administrator privileges required to manage accounts.",
-          403,
-          "FORBIDDEN"
+          "Please select an active business workspace before continuing.",
+          409,
+          "BUSINESS_SELECTION_REQUIRED"
         );
       }
+      return {
+        user: auth.user,
+        token: auth.token,
+        businessId: auth.user.activeBusinessId
+      };
+    }
+    if (path3 === "/api/auth/change-pin" && method === "POST") {
+      const auth = await authenticateSession();
+      if (auth instanceof Response) return auth;
+      const body = await request.json().catch(() => ({}));
+      try {
+        const result = await service.changeOwnPin(
+          auth.user,
+          {
+            currentPin: typeof body.currentPin === "string" ? body.currentPin : void 0,
+            newPin: typeof body.newPin === "string" ? body.newPin : "",
+            isFirstLoginSetup: Boolean(body.isFirstLoginSetup)
+          },
+          auth.token
+        );
+        return jsonResponse(result, 200);
+      } catch (err) {
+        const { status, code } = resolveErrorStatus(err, 400);
+        return errorResponse(err?.message || "Failed to update passcode", status, code);
+      }
+    }
+    if (path3 === "/api/auth/switch-business" && method === "POST") {
+      const auth = await authenticateSession();
+      if (auth instanceof Response) return auth;
+      const body = await request.json().catch(() => ({}));
+      const targetBizId = String(body?.businessId || "").trim();
+      if (!targetBizId) {
+        return errorResponse("businessId is required.", 400, "MISSING_BUSINESS_ID");
+      }
+      try {
+        const updatedUser = await service.switchBusiness(auth.token, auth.user, targetBizId);
+        realtimeBroker.disconnectSessionToken(auth.token, "Switched business workspace");
+        return jsonResponse({
+          success: true,
+          user: updatedUser,
+          activeBusinessId: updatedUser.activeBusinessId,
+          activeBusinessName: updatedUser.activeBusinessName,
+          businesses: updatedUser.businesses
+        });
+      } catch (err) {
+        const { status, code } = resolveErrorStatus(err, 403);
+        return errorResponse(err?.message || "Unable to switch business", status, code);
+      }
+    }
+    if (path3 === "/api/businesses" && method === "GET") {
+      const auth = await authenticateSession();
+      if (auth instanceof Response) return auth;
+      return jsonResponse({
+        businesses: auth.user.businesses,
+        activeBusinessId: auth.user.activeBusinessId,
+        activeBusinessName: auth.user.activeBusinessName
+      });
+    }
+    if (path3.startsWith("/api/businesses/current")) {
+      const auth = await authenticateBusinessSession();
+      if (auth instanceof Response) return auth;
+      const { user: currentUser, businessId } = auth;
+      if ((path3 === "/api/businesses/current" || path3 === "/api/businesses/current/") && method === "GET") {
+        const profile = await service.getBusinessProfile(businessId);
+        return jsonResponse(profile);
+      }
+      if ((path3 === "/api/businesses/current" || path3 === "/api/businesses/current/") && (method === "PATCH" || method === "PUT")) {
+        if (!isAdminRole(currentUser.role)) {
+          return errorResponse(
+            "Forbidden: Business Owner or Administrator privileges are required to update business settings.",
+            403,
+            "FORBIDDEN"
+          );
+        }
+        const body = await request.json().catch(() => ({}));
+        try {
+          const updated = await service.updateBusinessProfile(businessId, body, currentUser);
+          return jsonResponse(updated);
+        } catch (err) {
+          const { status, code } = resolveErrorStatus(err, 400);
+          return errorResponse(err?.message || "Failed to update business settings", status, code);
+        }
+      }
+      if (path3 === "/api/businesses/current/invites" && method === "GET") {
+        if (!isAdminRole(currentUser.role)) {
+          return errorResponse("Forbidden: Business Owner or Administrator privileges required.", 403, "FORBIDDEN");
+        }
+        const invites = await service.listBusinessInvites(businessId, currentUser);
+        return jsonResponse(invites);
+      }
+      if (path3 === "/api/businesses/current/invites" && method === "POST") {
+        if (!isAdminRole(currentUser.role)) {
+          return errorResponse("Forbidden: Business Owner or Administrator privileges required.", 403, "FORBIDDEN");
+        }
+        const body = await request.json().catch(() => ({}));
+        try {
+          const created = await service.createBusinessInvite(businessId, body, currentUser);
+          return jsonResponse(created, 201);
+        } catch (err) {
+          const { status, code } = resolveErrorStatus(err, 400);
+          return errorResponse(err?.message || "Failed to create invite", status, code);
+        }
+      }
+      const inviteMatch = path3.match(/^\/api\/businesses\/current\/invites\/([^/]+)\/?$/);
+      if (inviteMatch && method === "DELETE") {
+        if (!isAdminRole(currentUser.role)) {
+          return errorResponse("Forbidden: Business Owner or Administrator privileges required.", 403, "FORBIDDEN");
+        }
+        const inviteId = decodeURIComponent(inviteMatch[1]);
+        const result = await service.revokeBusinessInvite(businessId, inviteId, currentUser);
+        return jsonResponse(result);
+      }
+    }
+    if (path3.startsWith("/api/users")) {
+      const auth = await authenticateBusinessSession();
+      if (auth instanceof Response) return auth;
+      const { user: currentUser, businessId } = auth;
       if (path3 === "/api/users" && method === "GET") {
-        const users = await service.listUsers();
+        if (!isSupervisorOrAdminRole(currentUser.role)) {
+          return errorResponse(
+            "Forbidden: Supervisor or Administrator privileges required.",
+            403,
+            "FORBIDDEN"
+          );
+        }
+        const users = await service.listUsers(businessId, currentUser);
         return jsonResponse(users);
       }
       if (path3 === "/api/users" && method === "POST") {
+        if (!isAdminRole(currentUser.role)) {
+          return errorResponse(
+            "Forbidden: Business Owner or Administrator privileges required to create accounts.",
+            403,
+            "FORBIDDEN"
+          );
+        }
         const body = await request.json().catch(() => ({}));
         try {
-          const created = await service.createUser(body, currentUser);
+          const created = await service.createUser(body, currentUser, businessId);
           return jsonResponse(created, 201);
         } catch (err) {
-          const isForbidden = String(err?.message || "").startsWith("Forbidden:");
-          return errorResponse(
-            err?.message || "Failed to create account",
-            isForbidden ? 403 : 400,
-            isForbidden ? "FORBIDDEN" : "BAD_REQUEST"
-          );
+          const { status, code } = resolveErrorStatus(err, 400);
+          return errorResponse(err?.message || "Failed to create account", status, code);
         }
       }
       const userMatch = path3.match(/^\/api\/users\/([^/]+)(.*)$/);
       if (userMatch) {
         const targetUserId = decodeURIComponent(userMatch[1]);
         const sub = userMatch[2];
+        if (sub === "/unlock" && method === "POST") {
+          if (!isSupervisorOrAdminRole(currentUser.role)) {
+            return errorResponse(
+              "Forbidden: Supervisor or Administrator privileges required to remove a PIN lockout.",
+              403,
+              "FORBIDDEN"
+            );
+          }
+          try {
+            const res = await service.unlockUserAccount(targetUserId, currentUser, businessId);
+            return jsonResponse(res);
+          } catch (err) {
+            const { status, code } = resolveErrorStatus(err, 400);
+            return errorResponse(err?.message || "Failed to unlock user account", status, code);
+          }
+        }
+        if (!isAdminRole(currentUser.role)) {
+          return errorResponse(
+            "Forbidden: Business Owner or Administrator privileges required to manage accounts.",
+            403,
+            "FORBIDDEN"
+          );
+        }
+        if (sub === "/lock" && method === "POST") {
+          const body = await request.json().catch(() => ({}));
+          const durationMinutes = Number(body.durationMinutes) || 15;
+          try {
+            const res = await service.lockUserAccount(
+              targetUserId,
+              currentUser,
+              businessId,
+              durationMinutes
+            );
+            realtimeBroker.disconnectUser(targetUserId, "Account locked by administrator", businessId);
+            return jsonResponse(res);
+          } catch (err) {
+            const { status, code } = resolveErrorStatus(err, 400);
+            return errorResponse(err?.message || "Failed to lock user account", status, code);
+          }
+        }
         if (sub === "/reset-pin" && method === "POST") {
           const body = await request.json().catch(() => ({}));
           const pinValue = body.pin ?? body.newPin;
@@ -6539,60 +8936,58 @@ async function handlePalletTrackApiRequest(request, db, env) {
             return errorResponse("New 4-digit PIN is required.", 400);
           }
           try {
-            const res = await service.resetUserPin(targetUserId, pinValue, currentUser);
+            const res = await service.resetUserPin(targetUserId, pinValue, currentUser, businessId);
             realtimeBroker.disconnectUser(targetUserId, "PIN reset by administrator");
             return jsonResponse(res);
           } catch (err) {
-            const isForbidden = String(err?.message || "").startsWith("Forbidden:");
-            return errorResponse(
-              err?.message || "Failed to reset PIN",
-              isForbidden ? 403 : 400,
-              isForbidden ? "FORBIDDEN" : "BAD_REQUEST"
-            );
+            const { status, code } = resolveErrorStatus(err, 400);
+            return errorResponse(err?.message || "Failed to reset PIN", status, code);
           }
         }
         if ((sub === "" || sub === "/") && (method === "PATCH" || method === "PUT")) {
           const body = await request.json().catch(() => ({}));
           try {
-            const updated = await service.updateUser(targetUserId, body, currentUser);
+            const updated = await service.updateUser(targetUserId, body, currentUser, businessId);
             if (body.active === false || !updated.active) {
-              realtimeBroker.disconnectUser(targetUserId, "Account deactivated by administrator");
+              realtimeBroker.disconnectUser(
+                targetUserId,
+                "Account deactivated by administrator",
+                businessId
+              );
             }
             return jsonResponse(updated);
           } catch (err) {
-            const isForbidden = String(err?.message || "").startsWith("Forbidden:");
-            return errorResponse(
-              err?.message || "Failed to update user",
-              isForbidden ? 403 : 400,
-              isForbidden ? "FORBIDDEN" : "BAD_REQUEST"
-            );
+            const { status, code } = resolveErrorStatus(err, 400);
+            return errorResponse(err?.message || "Failed to update user", status, code);
           }
         }
         if ((sub === "" || sub === "/") && method === "DELETE") {
           try {
-            const deleted = await service.deleteUser(targetUserId, currentUser);
-            realtimeBroker.disconnectUser(targetUserId, "Account deleted by administrator");
+            const deleted = await service.deleteUser(targetUserId, currentUser, businessId);
+            realtimeBroker.disconnectUser(
+              targetUserId,
+              "Removed from business workspace",
+              businessId
+            );
             return jsonResponse(deleted);
           } catch (err) {
-            const isForbidden = String(err?.message || "").startsWith("Forbidden:");
-            return errorResponse(
-              err?.message || "Failed to delete user",
-              isForbidden ? 403 : 400,
-              isForbidden ? "FORBIDDEN" : "BAD_REQUEST"
-            );
+            const { status, code } = resolveErrorStatus(err, 400);
+            return errorResponse(err?.message || "Failed to delete user", status, code);
           }
         }
       }
     }
     if (path3 === "/api/realtime/events" && method === "GET") {
-      const authResult = await authenticateSession();
-      if (authResult instanceof Response) return authResult;
+      const auth = await authenticateBusinessSession();
+      if (auth instanceof Response) return auth;
+      const { businessId } = auth;
       const sinceSeq = Math.max(0, Number(url.searchParams.get("sinceSeq")) || 0);
       const deliveryId = url.searchParams.get("deliveryId") || void 0;
-      const events = await realtimeBroker.getEventsSince(db, sinceSeq, deliveryId);
-      const latestSeq = await realtimeBroker.getLatestSequenceNumber(db);
-      const presence = realtimeBroker.getPresenceSummary(deliveryId || null);
+      const events = await realtimeBroker.getEventsSince(db, businessId, sinceSeq, deliveryId);
+      const latestSeq = await realtimeBroker.getLatestSequenceNumber(db, businessId);
+      const presence = realtimeBroker.getPresenceSummary(businessId, deliveryId || null);
       return jsonResponse({
+        businessId,
         events,
         latestSeq,
         presence,
@@ -6600,26 +8995,29 @@ async function handlePalletTrackApiRequest(request, db, env) {
       });
     }
     if (path3 === "/api/realtime/presence" && method === "GET") {
-      const authResult = await authenticateSession();
-      if (authResult instanceof Response) return authResult;
+      const auth = await authenticateBusinessSession();
+      if (auth instanceof Response) return auth;
+      const { businessId } = auth;
       const deliveryId = url.searchParams.get("deliveryId") || null;
-      const presence = realtimeBroker.getPresenceSummary(deliveryId);
-      const latestSeq = await realtimeBroker.getLatestSequenceNumber(db);
+      const presence = realtimeBroker.getPresenceSummary(businessId, deliveryId);
+      const latestSeq = await realtimeBroker.getLatestSequenceNumber(db, businessId);
       return jsonResponse({
+        businessId,
         presence,
         latestSeq,
         timestamp: (/* @__PURE__ */ new Date()).toISOString()
       });
     }
     if (path3 === "/api/deliveries/processing" && method === "POST") {
-      const authResult = await authenticateSession();
-      if (authResult instanceof Response) return authResult;
-      const currentUser = authResult;
+      const auth = await authenticateBusinessSession();
+      if (auth instanceof Response) return auth;
+      const { user: currentUser, businessId } = auth;
       if (isEmployeeRole(currentUser.role)) {
         return errorResponse("Forbidden: Employees cannot upload new deliveries.", 403, "FORBIDDEN");
       }
       const body = await request.json().catch(() => ({}));
       const rtEvent = await realtimeBroker.publishEvent(db, {
+        businessId,
         type: "delivery:processing",
         userId: currentUser.id,
         employeeName: currentUser.employeeName,
@@ -6637,9 +9035,9 @@ async function handlePalletTrackApiRequest(request, db, env) {
       });
     }
     if (path3 === "/api/deliveries/migrate" && method === "POST") {
-      const authResult = await authenticateSession();
-      if (authResult instanceof Response) return authResult;
-      const currentUser = authResult;
+      const auth = await authenticateBusinessSession();
+      if (auth instanceof Response) return auth;
+      const { user: currentUser, businessId } = auth;
       if (isEmployeeRole(currentUser.role)) {
         return errorResponse("Forbidden: Employee role cannot trigger data migration.", 403, "FORBIDDEN");
       }
@@ -6648,7 +9046,7 @@ async function handlePalletTrackApiRequest(request, db, env) {
       if (!Array.isArray(deliveries)) {
         return errorResponse('Expected an array of deliveries to migrate in "deliveries" field.', 400);
       }
-      const result = await service.migrateLocalDeliveries(deliveries);
+      const result = await service.migrateLocalDeliveries(deliveries, businessId);
       return jsonResponse({
         success: true,
         message: `Migration complete: ${result.importedCount} imported, ${result.skippedCount} skipped (already in database).`,
@@ -6656,11 +9054,11 @@ async function handlePalletTrackApiRequest(request, db, env) {
       });
     }
     if (path3 === "/api/deliveries") {
-      const authResult = await authenticateSession();
-      if (authResult instanceof Response) return authResult;
-      const currentUser = authResult;
+      const auth = await authenticateBusinessSession();
+      if (auth instanceof Response) return auth;
+      const { user: currentUser, businessId } = auth;
       if (method === "GET") {
-        const list = await service.listDeliveries();
+        const list = await service.listDeliveries(businessId);
         return jsonResponse(list);
       }
       if (method === "POST") {
@@ -6677,9 +9075,10 @@ async function handlePalletTrackApiRequest(request, db, env) {
         }
         body.createdBy = currentUser.id;
         try {
-          const created = await service.createDelivery(body);
+          const created = await service.createDelivery(body, businessId);
           if (created) {
             const rtEvent = await realtimeBroker.publishEvent(db, {
+              businessId,
               type: "delivery:created",
               deliveryId: created.id,
               userId: currentUser.id,
@@ -6713,18 +9112,19 @@ async function handlePalletTrackApiRequest(request, db, env) {
       }
     }
     if (path3 === "/api/deliveries/clear-all" && method === "POST") {
-      const authResult = await authenticateSession();
-      if (authResult instanceof Response) return authResult;
-      const currentUser = authResult;
+      const auth = await authenticateBusinessSession();
+      if (auth instanceof Response) return auth;
+      const { user: currentUser, businessId } = auth;
       if (!isSupervisorOrAdminRole(currentUser.role)) {
         return errorResponse(
-          "Forbidden: Only Super Admin, Admin, or Supervisor roles can clear all dockets.",
+          "Forbidden: Only Super Admin, Business Owner, Admin, or Supervisor roles can clear all dockets.",
           403,
           "FORBIDDEN"
         );
       }
-      const cleared = await service.clearAllDeliveries();
+      const cleared = await service.clearAllDeliveries(businessId);
       const rtEvent = await realtimeBroker.publishEvent(db, {
+        businessId,
         type: "deliveries:cleared",
         userId: currentUser.id,
         employeeName: currentUser.employeeName,
@@ -6744,14 +9144,14 @@ async function handlePalletTrackApiRequest(request, db, env) {
     }
     const deliveryPathMatch = path3.match(/^\/api\/deliveries\/([^/]+)(.*)$/);
     if (deliveryPathMatch) {
-      const authResult = await authenticateSession();
-      if (authResult instanceof Response) return authResult;
-      const currentUser = authResult;
+      const auth = await authenticateBusinessSession();
+      if (auth instanceof Response) return auth;
+      const { user: currentUser, businessId } = auth;
       const deliveryId = decodeURIComponent(deliveryPathMatch[1]);
       const subPath = deliveryPathMatch[2];
       if (subPath === "" || subPath === "/") {
         if (method === "GET") {
-          const delivery = await service.getDeliveryById(deliveryId);
+          const delivery = await service.getDeliveryById(deliveryId, businessId);
           if (!delivery) {
             return errorResponse(`Delivery not found: ${deliveryId}`, 404, "NOT_FOUND");
           }
@@ -6766,13 +9166,17 @@ async function handlePalletTrackApiRequest(request, db, env) {
             );
           }
           const body = await request.json().catch(() => ({}));
-          const prevDelivery = await service.getDeliveryById(deliveryId);
-          const updated = await service.updateDelivery(deliveryId, body);
+          const prevDelivery = await service.getDeliveryById(deliveryId, businessId);
+          if (!prevDelivery) {
+            return errorResponse(`Delivery not found: ${deliveryId}`, 404, "NOT_FOUND");
+          }
+          const updated = await service.updateDelivery(deliveryId, body, businessId);
           if (updated) {
             const prevStatus = prevDelivery?.status || prevDelivery?.deliveryStatus;
             const nextStatus = updated.status || updated.deliveryStatus;
             const eventType = prevDelivery && prevStatus !== "completed" && nextStatus === "completed" ? "delivery:completed" : prevDelivery && prevStatus === "completed" && nextStatus === "receiving" ? "delivery:reopened" : "delivery:updated";
             const rtEvent = await realtimeBroker.publishEvent(db, {
+              businessId,
               type: eventType,
               deliveryId: updated.id,
               userId: currentUser.id,
@@ -6792,13 +9196,13 @@ async function handlePalletTrackApiRequest(request, db, env) {
         if (method === "DELETE") {
           if (!isSupervisorOrAdminRole(currentUser.role)) {
             return errorResponse(
-              "Forbidden: Only Super Admin, Admin, or Supervisor roles can delete dockets.",
+              "Forbidden: Only Super Admin, Business Owner, Admin, or Supervisor roles can delete dockets.",
               403,
               "FORBIDDEN"
             );
           }
           if (url.searchParams.get("completedOnly") === "1") {
-            const targetDel = await service.getDeliveryById(deliveryId);
+            const targetDel = await service.getDeliveryById(deliveryId, businessId);
             if (!targetDel) {
               return errorResponse(`Delivery not found: ${deliveryId}`, 404, "NOT_FOUND");
             }
@@ -6813,11 +9217,12 @@ async function handlePalletTrackApiRequest(request, db, env) {
               );
             }
           }
-          const deleted = await service.deleteDelivery(deliveryId);
+          const deleted = await service.deleteDelivery(deliveryId, businessId);
           if (!deleted || !deleted.deleted) {
             return errorResponse(`Delivery not found: ${deliveryId}`, 404, "NOT_FOUND");
           }
           const rtEvent = await realtimeBroker.publishEvent(db, {
+            businessId,
             type: "delivery:deleted",
             deliveryId,
             userId: currentUser.id,
@@ -6840,7 +9245,7 @@ async function handlePalletTrackApiRequest(request, db, env) {
       }
       if (subPath === "/parts" || subPath === "/parts/") {
         if (method === "GET") {
-          const parts = await service.getDeliveryParts(deliveryId);
+          const parts = await service.getDeliveryParts(deliveryId, businessId);
           return jsonResponse(parts);
         }
         if (method === "POST") {
@@ -6849,12 +9254,18 @@ async function handlePalletTrackApiRequest(request, db, env) {
             return errorResponse("Part Number is required when adding a part.", 400);
           }
           try {
-            const added = await service.addDeliveryPart(deliveryId, body, {
-              id: currentUser.id,
-              employeeName: currentUser.employeeName,
-              role: currentUser.role
-            });
+            const added = await service.addDeliveryPart(
+              deliveryId,
+              body,
+              {
+                id: currentUser.id,
+                employeeName: currentUser.employeeName,
+                role: currentUser.role
+              },
+              businessId
+            );
             const rtEvent = await realtimeBroker.publishEvent(db, {
+              businessId,
               type: "part:added",
               deliveryId,
               partId: added.part?.id,
@@ -6870,12 +9281,8 @@ async function handlePalletTrackApiRequest(request, db, env) {
             });
             return jsonResponse({ ...added, sequenceNumber: rtEvent.sequenceNumber }, 201);
           } catch (err) {
-            const isForbidden = String(err?.message || "").startsWith("Forbidden:");
-            return errorResponse(
-              err?.message || "Failed to add part to delivery",
-              isForbidden ? 403 : 400,
-              isForbidden ? "FORBIDDEN" : "BAD_REQUEST"
-            );
+            const { status, code } = resolveErrorStatus(err, 400);
+            return errorResponse(err?.message || "Failed to add part to delivery", status, code);
           }
         }
         if (method === "PUT") {
@@ -6885,12 +9292,18 @@ async function handlePalletTrackApiRequest(request, db, env) {
             return errorResponse('Expected an array of parts in "parts" field.', 400);
           }
           try {
-            const saved = await service.batchSaveDeliveryParts(deliveryId, partsArray, {
-              id: currentUser.id,
-              employeeName: currentUser.employeeName,
-              role: currentUser.role
-            });
+            const saved = await service.batchSaveDeliveryParts(
+              deliveryId,
+              partsArray,
+              {
+                id: currentUser.id,
+                employeeName: currentUser.employeeName,
+                role: currentUser.role
+              },
+              businessId
+            );
             const rtEvent = await realtimeBroker.publishEvent(db, {
+              businessId,
               type: "parts:batch_saved",
               deliveryId,
               userId: currentUser.id,
@@ -6904,12 +9317,8 @@ async function handlePalletTrackApiRequest(request, db, env) {
             });
             return jsonResponse({ ...saved, sequenceNumber: rtEvent.sequenceNumber }, 200);
           } catch (err) {
-            const isForbidden = String(err?.message || "").startsWith("Forbidden:");
-            return errorResponse(
-              err?.message || "Failed to save parts list",
-              isForbidden ? 403 : 400,
-              isForbidden ? "FORBIDDEN" : "BAD_REQUEST"
-            );
+            const { status, code } = resolveErrorStatus(err, 400);
+            return errorResponse(err?.message || "Failed to save parts list", status, code);
           }
         }
       }
@@ -6932,50 +9341,62 @@ async function handlePalletTrackApiRequest(request, db, env) {
           employeeRole: currentUser.role,
           eventAction: body.eventAction || (Number(body.receivedQuantity) > 0 ? "part_receive" : "part_untick")
         };
-        const result = await service.updatePartReceivedQuantity(deliveryId, partId, receivePayload);
-        if (result.duplicate) {
-          await realtimeBroker.publishEvent(db, {
-            type: "part:duplicate_rejected",
+        try {
+          const result = await service.updatePartReceivedQuantity(
             deliveryId,
             partId,
-            userId: currentUser.id,
-            employeeName: currentUser.employeeName,
-            employeeRole: currentUser.role,
-            payload: {
-              part: result.part,
-              alreadyScannedBy: result.alreadyScannedBy,
-              alreadyScannedAt: result.alreadyScannedAt,
-              attemptedBy: currentUser.employeeName,
-              message: result.message
-            }
-          });
-          return jsonResponse(result, 409);
+            receivePayload,
+            businessId
+          );
+          if (result.duplicate) {
+            await realtimeBroker.publishEvent(db, {
+              businessId,
+              type: "part:duplicate_rejected",
+              deliveryId,
+              partId,
+              userId: currentUser.id,
+              employeeName: currentUser.employeeName,
+              employeeRole: currentUser.role,
+              payload: {
+                part: result.part,
+                alreadyScannedBy: result.alreadyScannedBy,
+                alreadyScannedAt: result.alreadyScannedAt,
+                attemptedBy: currentUser.employeeName,
+                message: result.message
+              }
+            });
+            return jsonResponse(result, 409);
+          }
+          if (!result.idempotentReplay) {
+            const isUndo = result.part?.status === "outstanding" || Number(result.part?.receivedQuantity) === 0;
+            const isPartialQtyUpdate = !isUndo && result.part?.verificationStatus === "quantity_mismatch" && Number(result.part?.receivedQuantity) < Number(result.part?.quantity);
+            const eventType = isUndo ? "part:scan_reversed" : body.scannedVia === "manual" || isPartialQtyUpdate ? "quantity:updated" : "part:scanned";
+            const rtEvent = await realtimeBroker.publishEvent(db, {
+              businessId,
+              type: eventType,
+              deliveryId,
+              partId,
+              userId: currentUser.id,
+              employeeName: currentUser.employeeName,
+              employeeRole: currentUser.role,
+              deliveryVersion: result.deliveryVersion || 1,
+              payload: {
+                part: result.part,
+                scanEvent: result.scanEvent,
+                scannedByName: currentUser.employeeName,
+                receivedQuantity: result.part?.receivedQuantity,
+                requiredQuantity: result.part?.quantity,
+                deliveryStats: result.deliveryStats,
+                deliveryVersion: result.deliveryVersion || 1
+              }
+            });
+            return jsonResponse({ ...result, sequenceNumber: rtEvent.sequenceNumber }, 200);
+          }
+          return jsonResponse(result, 200);
+        } catch (err) {
+          const { status, code } = resolveErrorStatus(err, 404);
+          return errorResponse(err?.message || "Failed to update part quantity", status, code);
         }
-        if (!result.idempotentReplay) {
-          const isUndo = result.part?.status === "outstanding" || Number(result.part?.receivedQuantity) === 0;
-          const isPartialQtyUpdate = !isUndo && result.part?.verificationStatus === "quantity_mismatch" && Number(result.part?.receivedQuantity) < Number(result.part?.quantity);
-          const eventType = isUndo ? "part:scan_reversed" : body.scannedVia === "manual" || isPartialQtyUpdate ? "quantity:updated" : "part:scanned";
-          const rtEvent = await realtimeBroker.publishEvent(db, {
-            type: eventType,
-            deliveryId,
-            partId,
-            userId: currentUser.id,
-            employeeName: currentUser.employeeName,
-            employeeRole: currentUser.role,
-            deliveryVersion: result.deliveryVersion || 1,
-            payload: {
-              part: result.part,
-              scanEvent: result.scanEvent,
-              scannedByName: currentUser.employeeName,
-              receivedQuantity: result.part?.receivedQuantity,
-              requiredQuantity: result.part?.quantity,
-              deliveryStats: result.deliveryStats,
-              deliveryVersion: result.deliveryVersion || 1
-            }
-          });
-          return jsonResponse({ ...result, sequenceNumber: rtEvent.sequenceNumber }, 200);
-        }
-        return jsonResponse(result, 200);
       }
       const partItemMatch = subPath.match(/^\/parts\/([^/]+)\/?$/);
       if (partItemMatch) {
@@ -6983,12 +9404,19 @@ async function handlePalletTrackApiRequest(request, db, env) {
         if (method === "PATCH" || method === "PUT") {
           const body = await request.json().catch(() => ({}));
           try {
-            const updated = await service.updateDeliveryPart(deliveryId, partId, body, {
-              id: currentUser.id,
-              employeeName: currentUser.employeeName,
-              role: currentUser.role
-            });
+            const updated = await service.updateDeliveryPart(
+              deliveryId,
+              partId,
+              body,
+              {
+                id: currentUser.id,
+                employeeName: currentUser.employeeName,
+                role: currentUser.role
+              },
+              businessId
+            );
             const rtEvent = await realtimeBroker.publishEvent(db, {
+              businessId,
               type: "part:edited",
               deliveryId,
               partId,
@@ -7004,22 +9432,26 @@ async function handlePalletTrackApiRequest(request, db, env) {
             });
             return jsonResponse({ ...updated, sequenceNumber: rtEvent.sequenceNumber }, 200);
           } catch (err) {
-            const isForbidden = String(err?.message || "").startsWith("Forbidden:");
-            return errorResponse(
-              err?.message || "Failed to update part",
-              isForbidden ? 403 : 400,
-              isForbidden ? "FORBIDDEN" : "BAD_REQUEST"
-            );
+            const { status, code } = resolveErrorStatus(err, 400);
+            return errorResponse(err?.message || "Failed to update part", status, code);
           }
         }
         if (method === "DELETE") {
           try {
-            const deleted = await service.deleteDeliveryPart(deliveryId, partId, {
-              id: currentUser.id,
-              employeeName: currentUser.employeeName,
-              role: currentUser.role
-            });
+            const body = await request.json().catch(() => ({}));
+            const deleted = await service.deleteDeliveryPart(
+              deliveryId,
+              partId,
+              {
+                id: currentUser.id,
+                employeeName: currentUser.employeeName,
+                role: currentUser.role
+              },
+              { supervisorApproved: Boolean(body?.supervisorApproved) },
+              businessId
+            );
             const rtEvent = await realtimeBroker.publishEvent(db, {
+              businessId,
               type: "part:deleted",
               deliveryId,
               partId,
@@ -7035,12 +9467,8 @@ async function handlePalletTrackApiRequest(request, db, env) {
             });
             return jsonResponse({ ...deleted, sequenceNumber: rtEvent.sequenceNumber }, 200);
           } catch (err) {
-            const isForbidden = String(err?.message || "").startsWith("Forbidden:");
-            return errorResponse(
-              err?.message || "Failed to delete part",
-              isForbidden ? 403 : 400,
-              isForbidden ? "FORBIDDEN" : "BAD_REQUEST"
-            );
+            const { status, code } = resolveErrorStatus(err, 400);
+            return errorResponse(err?.message || "Failed to delete part", status, code);
           }
         }
       }
@@ -7053,7 +9481,7 @@ async function handlePalletTrackApiRequest(request, db, env) {
           );
         }
         if (subPath === "/scans" && method === "GET") {
-          const scans = await service.getScanHistory(deliveryId);
+          const scans = await service.getScanHistory(deliveryId, businessId);
           return jsonResponse(scans);
         }
         if (subPath === "/scans" && method === "POST") {
@@ -7068,17 +9496,22 @@ async function handlePalletTrackApiRequest(request, db, env) {
             employeeRole: currentUser.role,
             eventAction: body.eventAction || "scan_logged"
           };
-          const scan = await service.recordScanEvent(deliveryId, scanPayload);
-          return jsonResponse(scan, 201);
+          try {
+            const scan = await service.recordScanEvent(deliveryId, scanPayload, businessId);
+            return jsonResponse(scan, 201);
+          } catch (err) {
+            const { status, code } = resolveErrorStatus(err, 404);
+            return errorResponse(err?.message || "Failed to record scan event", status, code);
+          }
         }
       }
     }
     if (path3 === "/api/groups") {
-      const authResult = await authenticateSession();
-      if (authResult instanceof Response) return authResult;
-      const currentUser = authResult;
+      const auth = await authenticateBusinessSession();
+      if (auth instanceof Response) return auth;
+      const { user: currentUser, businessId } = auth;
       if (method === "GET") {
-        const groups = await service.listGroups();
+        const groups = await service.listGroups(businessId);
         return jsonResponse(groups);
       }
       if (method === "POST") {
@@ -7086,12 +9519,16 @@ async function handlePalletTrackApiRequest(request, db, env) {
         if (!body?.name || !String(body.name).trim()) {
           return errorResponse("Group name is required.", 400);
         }
-        const created = await service.createGroup({
-          name: String(body.name).trim(),
-          deliveryIds: Array.isArray(body.deliveryIds) ? body.deliveryIds : [],
-          createdBy: currentUser.id
-        });
+        const created = await service.createGroup(
+          {
+            name: String(body.name).trim(),
+            deliveryIds: Array.isArray(body.deliveryIds) ? body.deliveryIds : [],
+            createdBy: currentUser.id
+          },
+          businessId
+        );
         const rtEvent = await realtimeBroker.publishEvent(db, {
+          businessId,
           type: "group:created",
           userId: currentUser.id,
           employeeName: currentUser.employeeName,
@@ -7103,14 +9540,14 @@ async function handlePalletTrackApiRequest(request, db, env) {
     }
     const groupMatch = path3.match(/^\/api\/groups\/([^/]+)(.*)$/);
     if (groupMatch) {
-      const authResult = await authenticateSession();
-      if (authResult instanceof Response) return authResult;
-      const currentUser = authResult;
+      const auth = await authenticateBusinessSession();
+      if (auth instanceof Response) return auth;
+      const { user: currentUser, businessId } = auth;
       const groupId = decodeURIComponent(groupMatch[1]);
       const subPath = groupMatch[2] || "";
       if (subPath === "" || subPath === "/") {
         if (method === "GET") {
-          const group = await service.getGroupById(groupId);
+          const group = await service.getGroupById(groupId, businessId);
           if (!group) {
             return errorResponse(`Docket group not found: ${groupId}`, 404, "NOT_FOUND");
           }
@@ -7125,9 +9562,11 @@ async function handlePalletTrackApiRequest(request, db, env) {
                 name: body.name,
                 deliveryIds: Array.isArray(body.deliveryIds) ? body.deliveryIds : void 0
               },
+              businessId,
               currentUser.id
             );
             const rtEvent = await realtimeBroker.publishEvent(db, {
+              businessId,
               type: "group:updated",
               userId: currentUser.id,
               employeeName: currentUser.employeeName,
@@ -7140,11 +9579,12 @@ async function handlePalletTrackApiRequest(request, db, env) {
           }
         }
         if (method === "DELETE") {
-          const deleted = await service.deleteGroup(groupId);
+          const deleted = await service.deleteGroup(groupId, businessId);
           if (!deleted.deleted) {
             return errorResponse(`Docket group not found: ${groupId}`, 404, "NOT_FOUND");
           }
           const rtEvent = await realtimeBroker.publishEvent(db, {
+            businessId,
             type: "group:deleted",
             userId: currentUser.id,
             employeeName: currentUser.employeeName,
@@ -7167,9 +9607,10 @@ async function handlePalletTrackApiRequest(request, db, env) {
         try {
           let updatedGroup = null;
           for (const dId of idsToAdd) {
-            updatedGroup = await service.addDeliveryToGroup(groupId, String(dId), currentUser.id);
+            updatedGroup = await service.addDeliveryToGroup(groupId, String(dId), businessId, currentUser.id);
           }
           const rtEvent = await realtimeBroker.publishEvent(db, {
+            businessId,
             type: "group:updated",
             userId: currentUser.id,
             employeeName: currentUser.employeeName,
@@ -7185,8 +9626,9 @@ async function handlePalletTrackApiRequest(request, db, env) {
       if (removeMemberMatch && method === "DELETE") {
         const deliveryIdToRemove = decodeURIComponent(removeMemberMatch[1]);
         try {
-          const updatedGroup = await service.removeDeliveryFromGroup(groupId, deliveryIdToRemove);
+          const updatedGroup = await service.removeDeliveryFromGroup(groupId, deliveryIdToRemove, businessId);
           const rtEvent = await realtimeBroker.publishEvent(db, {
+            businessId,
             type: "group:updated",
             userId: currentUser.id,
             employeeName: currentUser.employeeName,
@@ -7205,20 +9647,24 @@ async function handlePalletTrackApiRequest(request, db, env) {
           return errorResponse("Scanned part code is required.", 400);
         }
         try {
-          const result = await service.scanGroupPart(groupId, {
-            code: scannedCode,
-            scannedVia: body.scannedVia || body.scanType || "qr",
-            receivedQuantity: body.receivedQuantity !== void 0 ? Number(body.receivedQuantity) : void 0,
-            mode: body.mode,
-            targetDeliveryId: typeof body.targetDeliveryId === "string" ? body.targetDeliveryId : void 0,
-            targetPartId: typeof body.targetPartId === "string" ? body.targetPartId : void 0,
-            idempotencyKey: typeof body.idempotencyKey === "string" ? body.idempotencyKey : void 0,
-            notes: typeof body.notes === "string" ? body.notes : void 0,
-            rawOcrText: typeof body.rawOcrText === "string" ? body.rawOcrText : void 0,
-            userId: currentUser.id,
-            employeeName: currentUser.employeeName,
-            employeeRole: currentUser.role
-          });
+          const result = await service.scanGroupPart(
+            groupId,
+            {
+              code: scannedCode,
+              scannedVia: body.scannedVia || body.scanType || "qr",
+              receivedQuantity: body.receivedQuantity !== void 0 ? Number(body.receivedQuantity) : void 0,
+              mode: body.mode,
+              targetDeliveryId: typeof body.targetDeliveryId === "string" ? body.targetDeliveryId : void 0,
+              targetPartId: typeof body.targetPartId === "string" ? body.targetPartId : void 0,
+              idempotencyKey: typeof body.idempotencyKey === "string" ? body.idempotencyKey : void 0,
+              notes: typeof body.notes === "string" ? body.notes : void 0,
+              rawOcrText: typeof body.rawOcrText === "string" ? body.rawOcrText : void 0,
+              userId: currentUser.id,
+              employeeName: currentUser.employeeName,
+              employeeRole: currentUser.role
+            },
+            businessId
+          );
           if (result.status === "not_found") {
             return new Response(
               JSON.stringify({
@@ -7248,6 +9694,7 @@ async function handlePalletTrackApiRequest(request, db, env) {
           }
           if (result.duplicate) {
             await realtimeBroker.publishEvent(db, {
+              businessId,
               type: "part:duplicate_rejected",
               deliveryId: result.deliveryId,
               partId: result.part?.id,
@@ -7267,6 +9714,7 @@ async function handlePalletTrackApiRequest(request, db, env) {
           if (!result.idempotentReplay && result.part && result.deliveryId) {
             const eventType = body.scannedVia === "manual" || result.part.verificationStatus === "quantity_mismatch" && Number(result.part.receivedQuantity) < Number(result.part.quantity) ? "quantity:updated" : "part:scanned";
             const rtEvent = await realtimeBroker.publishEvent(db, {
+              businessId,
               type: eventType,
               deliveryId: result.deliveryId,
               partId: result.part.id,
@@ -7289,13 +9737,32 @@ async function handlePalletTrackApiRequest(request, db, env) {
           }
           return jsonResponse(result, 200);
         } catch (err) {
-          const isForbidden = String(err?.message || "").startsWith("Forbidden:");
-          return errorResponse(
-            err?.message || "Group scan failed",
-            isForbidden ? 403 : 400,
-            isForbidden ? "FORBIDDEN" : "BAD_REQUEST"
-          );
+          const { status, code } = resolveErrorStatus(err, 400);
+          return errorResponse(err?.message || "Group scan failed", status, code);
         }
+      }
+    }
+    if (path3.startsWith("/api/scanning-sessions")) {
+      const auth = await authenticateBusinessSession();
+      if (auth instanceof Response) return auth;
+      const { user: currentUser, businessId } = auth;
+      if (path3 === "/api/scanning-sessions" && method === "GET") {
+        const limitParam = Number(url.searchParams.get("limit")) || 1e3;
+        const sessions = await service.listScanningSessions(businessId, limitParam);
+        return jsonResponse({
+          sessions,
+          serverTimestamp: (/* @__PURE__ */ new Date()).toISOString()
+        });
+      }
+      if (path3 === "/api/scanning-sessions/sync" && method === "POST") {
+        const body = await request.json().catch(() => ({}));
+        const incoming = Array.isArray(body?.sessions) ? body.sessions : [];
+        const result = await service.syncScanningSessions(incoming, currentUser, businessId);
+        return jsonResponse({
+          success: true,
+          syncedIds: result.syncedIds,
+          serverTimestamp: result.serverTimestamp
+        });
       }
     }
     return null;
@@ -7331,15 +9798,31 @@ app.use((req, res, next) => {
 app.use(express.static(path2.resolve(__dirname, "public")));
 var localDb = getLocalDevDatabase();
 app.use(async (req, res, next) => {
-  if (req.path.startsWith("/api/deliveries") || req.path.startsWith("/api/groups") || req.path.startsWith("/api/users") || req.path.startsWith("/api/auth") || req.path.startsWith("/api/realtime") || req.path === "/api/health") {
+  if (req.path.startsWith("/api/deliveries") || req.path.startsWith("/api/groups") || req.path.startsWith("/api/users") || req.path.startsWith("/api/auth") || req.path.startsWith("/api/businesses") || req.path.startsWith("/api/realtime") || req.path.startsWith("/api/scanning-sessions") || req.path === "/api/health") {
     try {
-      const url = `${req.protocol}://${req.get("host") || "localhost:3000"}${req.originalUrl}`;
+      const url = `http://127.0.0.1:${PORT}${req.originalUrl}`;
       const headers = new Headers();
+      const skipHeaders = /* @__PURE__ */ new Set([
+        "host",
+        "connection",
+        "keep-alive",
+        "transfer-encoding",
+        "content-length",
+        "upgrade"
+      ]);
       for (const [k, v] of Object.entries(req.headers)) {
-        if (typeof v === "string") headers.set(k, v);
-        else if (Array.isArray(v)) v.forEach((val) => headers.append(k, val));
+        if (!k || k.startsWith(":") || skipHeaders.has(k.toLowerCase())) continue;
+        try {
+          if (typeof v === "string") headers.set(k, v);
+          else if (Array.isArray(v)) v.forEach((val) => headers.append(k, val));
+        } catch {
+        }
       }
-      const body = req.method !== "GET" && req.method !== "HEAD" && req.body ? JSON.stringify(req.body) : void 0;
+      const hasBody = req.method !== "GET" && req.method !== "HEAD";
+      const body = hasBody && req.body !== void 0 ? JSON.stringify(req.body) : void 0;
+      if (body !== void 0 && !headers.has("content-type")) {
+        headers.set("content-type", "application/json");
+      }
       const webReq = new Request(url, {
         method: req.method,
         headers,
@@ -7349,7 +9832,11 @@ app.use(async (req, res, next) => {
       if (webRes) {
         res.status(webRes.status);
         webRes.headers.forEach((val, key) => {
-          res.setHeader(key, val);
+          if (key.toLowerCase() === "set-cookie") {
+            res.append(key, val);
+          } else {
+            res.setHeader(key, val);
+          }
         });
         const responseText = await webRes.text();
         return res.send(responseText);
@@ -7571,15 +10058,15 @@ async function startServer() {
             return;
           }
           const user = await dbService.validateSession(token);
-          if (!user || !user.active) {
+          if (!user || !user.active || !user.activeBusinessId) {
             ws.send(
               JSON.stringify({
                 type: "auth_error",
-                code: "SESSION_INVALID",
-                error: "Invalid, expired, or deactivated session."
+                code: !user?.activeBusinessId ? "BUSINESS_SELECTION_REQUIRED" : "SESSION_INVALID",
+                error: !user?.activeBusinessId ? "Select an active business workspace before connecting to real-time sync." : "Invalid, expired, or deactivated session."
               })
             );
-            ws.close(4001, "Unauthorized: Invalid or expired session");
+            ws.close(4001, "Unauthorized: Invalid session or missing business");
             return;
           }
           const initialDeliveryId = reqUrl.searchParams.get("deliveryId") || null;
@@ -7588,6 +10075,7 @@ async function startServer() {
             ws,
             user,
             token,
+            user.activeBusinessId,
             initialDeliveryId,
             lastSeq,
             localDb

@@ -70,6 +70,7 @@ export const ScanConfirmationModal: React.FC<ScanConfirmationModalProps> = ({
   );
   const [notes, setNotes] = useState<string>('');
   const [isEditingDetails, setIsEditingDetails] = useState<boolean>(false);
+  const [isEditingPartFields, setIsEditingPartFields] = useState<boolean>(false);
   const [validationError, setValidationError] = useState<string | null>(null);
 
   const quantityInputRef = useRef<HTMLInputElement | null>(null);
@@ -265,6 +266,30 @@ export const ScanConfirmationModal: React.FC<ScanConfirmationModalProps> = ({
     }
   }, [resolvedMatchedPart, parsedQty, scan.docketNumber, scan.rawCode, partNumber]);
 
+  const isMultiItemPart = Boolean(
+    (resolvedMatchedPart && verificationStatus.requiredQty > 1) ||
+      (scan.detectedQuantity && scan.detectedQuantity > 1)
+  );
+
+  const heroToneClasses =
+    verificationStatus.type === 'exact_match'
+      ? {
+          container: 'border-[#00D979]/55 bg-[#00D979]/[0.06]',
+          numberText: 'text-[#00D979]',
+          inputRing: 'border-[#00D979]/70 focus:border-[#00D979]',
+        }
+      : verificationStatus.type === 'overage'
+      ? {
+          container: 'border-[#EF4444]/60 bg-[#EF4444]/[0.07]',
+          numberText: 'text-[#EF4444]',
+          inputRing: 'border-[#EF4444]/70 focus:border-[#EF4444]',
+        }
+      : {
+          container: 'border-[#F59E0B]/55 bg-[#F59E0B]/[0.06]',
+          numberText: 'text-[#F59E0B]',
+          inputRing: 'border-[#F59E0B]/70 focus:border-[#F59E0B]',
+        };
+
   if (typeof document === 'undefined') return null;
 
   return createPortal(
@@ -309,17 +334,17 @@ export const ScanConfirmationModal: React.FC<ScanConfirmationModalProps> = ({
         </div>
 
         {/* Scrollable Content Body */}
-        <div className="flex-1 min-h-0 overflow-y-auto px-4 py-4 space-y-4">
+        <div className="flex-1 min-h-0 overflow-y-auto px-4 py-4 space-y-3.5">
           {/* Validation Status Card */}
           <div
-            className={`p-3.5 rounded-xl border flex items-start gap-2.5 transition-colors ${verificationStatus.badgeClass}`}
+            className={`px-3.5 py-2.5 rounded-xl border flex items-center gap-2.5 transition-colors ${verificationStatus.badgeClass}`}
           >
             {verificationStatus.type === 'exact_match' ? (
-              <ShieldCheck className="w-5 h-5 shrink-0 text-[#00D979] mt-0.5" />
+              <ShieldCheck className="w-5 h-5 shrink-0 text-[#00D979]" />
             ) : verificationStatus.type === 'overage' ? (
-              <AlertTriangle className="w-5 h-5 shrink-0 text-[#EF4444] mt-0.5" />
+              <AlertTriangle className="w-5 h-5 shrink-0 text-[#EF4444]" />
             ) : (
-              <AlertCircle className="w-5 h-5 shrink-0 text-[#F59E0B] mt-0.5" />
+              <AlertCircle className="w-5 h-5 shrink-0 text-[#F59E0B]" />
             )}
             <div className="min-w-0 flex-1">
               <div className="font-mono font-extrabold text-xs uppercase tracking-wide flex items-center gap-1.5">
@@ -349,89 +374,111 @@ export const ScanConfirmationModal: React.FC<ScanConfirmationModalProps> = ({
             </div>
           )}
 
-          {/* Primary Form Card: Part Number, Description, Quantity, Remaining */}
-          <div className="bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)] rounded-xl p-4 space-y-4 shadow-sm">
-            {/* Field 1: Part Number */}
-            <div>
-              <div className="flex items-center justify-between mb-1.5">
-                <label className="text-[11px] font-mono uppercase tracking-wider text-[var(--pt-text-secondary,#A3A8BD)] font-semibold">
-                  Part Number
-                </label>
-                {resolvedMatchedPart ? (
-                  <span className="text-[10px] font-mono text-[#00D979] font-bold">
-                    ✓ Matched on Docket
-                  </span>
-                ) : (
-                  <span className="text-[10px] font-mono text-[#F59E0B] font-bold">
-                    ! Unlisted / Mismatch
-                  </span>
-                )}
+          {isMultiItemPart ? (
+            <>
+              {/* Compact Part Identity Strip above the Main Big Center Quantity Display */}
+              <div className="px-3.5 py-2.5 rounded-xl bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)] flex items-center justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="font-mono font-bold text-sm text-white tracking-wide uppercase truncate">
+                      {partNumber || '—'}
+                    </span>
+                    {resolvedMatchedPart ? (
+                      <span className="text-[10px] font-mono text-[#00D979] font-bold shrink-0">
+                        ✓ Matched
+                      </span>
+                    ) : (
+                      <span className="text-[10px] font-mono text-[#F59E0B] font-bold shrink-0">
+                        ! Unlisted
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-[var(--pt-text-secondary,#A3A8BD)] truncate mt-0.5">
+                    {description || resolvedMatchedPart?.description || 'No description'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsEditingPartFields((prev) => !prev)}
+                  className="px-2.5 py-1.5 rounded-lg bg-[var(--pt-bg,#080B12)] hover:bg-white/10 border border-[var(--pt-border,#29243D)] text-[11px] font-mono font-semibold text-[var(--pt-text-secondary,#A3A8BD)] hover:text-white inline-flex items-center gap-1 cursor-pointer shrink-0 transition-colors"
+                >
+                  <Edit3 className="w-3 h-3" />
+                  <span>{isEditingPartFields ? 'Done' : 'Edit'}</span>
+                </button>
               </div>
-              <input
-                type="text"
-                value={partNumber}
-                onChange={(e) => {
-                  setPartNumber(e.target.value.toUpperCase());
-                  setValidationError(null);
-                }}
-                placeholder="e.g. PART-10293"
-                className="w-full h-11 px-3.5 rounded-lg bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] focus:border-[var(--pt-primary,#A020F0)] text-white font-mono font-bold text-base tracking-wide uppercase outline-none shadow-inner transition-colors"
-              />
 
-              {/* Candidate suggestions if unlisted */}
-              {candidateParts.length > 0 && (
-                <div className="mt-2 p-2 rounded-lg bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)]">
-                  <span className="text-[10px] font-mono text-[var(--pt-text-secondary,#A3A8BD)] uppercase tracking-wider block mb-1.5">
-                    Suggested docket matches:
-                  </span>
-                  <div className="flex flex-wrap gap-1.5">
-                    {candidateParts.map((c) => (
-                      <button
-                        key={c.id}
-                        type="button"
-                        onClick={() => handleSelectCandidate(c)}
-                        className="h-6 px-2 rounded bg-[var(--pt-card,#15182A)] hover:bg-white/10 border border-[var(--pt-border,#29243D)] text-white text-[10px] font-mono flex items-center gap-1 cursor-pointer transition-colors"
-                      >
-                        <span className="font-bold text-[var(--pt-primary-light,#C084FC)]">
-                          {c.partNumber}
+              {/* Optional expandable Part Number & Description inputs if editing or unlisted */}
+              {(isEditingPartFields || !resolvedMatchedPart) && (
+                <div className="p-3.5 rounded-xl bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)] space-y-3">
+                  <div>
+                    <label className="text-[10px] font-mono uppercase tracking-wider text-[var(--pt-text-secondary,#A3A8BD)] font-semibold block mb-1">
+                      Part Number
+                    </label>
+                    <input
+                      type="text"
+                      value={partNumber}
+                      onChange={(e) => {
+                        setPartNumber(e.target.value.toUpperCase());
+                        setValidationError(null);
+                      }}
+                      placeholder="e.g. PART-10293"
+                      className="w-full h-10 px-3 rounded-lg bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] focus:border-[var(--pt-primary,#A020F0)] text-white font-mono font-bold text-sm uppercase outline-none"
+                    />
+                    {candidateParts.length > 0 && (
+                      <div className="mt-2 p-2 rounded-lg bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)]">
+                        <span className="text-[10px] font-mono text-[var(--pt-text-secondary,#A3A8BD)] uppercase tracking-wider block mb-1.5">
+                          Suggested docket matches:
                         </span>
-                        <span className="text-[var(--pt-text-muted,#737B94)]">
-                          (Qty {c.quantity})
-                        </span>
-                      </button>
-                    ))}
+                        <div className="flex flex-wrap gap-1.5">
+                          {candidateParts.map((c) => (
+                            <button
+                              key={c.id}
+                              type="button"
+                              onClick={() => handleSelectCandidate(c)}
+                              className="h-6 px-2 rounded bg-[var(--pt-card,#15182A)] hover:bg-white/10 border border-[var(--pt-border,#29243D)] text-white text-[10px] font-mono flex items-center gap-1 cursor-pointer transition-colors"
+                            >
+                              <span className="font-bold text-[var(--pt-primary-light,#C084FC)]">
+                                {c.partNumber}
+                              </span>
+                              <span className="text-[var(--pt-text-muted,#737B94)]">
+                                (Qty {c.quantity})
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                  <div>
+                    <label className="text-[10px] font-mono uppercase tracking-wider text-[var(--pt-text-secondary,#A3A8BD)] font-semibold block mb-1">
+                      Description / Material Spec
+                    </label>
+                    <input
+                      type="text"
+                      value={description}
+                      onChange={(e) => {
+                        setDescription(e.target.value);
+                        setValidationError(null);
+                      }}
+                      placeholder="Description or material spec"
+                      className="w-full h-9 px-3 rounded-lg bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] focus:border-[var(--pt-primary,#A020F0)] text-white text-xs outline-none"
+                    />
                   </div>
                 </div>
               )}
-            </div>
 
-            {/* Field 2: Description */}
-            <div>
-              <label className="text-[11px] font-mono uppercase tracking-wider text-[var(--pt-text-secondary,#A3A8BD)] font-semibold block mb-1.5">
-                Description / Material Spec
-              </label>
-              <input
-                type="text"
-                value={description}
-                onChange={(e) => {
-                  setDescription(e.target.value);
-                  setValidationError(null);
-                }}
-                placeholder="Description or material spec"
-                className="w-full h-10 px-3.5 rounded-lg bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] focus:border-[var(--pt-primary,#A020F0)] text-white text-xs outline-none shadow-inner transition-colors"
-              />
-            </div>
+              {/* MAIN BIG CENTER DISPLAY: Number of Items to Confirm */}
+              <div
+                className={`rounded-2xl border-2 px-4 py-5 flex flex-col items-center justify-center text-center shadow-inner transition-colors ${heroToneClasses.container}`}
+              >
+                <span className="text-[11px] font-mono font-bold uppercase tracking-[0.16em] text-[var(--pt-text-secondary,#A3A8BD)]">
+                  Items to Confirm
+                </span>
 
-            {/* Field 3: Prominent Quantity Selector + Required vs Remaining Summary */}
-            <div className="pt-1">
-              <div className="flex items-center justify-between mb-2 font-mono text-[11px]">
-                <label className="uppercase tracking-wider text-[var(--pt-primary-light,#C084FC)] font-bold">
-                  Quantity Received
-                </label>
                 {resolvedMatchedPart && (
-                  <div className="flex items-center gap-2 text-[var(--pt-text-secondary,#A3A8BD)]">
+                  <div className="mt-1 flex items-center justify-center gap-2 text-xs font-mono text-[var(--pt-text-secondary,#A3A8BD)]">
                     <span>
-                      Required: <strong className="text-white">{verificationStatus.requiredQty}</strong>
+                      Expected: <strong className="text-white">{verificationStatus.requiredQty}</strong>
                     </span>
                     <span>•</span>
                     <span>
@@ -448,84 +495,265 @@ export const ScanConfirmationModal: React.FC<ScanConfirmationModalProps> = ({
                     </span>
                   </div>
                 )}
-              </div>
 
-              {/* Quantity Stepper & Large Input */}
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => handleStepQuantity(-1)}
-                  disabled={parsedQty <= 1}
-                  className="w-14 h-14 rounded-xl bg-[var(--pt-card,#15182A)] hover:bg-white/10 disabled:opacity-30 border border-[var(--pt-border,#29243D)] text-white flex items-center justify-center text-xl font-bold cursor-pointer transition-all active:scale-95 shrink-0 select-none"
-                  aria-label="Decrease quantity"
-                >
-                  <Minus className="w-6 h-6 stroke-[2.5]" />
-                </button>
-
-                <div className="flex-1 relative">
-                  <input
-                    ref={quantityInputRef}
-                    type="number"
-                    min="1"
-                    step="1"
-                    value={quantityInput}
-                    onChange={(e) => {
-                      setQuantityInput(e.target.value);
-                      setValidationError(null);
-                    }}
-                    className="w-full h-14 rounded-xl bg-[var(--pt-bg,#080B12)] border-2 border-[var(--pt-primary,#A020F0)]/60 focus:border-[var(--pt-primary-light,#C084FC)] text-center font-mono font-black text-2xl text-white outline-none shadow-inner tabular-nums transition-colors"
-                  />
-                  <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[var(--pt-text-muted,#737B94)] font-mono text-[10px] uppercase pointer-events-none">
-                    PCS
-                  </span>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => handleStepQuantity(1)}
-                  className="w-14 h-14 rounded-xl pt-btn-primary text-white flex items-center justify-center text-xl font-bold cursor-pointer transition-all active:scale-95 shrink-0 select-none"
-                  aria-label="Increase quantity"
-                >
-                  <Plus className="w-6 h-6 stroke-[3]" />
-                </button>
-              </div>
-
-              {/* Quick quantity presets */}
-              <div className="flex items-center gap-1.5 mt-2.5 justify-center flex-wrap">
-                {[1, 2, 5, 10, 20, 50].map((preset) => (
+                {/* Giant Centered Counter + Stepper */}
+                <div className="w-full flex items-center justify-center gap-3 my-4">
                   <button
-                    key={preset}
                     type="button"
-                    onClick={() => {
-                      setQuantityInput(String(preset));
-                      setValidationError(null);
-                    }}
-                    className={`h-7 px-2.5 rounded-md font-mono text-[11px] font-bold cursor-pointer transition-all ${
-                      parsedQty === preset
-                        ? 'pt-btn-primary text-white'
-                        : 'bg-[var(--pt-card,#15182A)] hover:bg-white/10 text-[var(--pt-text-secondary,#A3A8BD)] border border-[var(--pt-border,#29243D)]'
-                    }`}
+                    onClick={() => handleStepQuantity(-1)}
+                    disabled={parsedQty <= 1}
+                    className="w-14 h-20 rounded-xl bg-[var(--pt-bg,#080B12)] hover:bg-white/10 disabled:opacity-30 border border-[var(--pt-border,#29243D)] text-white flex items-center justify-center cursor-pointer transition-all active:scale-95 shrink-0 select-none"
+                    aria-label="Decrease quantity"
                   >
-                    {preset}
+                    <Minus className="w-6 h-6 stroke-[2.5]" />
                   </button>
-                ))}
-                {resolvedMatchedPart &&
-                  typeof resolvedMatchedPart.quantity === 'number' &&
-                  resolvedMatchedPart.quantity > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setQuantityInput(String(resolvedMatchedPart.quantity));
+
+                  <div className="flex-1 max-w-[220px] flex flex-col items-center">
+                    <input
+                      ref={quantityInputRef}
+                      type="number"
+                      inputMode="numeric"
+                      min="1"
+                      step="1"
+                      aria-label="Number of items to confirm"
+                      value={quantityInput}
+                      onChange={(e) => {
+                        setQuantityInput(e.target.value);
                         setValidationError(null);
                       }}
-                      className="h-7 px-2.5 rounded-md bg-[#00D979]/20 hover:bg-[#00D979]/30 border border-[#00D979]/50 text-[#00D979] font-mono text-[11px] font-bold cursor-pointer transition-all"
+                      className={`w-full h-24 rounded-2xl bg-[var(--pt-bg,#080B12)] border-2 text-center font-mono font-black text-6xl sm:text-7xl leading-none tracking-tight outline-none shadow-inner tabular-nums transition-colors ${heroToneClasses.inputRing} ${heroToneClasses.numberText}`}
+                    />
+                    <span className="mt-1.5 text-[10px] font-mono font-bold uppercase tracking-[0.18em] text-[var(--pt-text-muted,#737B94)]">
+                      {parsedQty === 1 ? 'ITEM' : 'ITEMS'}
+                      {resolvedMatchedPart ? ` OF ${verificationStatus.requiredQty}` : ''}
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => handleStepQuantity(1)}
+                    className="w-14 h-20 rounded-xl pt-btn-primary text-white flex items-center justify-center cursor-pointer transition-all active:scale-95 shrink-0 select-none"
+                    aria-label="Increase quantity"
+                  >
+                    <Plus className="w-6 h-6 stroke-[3]" />
+                  </button>
+                </div>
+
+                {/* Quick Quantity Presets */}
+                <div className="flex items-center gap-1.5 justify-center flex-wrap">
+                  {[1, 2, 5, 10, 20, 50].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => {
+                        setQuantityInput(String(preset));
+                        setValidationError(null);
+                      }}
+                      className={`h-7 px-2.5 rounded-md font-mono text-[11px] font-bold cursor-pointer transition-all ${
+                        parsedQty === preset
+                          ? 'pt-btn-primary text-white'
+                          : 'bg-[var(--pt-bg,#080B12)] hover:bg-white/10 text-[var(--pt-text-secondary,#A3A8BD)] border border-[var(--pt-border,#29243D)]'
+                      }`}
                     >
-                      Full ({resolvedMatchedPart.quantity})
+                      {preset}
                     </button>
+                  ))}
+                  {resolvedMatchedPart &&
+                    typeof resolvedMatchedPart.quantity === 'number' &&
+                    resolvedMatchedPart.quantity > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setQuantityInput(String(resolvedMatchedPart.quantity));
+                          setValidationError(null);
+                        }}
+                        className="h-7 px-2.5 rounded-md bg-[#00D979]/20 hover:bg-[#00D979]/30 border border-[#00D979]/50 text-[#00D979] font-mono text-[11px] font-bold cursor-pointer transition-all"
+                      >
+                        Full ({resolvedMatchedPart.quantity})
+                      </button>
+                    )}
+                </div>
+              </div>
+            </>
+          ) : (
+            /* Single-Item Standard Confirmation Card */
+            <div className="bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)] rounded-xl p-4 space-y-4 shadow-sm">
+              {/* Field 1: Part Number */}
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="text-[11px] font-mono uppercase tracking-wider text-[var(--pt-text-secondary,#A3A8BD)] font-semibold">
+                    Part Number
+                  </label>
+                  {resolvedMatchedPart ? (
+                    <span className="text-[10px] font-mono text-[#00D979] font-bold">
+                      ✓ Matched on Docket
+                    </span>
+                  ) : (
+                    <span className="text-[10px] font-mono text-[#F59E0B] font-bold">
+                      ! Unlisted / Mismatch
+                    </span>
                   )}
+                </div>
+                <input
+                  type="text"
+                  value={partNumber}
+                  onChange={(e) => {
+                    setPartNumber(e.target.value.toUpperCase());
+                    setValidationError(null);
+                  }}
+                  placeholder="e.g. PART-10293"
+                  className="w-full h-11 px-3.5 rounded-lg bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] focus:border-[var(--pt-primary,#A020F0)] text-white font-mono font-bold text-base tracking-wide uppercase outline-none shadow-inner transition-colors"
+                />
+
+                {/* Candidate suggestions if unlisted */}
+                {candidateParts.length > 0 && (
+                  <div className="mt-2 p-2 rounded-lg bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)]">
+                    <span className="text-[10px] font-mono text-[var(--pt-text-secondary,#A3A8BD)] uppercase tracking-wider block mb-1.5">
+                      Suggested docket matches:
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {candidateParts.map((c) => (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onClick={() => handleSelectCandidate(c)}
+                          className="h-6 px-2 rounded bg-[var(--pt-card,#15182A)] hover:bg-white/10 border border-[var(--pt-border,#29243D)] text-white text-[10px] font-mono flex items-center gap-1 cursor-pointer transition-colors"
+                        >
+                          <span className="font-bold text-[var(--pt-primary-light,#C084FC)]">
+                            {c.partNumber}
+                          </span>
+                          <span className="text-[var(--pt-text-muted,#737B94)]">
+                            (Qty {c.quantity})
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Field 2: Description */}
+              <div>
+                <label className="text-[11px] font-mono uppercase tracking-wider text-[var(--pt-text-secondary,#A3A8BD)] font-semibold block mb-1.5">
+                  Description / Material Spec
+                </label>
+                <input
+                  type="text"
+                  value={description}
+                  onChange={(e) => {
+                    setDescription(e.target.value);
+                    setValidationError(null);
+                  }}
+                  placeholder="Description or material spec"
+                  className="w-full h-10 px-3.5 rounded-lg bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] focus:border-[var(--pt-primary,#A020F0)] text-white text-xs outline-none shadow-inner transition-colors"
+                />
+              </div>
+
+              {/* Field 3: Prominent Quantity Selector */}
+              <div className="pt-1">
+                <div className="flex items-center justify-between mb-2 font-mono text-[11px]">
+                  <label className="uppercase tracking-wider text-[var(--pt-primary-light,#C084FC)] font-bold">
+                    Quantity Received
+                  </label>
+                  {resolvedMatchedPart && (
+                    <div className="flex items-center gap-2 text-[var(--pt-text-secondary,#A3A8BD)]">
+                      <span>
+                        Required: <strong className="text-white">{verificationStatus.requiredQty}</strong>
+                      </span>
+                      <span>•</span>
+                      <span>
+                        Remaining:{' '}
+                        <strong
+                          className={
+                            verificationStatus.remainingQty === 0
+                              ? 'text-[#00D979]'
+                              : 'text-[#F59E0B]'
+                          }
+                        >
+                          {verificationStatus.remainingQty}
+                        </strong>
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                {/* Quantity Stepper & Large Input */}
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleStepQuantity(-1)}
+                    disabled={parsedQty <= 1}
+                    className="w-14 h-14 rounded-xl bg-[var(--pt-card,#15182A)] hover:bg-white/10 disabled:opacity-30 border border-[var(--pt-border,#29243D)] text-white flex items-center justify-center text-xl font-bold cursor-pointer transition-all active:scale-95 shrink-0 select-none"
+                    aria-label="Decrease quantity"
+                  >
+                    <Minus className="w-6 h-6 stroke-[2.5]" />
+                  </button>
+
+                  <div className="flex-1 relative">
+                    <input
+                      ref={quantityInputRef}
+                      type="number"
+                      min="1"
+                      step="1"
+                      value={quantityInput}
+                      onChange={(e) => {
+                        setQuantityInput(e.target.value);
+                        setValidationError(null);
+                      }}
+                      className="w-full h-14 rounded-xl bg-[var(--pt-bg,#080B12)] border-2 border-[var(--pt-primary,#A020F0)]/60 focus:border-[var(--pt-primary-light,#C084FC)] text-center font-mono font-black text-2xl text-white outline-none shadow-inner tabular-nums transition-colors"
+                    />
+                    <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[var(--pt-text-muted,#737B94)] font-mono text-[10px] uppercase pointer-events-none">
+                      PCS
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => handleStepQuantity(1)}
+                    className="w-14 h-14 rounded-xl pt-btn-primary text-white flex items-center justify-center text-xl font-bold cursor-pointer transition-all active:scale-95 shrink-0 select-none"
+                    aria-label="Increase quantity"
+                  >
+                    <Plus className="w-6 h-6 stroke-[3]" />
+                  </button>
+                </div>
+
+                {/* Quick quantity presets */}
+                <div className="flex items-center gap-1.5 mt-2.5 justify-center flex-wrap">
+                  {[1, 2, 5, 10, 20, 50].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => {
+                        setQuantityInput(String(preset));
+                        setValidationError(null);
+                      }}
+                      className={`h-7 px-2.5 rounded-md font-mono text-[11px] font-bold cursor-pointer transition-all ${
+                        parsedQty === preset
+                          ? 'pt-btn-primary text-white'
+                          : 'bg-[var(--pt-card,#15182A)] hover:bg-white/10 text-[var(--pt-text-secondary,#A3A8BD)] border border-[var(--pt-border,#29243D)]'
+                      }`}
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                  {resolvedMatchedPart &&
+                    typeof resolvedMatchedPart.quantity === 'number' &&
+                    resolvedMatchedPart.quantity > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setQuantityInput(String(resolvedMatchedPart.quantity));
+                          setValidationError(null);
+                        }}
+                        className="h-7 px-2.5 rounded-md bg-[#00D979]/20 hover:bg-[#00D979]/30 border border-[#00D979]/50 text-[#00D979] font-mono text-[11px] font-bold cursor-pointer transition-all"
+                      >
+                        Full ({resolvedMatchedPart.quantity})
+                      </button>
+                    )}
+                </div>
               </div>
             </div>
-          </div>
+          )}
 
           {/* Toggleable Advanced Details */}
           <div className="border border-[var(--pt-border,#29243D)] rounded-xl overflow-hidden bg-[var(--pt-bg-secondary,#101321)]">

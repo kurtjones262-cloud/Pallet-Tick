@@ -105,6 +105,7 @@ export class NodeSqliteD1Adapter implements D1Database {
       safeAddCol('sessions', 'pending_account_bindings_json TEXT');
 
       safeAddCol('deliveries', "business_id TEXT NOT NULL DEFAULT 'biz_default'");
+      safeAddCol('deliveries', 'name TEXT');
       safeAddCol('deliveries', 'version INTEGER NOT NULL DEFAULT 1');
       safeAddCol('deliveries', 'needs_review INTEGER NOT NULL DEFAULT 0');
       safeAddCol('deliveries', 'review_reason TEXT');

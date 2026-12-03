@@ -497,8 +497,9 @@ function renderCommercialHeader(
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(7.5);
     doc.setTextColor(PALETTE.slateBody[0], PALETTE.slateBody[1], PALETTE.slateBody[2]);
-    doc.text(opts.subtitleLine, RIGHT_X, rightY, { align: 'right' });
-    rightY += 3.6;
+    const subLines = doc.splitTextToSize(opts.subtitleLine, 68);
+    doc.text(subLines.slice(0, 2), RIGHT_X, rightY, { align: 'right' });
+    rightY += Math.min(2, subLines.length) * 3.5;
   }
 
   doc.setFont('helvetica', 'normal');
@@ -654,8 +655,11 @@ function renderSingleDeliveryContent(
     headerBadgeLabel = 'COMPLETED';
   }
 
+  const docketNameText = delivery.name?.trim() || '';
   const continuationMeta: PageContinuationMeta = {
-    left: `${branding.businessName}  ·  Docket #${delivery.docketNumber} (${customerSupplierName})`,
+    left: `${branding.businessName}  ·  ${
+      docketNameText ? `${docketNameText} (#${delivery.docketNumber})` : `Docket #${delivery.docketNumber}`
+    } (${customerSupplierName})`,
     right: 'Delivery Verification Report (Continued)',
   };
 
@@ -664,7 +668,7 @@ function renderSingleDeliveryContent(
     y = renderCommercialHeader(doc, branding, {
       documentTitle: 'DELIVERY VERIFICATION REPORT',
       referenceLine: `Docket #${delivery.docketNumber}`,
-      subtitleLine: options?.sectionIndexLabel,
+      subtitleLine: [docketNameText, options?.sectionIndexLabel].filter(Boolean).join('  ·  ') || undefined,
       dateLine: `Delivery Date: ${formatReportDate(delivery.deliveryDate)}`,
       badgeLabel: headerBadgeLabel,
       badgeClassification: headerClassification,
@@ -691,11 +695,16 @@ function renderSingleDeliveryContent(
     );
 
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(11);
+    doc.setFontSize(10.6);
     doc.setTextColor(PALETTE.ink[0], PALETTE.ink[1], PALETTE.ink[2]);
-    doc.text(`Docket #${delivery.docketNumber} — ${customerSupplierName}`, titleX, y + 7.6);
-
+    const sectionHeadingText = docketNameText
+      ? `${docketNameText} (Docket #${delivery.docketNumber}) — ${customerSupplierName}`
+      : `Docket #${delivery.docketNumber} — ${customerSupplierName}`;
     const badgeW = Math.min(48, Math.max(32, headerBadgeLabel.length * 1.85 + 9));
+    const maxSecTitleW = Math.max(60, RIGHT_X - badgeW - 6 - titleX);
+    const secTitleLines = doc.splitTextToSize(sectionHeadingText, maxSecTitleW);
+    doc.text(secTitleLines[0] || sectionHeadingText, titleX, y + 7.6);
+
     drawStatusBadge(doc, RIGHT_X, y + 1.8, badgeW, 5.8, headerBadgeLabel, headerClassification, 'right', 6.3);
 
     y += 11.5;
@@ -710,6 +719,7 @@ function renderSingleDeliveryContent(
   // --------------------------------------------------------------------------
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8.3);
+  const docketNameLines = docketNameText ? doc.splitTextToSize(docketNameText, CONTENT_W - 40) : [];
   const supplierLines = doc.splitTextToSize(customerSupplierName, 56);
   const docketLines = doc.splitTextToSize(delivery.docketNumber || '—', 52);
   const poOrderText = delivery.orderNumber?.trim() || '—';
@@ -724,12 +734,13 @@ function renderSingleDeliveryContent(
     .join(' · ');
   const notesLines = notesText ? doc.splitTextToSize(notesText, CONTENT_W - 28) : [];
 
+  const rowNameH = docketNameLines.length > 0 ? docketNameLines.length * 3.8 + 1.6 : 0;
   const row1Lines = Math.max(docketLines.length, supplierLines.length, 1);
   const row1H = row1Lines * 3.8 + 1.6;
   const row2H = 5.4;
   const row3H = 5.4;
   const row4H = notesLines.length > 0 ? notesLines.length * 3.6 + 2.2 : 0;
-  const metaBoxH = 5.2 + row1H + row2H + row3H + row4H;
+  const metaBoxH = 5.2 + rowNameH + row1H + row2H + row3H + row4H;
 
   doc.setFillColor(PALETTE.surfaceZebra[0], PALETTE.surfaceZebra[1], PALETTE.surfaceZebra[2]);
   doc.setDrawColor(PALETTE.borderLight[0], PALETTE.borderLight[1], PALETTE.borderLight[2]);
@@ -737,6 +748,18 @@ function renderSingleDeliveryContent(
   doc.roundedRect(MARGIN_X, y, CONTENT_W, metaBoxH, 1.5, 1.5, 'FD');
 
   let metaY = y + 4.8;
+  if (docketNameLines.length > 0) {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.2);
+    doc.setTextColor(PALETTE.slateMuted[0], PALETTE.slateMuted[1], PALETTE.slateMuted[2]);
+    doc.text('DOCKET NAME', MARGIN_X + 3.5, metaY);
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.4);
+    doc.setTextColor(PALETTE.ink[0], PALETTE.ink[1], PALETTE.ink[2]);
+    doc.text(docketNameLines, MARGIN_X + 35, metaY);
+    metaY += rowNameH;
+  }
   // Row 1
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(7.2);
@@ -1430,7 +1453,9 @@ export function createDeliveryPdfDoc(delivery: Delivery): jsPDF {
 
   renderSingleDeliveryContent(doc, delivery, branding, pageContinuationHeaders);
 
-  const footerDocRef = `Docket #${delivery.docketNumber}  ·  ${
+  const footerDocRef = `${
+    delivery.name?.trim() ? `${delivery.name.trim()} · ` : ''
+  }Docket #${delivery.docketNumber}  ·  ${
     delivery.supplier || 'Delivery Verification'
   }`;
   applyHeadersAndFooters(doc, branding, pageContinuationHeaders, footerDocRef);
@@ -1648,7 +1673,10 @@ export function createGroupPdfDoc(group: DocketGroup, memberDeliveries: Delivery
 
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(7.2);
-    const docketLines = doc.splitTextToSize(del.docketNumber || '—', 34);
+    const docketCellText = del.name?.trim()
+      ? `${del.docketNumber || '—'}\n${del.name.trim()}`
+      : del.docketNumber || '—';
+    const docketLines = doc.splitTextToSize(docketCellText, 34);
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(7.1);
     const supLines = doc.splitTextToSize(del.supplier || '—', 52);
@@ -1983,6 +2011,7 @@ export function generateDeliveryCsvContent(delivery: Delivery): string {
     'Scanned At',
     'Scanned Via',
     'Docket Number',
+    'Docket Name',
     'Supplier',
   ];
 
@@ -2014,6 +2043,7 @@ export function generateDeliveryCsvContent(delivery: Delivery): string {
       p.scannedAt ? new Date(p.scannedAt).toISOString() : '',
       p.scannedVia ? p.scannedVia.toUpperCase() : '',
       `"${delivery.docketNumber.replace(/"/g, '""')}"`,
+      `"${(delivery.name || '').replace(/"/g, '""')}"`,
       `"${delivery.supplier.replace(/"/g, '""')}"`,
     ];
   });

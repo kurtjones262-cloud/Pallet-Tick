@@ -26,7 +26,8 @@ import {
   apiAddDocketsToGroup,
   apiRemoveDocketFromGroup,
 } from '../services/palletTrackApi';
-import { exportGroupPdf } from '../utils/pdfExport';
+import { exportDeliveryPdf, exportGroupPdf } from '../utils/pdfExport';
+import { deliveryMatchesSmartQuery, HighlightMatch } from '../utils/partSearch';
 
 interface DocketGroupsViewProps {
   groups: DocketGroup[];
@@ -55,12 +56,14 @@ export const DocketGroupsView: React.FC<DocketGroupsViewProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
-  // Detail state
+  // Detail & list rename state
   const [isRenaming, setIsRenaming] = useState(false);
+  const [renamingGroupId, setRenamingGroupId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [isAddDocketsModalOpen, setIsAddDocketsModalOpen] = useState(false);
   const [addSelectedIds, setAddSelectedIds] = useState<string[]>([]);
   const [addSearch, setAddSearch] = useState('');
+  const [groupSearch, setGroupSearch] = useState('');
   const [confirmDeleteGroup, setConfirmDeleteGroup] = useState<DocketGroup | null>(null);
 
   const deliveryMap = useMemo(() => {
@@ -127,23 +130,26 @@ export const DocketGroupsView: React.FC<DocketGroupsViewProps> = ({
     return deliveries.filter((d) => {
       if (existingSet.has(d.id)) return false;
       if (!addSearch.trim()) return true;
-      const q = addSearch.trim().toLowerCase();
-      return (
-        d.docketNumber.toLowerCase().includes(q) ||
-        d.supplier.toLowerCase().includes(q)
-      );
+      return deliveryMatchesSmartQuery(d, addSearch);
     });
   }, [deliveries, selectedGroup, addSearch]);
 
   const filteredCreateDeliveries = useMemo(() => {
     if (!createDocketSearch.trim()) return deliveries;
-    const q = createDocketSearch.trim().toLowerCase();
-    return deliveries.filter(
-      (d) =>
-        d.docketNumber.toLowerCase().includes(q) ||
-        d.supplier.toLowerCase().includes(q)
-    );
+    return deliveries.filter((d) => deliveryMatchesSmartQuery(d, createDocketSearch));
   }, [deliveries, createDocketSearch]);
+
+  const filteredGroups = useMemo(() => {
+    const q = groupSearch.trim().toLowerCase();
+    if (!q) return groups;
+    return groups.filter((g) => {
+      if (g.name.toLowerCase().includes(q)) return true;
+      return (g.deliveryIds || []).some((id) => {
+        const del = deliveryMap.get(id);
+        return del ? deliveryMatchesSmartQuery(del, groupSearch) : false;
+      });
+    });
+  }, [groups, groupSearch, deliveryMap]);
 
   const handleCreateGroup = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -170,14 +176,17 @@ export const DocketGroupsView: React.FC<DocketGroupsViewProps> = ({
     }
   };
 
-  const handleSaveRename = async () => {
-    if (!selectedGroup || !renameValue.trim() || isSubmitting) return;
+  const handleSaveRename = async (targetGroupId?: string) => {
+    const idToRename = targetGroupId || selectedGroup?.id;
+    const cleanName = renameValue.trim().slice(0, 120);
+    if (!idToRename || !cleanName || isSubmitting) return;
     setIsSubmitting(true);
     setErrorBanner(null);
     try {
-      const updated = await apiUpdateGroup(selectedGroup.id, { name: renameValue.trim() });
+      const updated = await apiUpdateGroup(idToRename, { name: cleanName });
       onGroupsChanged(groups.map((g) => (g.id === updated.id ? updated : g)));
       setIsRenaming(false);
+      setRenamingGroupId(null);
     } catch (err: any) {
       setErrorBanner(err?.message || 'Failed to rename docket group');
     } finally {
@@ -280,6 +289,7 @@ export const DocketGroupsView: React.FC<DocketGroupsViewProps> = ({
                         <input
                           type="text"
                           autoFocus
+                          maxLength={120}
                           value={renameValue}
                           onChange={(e) => setRenameValue(e.target.value)}
                           onKeyDown={(e) => {
@@ -290,7 +300,7 @@ export const DocketGroupsView: React.FC<DocketGroupsViewProps> = ({
                         />
                         <button
                           type="button"
-                          onClick={handleSaveRename}
+                          onClick={() => handleSaveRename()}
                           disabled={isSubmitting || !renameValue.trim()}
                           className="h-9 px-3 rounded-lg bg-[#00D979] text-black font-mono font-bold text-xs cursor-pointer"
                         >
@@ -452,7 +462,18 @@ export const DocketGroupsView: React.FC<DocketGroupsViewProps> = ({
 
                           <div className="min-w-0">
                             <div className="flex items-center gap-2 flex-wrap">
-                              <span className="font-mono font-extrabold text-sm text-white">
+                              {del.name && (
+                                <span className="font-bold text-sm text-white truncate max-w-[220px]">
+                                  {del.name}
+                                </span>
+                              )}
+                              <span
+                                className={
+                                  del.name
+                                    ? 'font-mono font-bold text-xs text-[var(--pt-text-secondary,#A3A8BD)] px-1.5 py-0.5 rounded bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)]'
+                                    : 'font-mono font-extrabold text-sm text-white'
+                                }
+                              >
                                 Docket #{del.docketNumber}
                               </span>
                               <span className="text-xs font-bold text-[var(--pt-primary-light,#C084FC)] truncate">
@@ -466,6 +487,16 @@ export const DocketGroupsView: React.FC<DocketGroupsViewProps> = ({
                         </div>
 
                         <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => exportDeliveryPdf(del)}
+                            className="h-9 px-2.5 rounded-xl bg-[var(--pt-bg-secondary,#101321)] hover:bg-white/10 border border-[var(--pt-border,#29243D)] text-xs font-mono font-bold text-white inline-flex items-center gap-1 cursor-pointer transition-colors"
+                            title="Export Docket PDF Report"
+                          >
+                            <Printer className="w-3.5 h-3.5 text-[var(--pt-primary-light,#C084FC)]" />
+                            <span>PDF</span>
+                          </button>
+
                           <button
                             type="button"
                             onClick={() => onOpenDelivery(del)}
@@ -541,9 +572,33 @@ export const DocketGroupsView: React.FC<DocketGroupsViewProps> = ({
               </button>
             </header>
 
+            {groups.length > 0 && (
+              <div className="relative max-w-md">
+                <Search className="w-4 h-4 text-[var(--pt-text-muted,#737B94)] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={groupSearch}
+                  onChange={(e) => setGroupSearch(e.target.value)}
+                  placeholder="Search group name, docket #, docket name, or part #..."
+                  className="w-full h-10 pl-10 pr-9 rounded-xl bg-[var(--pt-card,#15182A)] border border-[var(--pt-border,#29243D)] focus:border-[var(--pt-primary,#A020F0)] text-xs font-mono text-white placeholder:text-[var(--pt-text-muted,#737B94)] outline-none transition-colors"
+                />
+                {groupSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setGroupSearch('')}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--pt-text-muted,#737B94)] hover:text-white p-1 cursor-pointer"
+                    title="Clear search"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            )}
+
             {groups.length > 0 ? (
+              filteredGroups.length > 0 ? (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-                {groups.map((group) => {
+                {filteredGroups.map((group) => {
                   const st = computeGroupStats(group);
                   return (
                     <div
@@ -557,14 +612,52 @@ export const DocketGroupsView: React.FC<DocketGroupsViewProps> = ({
                             <div className="w-10 h-10 rounded-xl bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] text-[var(--pt-primary-light,#C084FC)] flex items-center justify-center shrink-0">
                               <FolderKanban className="w-5 h-5" />
                             </div>
-                            <div className="min-w-0">
-                              <h3 className="font-bold text-base text-white truncate">
-                                {group.name}
-                              </h3>
-                              <p className="text-[11px] font-mono text-[var(--pt-text-secondary,#A3A8BD)]">
-                                {st.docketCount} {st.docketCount === 1 ? 'Docket' : 'Dockets'} ·{' '}
-                                {st.receivedParts} / {st.totalParts} parts verified
-                              </p>
+                            <div className="min-w-0 flex-1">
+                              {renamingGroupId === group.id ? (
+                                <div
+                                  className="flex items-center gap-1.5 flex-wrap"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <input
+                                    type="text"
+                                    autoFocus
+                                    maxLength={120}
+                                    value={renameValue}
+                                    onChange={(e) => setRenameValue(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') handleSaveRename(group.id);
+                                      if (e.key === 'Escape') setRenamingGroupId(null);
+                                    }}
+                                    className="h-8 px-2.5 rounded-lg bg-[var(--pt-bg,#080B12)] border border-[var(--pt-primary,#A020F0)] text-sm font-bold text-white outline-none min-w-[160px] flex-1"
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={isSubmitting || !renameValue.trim()}
+                                    onClick={() => handleSaveRename(group.id)}
+                                    className="h-8 px-2.5 rounded-lg bg-[#00D979] text-black font-mono font-bold text-[11px] cursor-pointer disabled:opacity-50"
+                                  >
+                                    Save
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isSubmitting}
+                                    onClick={() => setRenamingGroupId(null)}
+                                    className="h-8 px-2 rounded-lg bg-[var(--pt-bg-secondary,#101321)] text-[var(--pt-text-secondary,#A3A8BD)] text-[11px] font-mono cursor-pointer"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              ) : (
+                                <>
+                                  <h3 className="font-bold text-base text-white truncate">
+                                    <HighlightMatch text={group.name} query={groupSearch} />
+                                  </h3>
+                                  <p className="text-[11px] font-mono text-[var(--pt-text-secondary,#A3A8BD)]">
+                                    {st.docketCount} {st.docketCount === 1 ? 'Docket' : 'Dockets'} ·{' '}
+                                    {st.receivedParts} / {st.totalParts} parts verified
+                                  </p>
+                                </>
+                              )}
                             </div>
                           </div>
 
@@ -621,19 +714,42 @@ export const DocketGroupsView: React.FC<DocketGroupsViewProps> = ({
                           </button>
                         </div>
 
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteGroup(group)}
-                          className="h-8 w-8 rounded-lg bg-[var(--pt-bg-secondary,#101321)] hover:bg-[#EF4444]/15 border border-[var(--pt-border,#29243D)] hover:border-[#EF4444]/40 text-[var(--pt-text-secondary,#A3A8BD)] hover:text-[#EF4444] flex items-center justify-center cursor-pointer transition-colors"
-                          title="Delete group (keeps dockets)"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRenameValue(group.name);
+                              setRenamingGroupId(group.id);
+                            }}
+                            className="h-8 w-8 rounded-lg bg-[var(--pt-bg-secondary,#101321)] hover:bg-white/10 border border-[var(--pt-border,#29243D)] text-[var(--pt-text-secondary,#A3A8BD)] hover:text-white flex items-center justify-center cursor-pointer transition-colors"
+                            title="Rename group"
+                            aria-label="Rename group"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteGroup(group)}
+                            className="h-8 w-8 rounded-lg bg-[var(--pt-bg-secondary,#101321)] hover:bg-[#EF4444]/15 border border-[var(--pt-border,#29243D)] hover:border-[#EF4444]/40 text-[var(--pt-text-secondary,#A3A8BD)] hover:text-[#EF4444] flex items-center justify-center cursor-pointer transition-colors"
+                            title="Delete group (keeps dockets)"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
                     </div>
                   );
                 })}
               </div>
+              ) : (
+                <div className="rounded-2xl bg-[var(--pt-card,#15182A)] border border-[var(--pt-border,#29243D)] p-8 text-center space-y-2">
+                  <p className="text-sm font-bold text-white">No Matching Docket Groups</p>
+                  <p className="text-xs font-mono text-[var(--pt-text-secondary,#A3A8BD)]">
+                    No groups matched &ldquo;{groupSearch}&rdquo;. Try clearing the search filter.
+                  </p>
+                </div>
+              )
             ) : (
               <div className="rounded-2xl bg-[var(--pt-card,#15182A)] border border-[var(--pt-border,#29243D)] p-10 text-center space-y-3">
                 <div className="w-12 h-12 rounded-2xl bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)] text-[var(--pt-primary-light,#C084FC)] flex items-center justify-center mx-auto">
@@ -696,6 +812,7 @@ export const DocketGroupsView: React.FC<DocketGroupsViewProps> = ({
                   type="text"
                   required
                   autoFocus
+                  maxLength={120}
                   value={newGroupName}
                   onChange={(e) => setNewGroupName(e.target.value)}
                   placeholder="e.g. Morning Steel Delivery / Truck #4"
@@ -717,7 +834,7 @@ export const DocketGroupsView: React.FC<DocketGroupsViewProps> = ({
                       type="text"
                       value={createDocketSearch}
                       onChange={(e) => setCreateDocketSearch(e.target.value)}
-                      placeholder="Filter dockets..."
+                      placeholder="Search docket #, docket name, part #, or supplier..."
                       className="w-full h-9 pl-8 pr-3 rounded-lg bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] text-xs font-mono text-white outline-none"
                     />
                   </div>
@@ -747,7 +864,7 @@ export const DocketGroupsView: React.FC<DocketGroupsViewProps> = ({
                             />
                             <div className="min-w-0">
                               <div className="font-mono font-bold text-xs text-white truncate">
-                                #{del.docketNumber} · {del.supplier}
+                                {del.name ? `${del.name} (#${del.docketNumber})` : `#${del.docketNumber}`} · {del.supplier}
                               </div>
                               <div className="text-[10px] font-mono text-[var(--pt-text-muted,#737B94)]">
                                 {del.deliveryDate} · {del.parts?.length || 0} parts
@@ -818,7 +935,7 @@ export const DocketGroupsView: React.FC<DocketGroupsViewProps> = ({
                   type="text"
                   value={addSearch}
                   onChange={(e) => setAddSearch(e.target.value)}
-                  placeholder="Search available dockets..."
+                  placeholder="Search docket #, docket name, part #, or supplier..."
                   className="w-full h-9 pl-8 pr-3 rounded-lg bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] text-xs font-mono text-white outline-none"
                 />
               </div>
@@ -844,7 +961,7 @@ export const DocketGroupsView: React.FC<DocketGroupsViewProps> = ({
                         />
                         <div className="min-w-0">
                           <div className="font-mono font-bold text-xs text-white truncate">
-                            #{del.docketNumber} · {del.supplier}
+                            {del.name ? `${del.name} (#${del.docketNumber})` : `#${del.docketNumber}`} · {del.supplier}
                           </div>
                           <div className="text-[10px] font-mono text-[var(--pt-text-muted,#737B94)]">
                             {del.deliveryDate} · {del.parts?.length || 0} parts

@@ -1201,7 +1201,10 @@ export async function apiCreateDelivery(delivery: Partial<Delivery>): Promise<De
 /**
  * Update delivery header metadata (status, notes, etc.)
  */
-export async function apiUpdateDelivery(id: string, updates: Partial<Delivery>): Promise<Delivery> {
+export async function apiUpdateDelivery(
+  id: string,
+  updates: Partial<Omit<Delivery, 'name'>> & { name?: string | null }
+): Promise<Delivery> {
   const url = resolveApiUrl(`/api/deliveries/${encodeURIComponent(id)}`);
   const res = await fetch(url, {
     method: 'PATCH',

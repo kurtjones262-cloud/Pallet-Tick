@@ -5,6 +5,7 @@ export interface PartSearchResult {
   part: DeliveryPart;
   deliveryId?: string;
   docketNumber?: string;
+  docketName?: string;
   supplier?: string;
   carrier?: string;
   orderNumber?: string;
@@ -353,6 +354,7 @@ export function searchAllDeliveriesParts(
           part,
           deliveryId: delivery.id,
           docketNumber: delivery.docketNumber,
+          docketName: delivery.name,
           supplier: delivery.supplier,
           carrier: delivery.carrier,
           orderNumber: delivery.orderNumber,
@@ -369,18 +371,22 @@ export function searchAllDeliveriesParts(
 }
 
 /**
- * Checks whether a delivery (docket number, supplier, order number, carrier, notes, or any of its parts)
- * matches a smart search query.
+ * Checks whether a delivery header (docket number, docket name, supplier, order number, carrier, notes, date)
+ * matches a smart search query. Supports "docket 10045", "#10045", delimiter-stripped names/numbers, and leading zeros.
  */
-export function deliveryMatchesSmartQuery(delivery: Delivery, query: string): boolean {
+export function deliveryHeaderMatchesQuery(delivery: Delivery, query: string): boolean {
   const clean = query.trim().toLowerCase();
-  if (!clean) return true;
+  if (!clean) return false;
 
   const tokens = parseSearchTokens(clean);
-  if (tokens.length === 0) return true;
+  if (tokens.length === 0) return false;
 
+  const docketStr = delivery.docketNumber ? String(delivery.docketNumber) : '';
   const headerHaystack = [
-    delivery.docketNumber,
+    delivery.name,
+    docketStr,
+    docketStr ? `docket ${docketStr}` : '',
+    docketStr ? `docket #${docketStr}` : '',
     delivery.supplier,
     delivery.orderNumber,
     delivery.carrier,
@@ -391,25 +397,60 @@ export function deliveryMatchesSmartQuery(delivery: Delivery, query: string): bo
     .join(' ')
     .toLowerCase();
 
-  const strippedDocket = stripPartDelimiters(delivery.docketNumber);
+  const strippedDocket = stripPartDelimiters(docketStr);
+  const strippedDocketName = stripPartDelimiters(delivery.name);
   const strippedOrder = stripPartDelimiters(delivery.orderNumber);
+  const strippedSupplier = stripPartDelimiters(delivery.supplier);
   const strippedQuery = stripPartDelimiters(clean);
+  const numDocket = stripLeadingZerosIfNumeric(strippedDocket);
+  const numQuery = stripLeadingZerosIfNumeric(strippedQuery);
 
-  if (
-    strippedQuery.length >= 2 &&
-    ((strippedDocket && strippedDocket.includes(strippedQuery)) ||
-      (strippedOrder && strippedOrder.includes(strippedQuery)))
-  ) {
-    return true;
+  if (strippedQuery.length >= 1) {
+    if (
+      (strippedDocket &&
+        (strippedDocket === strippedQuery ||
+          (strippedQuery.length >= 2 && strippedDocket.includes(strippedQuery)))) ||
+      (numQuery.length >= 2 && numDocket && numDocket.includes(numQuery)) ||
+      (strippedDocketName &&
+        (strippedDocketName === strippedQuery ||
+          (strippedQuery.length >= 2 && strippedDocketName.includes(strippedQuery)))) ||
+      (strippedQuery.length >= 2 && strippedOrder && strippedOrder.includes(strippedQuery)) ||
+      (strippedQuery.length >= 3 && strippedSupplier && strippedSupplier.includes(strippedQuery))
+    ) {
+      return true;
+    }
   }
 
   // Check if all tokens match the delivery header directly
-  const allMatchHeader = tokens.every((token) => {
+  return tokens.every((token) => {
     if (headerHaystack.includes(token)) return true;
     const st = stripPartDelimiters(token);
-    return Boolean(st && ((strippedDocket && strippedDocket.includes(st)) || (strippedOrder && strippedOrder.includes(st))));
+    if (!st) return false;
+    const numT = stripLeadingZerosIfNumeric(st);
+    return Boolean(
+      (strippedDocket && strippedDocket.includes(st)) ||
+        (numT.length >= 2 && numDocket && numDocket.includes(numT)) ||
+        (strippedDocketName && strippedDocketName.includes(st)) ||
+        (strippedOrder && strippedOrder.includes(st)) ||
+        (strippedSupplier && strippedSupplier.includes(st))
+    );
   });
-  if (allMatchHeader) return true;
+}
+
+/**
+ * Checks whether a delivery (docket number, docket name, supplier, order number, carrier, notes, or any of its parts)
+ * matches a smart search query.
+ */
+export function deliveryMatchesSmartQuery(delivery: Delivery, query: string): boolean {
+  const clean = query.trim().toLowerCase();
+  if (!clean) return true;
+
+  const tokens = parseSearchTokens(clean);
+  if (tokens.length === 0) return true;
+
+  if (deliveryHeaderMatchesQuery(delivery, clean)) {
+    return true;
+  }
 
   // Check if any part in the delivery matches the query
   for (const part of delivery.parts || []) {

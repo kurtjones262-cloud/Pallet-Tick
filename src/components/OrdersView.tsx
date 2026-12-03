@@ -27,12 +27,18 @@ import { Delivery, DeliveryPart, UserRole } from '../types/delivery';
 import {
   getStoredDeliveries,
   updateDelivery,
+  renameDeliveryAuthoritative,
   deleteDeliveryAuthoritative,
   clearAllDocketsAuthoritative,
   getPartVerificationState,
 } from '../utils/storage';
 import { exportDeliveryPdf, formatPartScannersSummary } from '../utils/pdfExport';
-import { filterPartsSmart, deliveryMatchesSmartQuery, HighlightMatch } from '../utils/partSearch';
+import {
+  filterPartsSmart,
+  deliveryMatchesSmartQuery,
+  deliveryHeaderMatchesQuery,
+  HighlightMatch,
+} from '../utils/partSearch';
 import { PartsListEditorModal, PartsEditorMode } from './PartsListEditorModal';
 
 interface OrdersViewProps {
@@ -90,6 +96,9 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     delivery: Delivery;
     mode: PartsEditorMode;
   } | null>(null);
+  const [renamingDeliveryId, setRenamingDeliveryId] = useState<string | null>(null);
+  const [renameDeliveryValue, setRenameDeliveryValue] = useState('');
+  const [isSavingRename, setIsSavingRename] = useState(false);
 
   // Sync with storage updates
   useEffect(() => {
@@ -245,6 +254,36 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     setDeliveries(getStoredDeliveries());
   };
 
+  const handleStartRename = (del: Delivery, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setActionError(null);
+    setRenamingDeliveryId(del.id);
+    setRenameDeliveryValue(del.name || '');
+  };
+
+  const handleSaveDocketRename = async (del: Delivery, e?: React.SyntheticEvent) => {
+    e?.stopPropagation();
+    if (isSavingRename) return;
+    const cleanName = renameDeliveryValue.trim().slice(0, 120);
+    if ((del.name || '') === cleanName) {
+      setRenamingDeliveryId(null);
+      return;
+    }
+    setIsSavingRename(true);
+    setActionError(null);
+    try {
+      const updated = await renameDeliveryAuthoritative(del.id, cleanName || null);
+      setDeliveries(getStoredDeliveries());
+      if (onUpdateDelivery) onUpdateDelivery(updated);
+      else if (activeDelivery?.id === updated.id) onSelectDelivery(updated);
+      setRenamingDeliveryId(null);
+    } catch (err: any) {
+      setActionError(err?.message || 'Failed to rename docket.');
+    } finally {
+      setIsSavingRename(false);
+    }
+  };
+
   return (
     <div className="flex-1 w-full bg-[var(--pt-bg,#080B12)] text-white flex flex-col pb-24">
       <div className="w-full max-w-6xl mx-auto px-3 sm:px-6 pt-3 sm:pt-6 space-y-4 sm:space-y-5">
@@ -353,7 +392,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search full part #, partial digits, docket # or supplier..."
+              placeholder="Search docket #, docket name, part #, or supplier..."
               className="w-full h-11 pl-10 pr-9 rounded-xl bg-[var(--pt-card,#15182A)] border border-[var(--pt-border,#29243D)] focus:border-[var(--pt-primary,#A020F0)] text-xs font-mono text-white placeholder:text-[var(--pt-text-muted,#737B94)] outline-none transition-colors"
             />
             {searchQuery && (
@@ -399,13 +438,18 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
               );
               const palletTotal = Math.max(del.palletCount || 0, uniquePallets.size, 1);
 
-              // Filter parts inside expanded card when user searches
-              const displayedParts = searchQuery.trim()
-                ? filterPartsSmart(parts, searchQuery, {
-                    docketNumber: del.docketNumber,
-                    supplier: del.supplier,
-                  })
-                : parts;
+              // Filter parts inside expanded card when user searches; if user matched the docket header
+              // (e.g. docket name or docket #), keep all parts visible when no individual part narrows it further
+              const displayedParts = (() => {
+                if (!searchQuery.trim()) return parts;
+                const partMatches = filterPartsSmart(parts, searchQuery, {
+                  docketNumber: del.docketNumber,
+                  supplier: del.supplier,
+                });
+                if (partMatches.length > 0) return partMatches;
+                if (deliveryHeaderMatchesQuery(del, searchQuery)) return parts;
+                return partMatches;
+              })();
 
               return (
                 <div
@@ -443,29 +487,92 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                         </div>
 
                         <div className="min-w-0">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="font-mono font-extrabold text-sm sm:text-base text-white">
-                              Docket #{del.docketNumber}
-                            </span>
-                            <span className="text-[var(--pt-text-muted,#737B94)]">•</span>
-                            <span className="font-bold text-sm text-[var(--pt-primary-light,#C084FC)] truncate">
-                              {del.supplier}
-                            </span>
-                            {isActive && (
-                              <span className="text-[10px] font-mono font-bold uppercase px-2 py-0.5 rounded bg-[var(--pt-bg-secondary,#101321)] text-[var(--pt-primary-light,#C084FC)] border border-[var(--pt-primary,#A020F0)]/50">
-                                ACTIVE DOCKET
-                              </span>
-                            )}
-                            {del.needsReview && (
-                              <span
-                                title={del.separationReason || 'OCR split needs review'}
-                                className="text-[10px] font-mono font-bold uppercase px-2 py-0.5 rounded bg-[#F59E0B]/15 text-[#F59E0B] border border-[#F59E0B]/40 inline-flex items-center gap-1"
+                          {renamingDeliveryId === del.id ? (
+                            <div
+                              className="flex items-center gap-1.5 flex-wrap"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <input
+                                type="text"
+                                autoFocus
+                                maxLength={120}
+                                value={renameDeliveryValue}
+                                onChange={(e) => setRenameDeliveryValue(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') handleSaveDocketRename(del, e);
+                                  if (e.key === 'Escape') {
+                                    e.stopPropagation();
+                                    setRenamingDeliveryId(null);
+                                  }
+                                }}
+                                placeholder="Enter docket name (blank to clear)"
+                                className="h-8 px-2.5 rounded-lg bg-[var(--pt-bg,#080B12)] border border-[var(--pt-primary,#A020F0)] text-xs font-semibold text-white outline-none min-w-[180px] sm:min-w-[220px]"
+                              />
+                              <button
+                                type="button"
+                                disabled={isSavingRename}
+                                onClick={(e) => handleSaveDocketRename(del, e)}
+                                className="h-8 px-2.5 rounded-lg bg-[#00D979] text-black font-mono font-bold text-[11px] cursor-pointer disabled:opacity-50"
                               >
-                                <AlertTriangle className="w-3 h-3" />
-                                NEEDS REVIEW
+                                {isSavingRename ? 'Saving...' : 'Save'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isSavingRename}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setRenamingDeliveryId(null);
+                                }}
+                                className="h-8 px-2 rounded-lg bg-[var(--pt-bg-secondary,#101321)] text-[var(--pt-text-secondary,#A3A8BD)] hover:text-white text-[11px] font-mono cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="flex items-center gap-2 flex-wrap">
+                              {del.name && (
+                                <span className="font-bold text-sm sm:text-base text-white truncate max-w-[240px] sm:max-w-[320px]">
+                                  <HighlightMatch text={del.name} query={searchQuery} />
+                                </span>
+                              )}
+                              <span
+                                className={
+                                  del.name
+                                    ? 'font-mono font-bold text-xs text-[var(--pt-text-secondary,#A3A8BD)] px-2 py-0.5 rounded bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)]'
+                                    : 'font-mono font-extrabold text-sm sm:text-base text-white'
+                                }
+                              >
+                                Docket #<HighlightMatch text={del.docketNumber} query={searchQuery} />
                               </span>
-                            )}
-                          </div>
+                              <button
+                                type="button"
+                                onClick={(e) => handleStartRename(del, e)}
+                                className="p-1 rounded-md text-[var(--pt-text-muted,#737B94)] hover:text-white hover:bg-white/10 cursor-pointer transition-colors"
+                                title={del.name ? 'Rename docket' : 'Name docket'}
+                                aria-label={del.name ? 'Rename docket' : 'Name docket'}
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                              </button>
+                              <span className="text-[var(--pt-text-muted,#737B94)]">•</span>
+                              <span className="font-bold text-sm text-[var(--pt-primary-light,#C084FC)] truncate">
+                                <HighlightMatch text={del.supplier} query={searchQuery} />
+                              </span>
+                              {isActive && (
+                                <span className="text-[10px] font-mono font-bold uppercase px-2 py-0.5 rounded bg-[var(--pt-bg-secondary,#101321)] text-[var(--pt-primary-light,#C084FC)] border border-[var(--pt-primary,#A020F0)]/50">
+                                  ACTIVE DOCKET
+                                </span>
+                              )}
+                              {del.needsReview && (
+                                <span
+                                  title={del.separationReason || 'OCR split needs review'}
+                                  className="text-[10px] font-mono font-bold uppercase px-2 py-0.5 rounded bg-[#F59E0B]/15 text-[#F59E0B] border border-[#F59E0B]/40 inline-flex items-center gap-1"
+                                >
+                                  <AlertTriangle className="w-3 h-3" />
+                                  NEEDS REVIEW
+                                </span>
+                              )}
+                            </div>
+                          )}
 
                           <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-[var(--pt-text-secondary,#A3A8BD)] mt-1">
                             <span className="inline-flex items-center gap-1">
@@ -501,6 +608,20 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                         )}
 
                         <div className="flex items-center gap-1.5">
+                          {/* Direct PDF Export (available at any verification stage) */}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              exportDeliveryPdf(del);
+                            }}
+                            className="h-9 px-2.5 sm:px-3 rounded-xl bg-[var(--pt-bg-secondary,#101321)] hover:bg-white/10 border border-[var(--pt-border,#29243D)] text-white font-mono font-bold text-[11px] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                            title="Export PDF Report"
+                          >
+                            <Printer className="w-3.5 h-3.5 text-[var(--pt-primary-light,#C084FC)]" />
+                            <span className="hidden xs:inline">PDF</span>
+                          </button>
+
                           {/* Open Full Order Details & Parts Management */}
                           {onOpenChecklist && (
                             <button

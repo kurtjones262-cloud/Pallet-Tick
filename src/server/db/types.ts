@@ -114,6 +114,7 @@ export interface DeliveryRow {
   id: string;
   business_id?: string | null;
   docket_number: string;
+  name?: string | null;
   supplier: string;
   purchase_order_number: string | null;
   delivery_date: string;

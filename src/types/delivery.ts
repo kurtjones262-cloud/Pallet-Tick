@@ -149,6 +149,7 @@ export interface Delivery {
   id: string;
   businessId?: string;
   docketNumber: string;
+  name?: string;
   supplier: string;
   supplierProfile?: SupplierRuleId;
   deliveryDate: string; // YYYY-MM-DD
@@ -184,6 +185,7 @@ export interface DocketGroup {
 export interface GroupScanConflictCandidate {
   deliveryId: string;
   docketNumber: string;
+  deliveryName?: string;
   supplier: string;
   partId: string;
   partNumber: string;

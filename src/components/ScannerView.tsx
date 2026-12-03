@@ -84,7 +84,7 @@ import {
 import { DuplicateScanModal, DuplicateScanModalData } from './DuplicateScanModal';
 import { detectDuplicateScan } from '../utils/duplicateDetection';
 import { playAudio, triggerHaptic, speakAlert } from '../utils/audioFeedback';
-import { filterPartsSmart, HighlightMatch } from '../utils/partSearch';
+import { filterPartsSmart, deliveryHeaderMatchesQuery, HighlightMatch } from '../utils/partSearch';
 import {
   isIgnoredNonPartQrPayload,
   filterOutIgnoredQrDetections,
@@ -996,6 +996,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           return {
             deliveryId: m.delivery.id,
             docketNumber: m.delivery.docketNumber,
+            deliveryName: m.delivery.name,
             supplier: m.delivery.supplier,
             partId: m.part.id,
             partNumber: m.part.partNumber,
@@ -2456,14 +2457,18 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       ? [delivery]
       : [];
 
-    const results: Array<{ part: DeliveryPart; docketNumber: string }> = [];
+    const results: Array<{ part: DeliveryPart; docketNumber: string; docketName?: string }> = [];
     for (const del of scopedDels) {
-      const matches = filterPartsSmart(del.parts || [], q, {
+      const delParts = del.parts || [];
+      let matches = filterPartsSmart(delParts, q, {
         docketNumber: del.docketNumber,
         supplier: del.supplier,
       });
+      if (matches.length === 0 && deliveryHeaderMatchesQuery(del, q)) {
+        matches = delParts;
+      }
       for (const m of matches) {
-        results.push({ part: m, docketNumber: del.docketNumber });
+        results.push({ part: m, docketNumber: del.docketNumber, docketName: del.name });
         if (results.length >= 12) return results;
       }
     }
@@ -2870,7 +2875,10 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               </span>
             ) : delivery ? (
               <span className="px-2.5 py-0.5 rounded-lg bg-[#15182A]/90 border border-[var(--pt-border,#29243D)] text-white font-mono text-[11px] font-bold truncate max-w-[160px] sm:max-w-[260px]">
-                Docket #{delivery.docketNumber} · {delivery.supplier}
+                {delivery.name
+                  ? `${delivery.name} (#${delivery.docketNumber})`
+                  : `Docket #${delivery.docketNumber}`}{' '}
+                · {delivery.supplier}
               </span>
             ) : (
               <span className="text-[11px] text-zinc-400 font-mono">No scoped target</span>
@@ -3219,7 +3227,11 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                   >
                     <div className="min-w-0">
                       <div className="font-mono font-extrabold text-xs text-white flex items-center gap-2">
-                        <span>Docket #{cand.docketNumber}</span>
+                        <span>
+                          {cand.deliveryName
+                            ? `${cand.deliveryName} (#${cand.docketNumber})`
+                            : `Docket #${cand.docketNumber}`}
+                        </span>
                         <span className="text-[var(--pt-primary-light,#C084FC)] font-semibold truncate">
                           {cand.supplier}
                         </span>
@@ -3481,7 +3493,14 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                               <HighlightMatch text={item.part.partNumber} query={manualCodeInput} />
                               {scanScope?.mode === 'group' && (
                                 <span className="ml-1.5 text-[10px] text-[var(--pt-primary-light,#C084FC)]">
-                                  #{item.docketNumber}
+                                  {item.docketName ? (
+                                    <>
+                                      <HighlightMatch text={item.docketName} query={manualCodeInput} /> (#
+                                      <HighlightMatch text={item.docketNumber} query={manualCodeInput} />)
+                                    </>
+                                  ) : (
+                                    <>#<HighlightMatch text={item.docketNumber} query={manualCodeInput} /></>
+                                  )}
                                 </span>
                               )}
                             </span>

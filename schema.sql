@@ -102,6 +102,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
   id TEXT PRIMARY KEY,
   business_id TEXT NOT NULL DEFAULT 'biz_default',
   docket_number TEXT NOT NULL,
+  name TEXT,
   supplier TEXT NOT NULL,
   purchase_order_number TEXT,
   delivery_date TEXT NOT NULL,

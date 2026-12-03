@@ -74,6 +74,7 @@ export interface EmployeeIdAvailabilityResult {
 export interface CreateDeliveryInput {
   id?: string;
   docketNumber: string;
+  name?: string | null;
   supplier: string;
   purchaseOrderNumber?: string;
   orderNumber?: string;
@@ -134,6 +135,7 @@ export interface CreateDeliveryInput {
 
 export interface UpdateDeliveryInput {
   docketNumber?: string;
+  name?: string | null;
   supplier?: string;
   purchaseOrderNumber?: string;
   deliveryDate?: string;
@@ -400,6 +402,7 @@ export class PalletTrackDbService {
     return {
       id: row.id,
       docketNumber: row.docket_number,
+      name: row.name || undefined,
       supplier: row.supplier,
       orderNumber: row.purchase_order_number || undefined,
       purchaseOrderNumber: row.purchase_order_number || undefined,
@@ -562,6 +565,10 @@ export class PalletTrackDbService {
     const id = input.id || `del_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const now = new Date().toISOString();
     const docketNumber = (input.docketNumber || '').trim();
+    const name =
+      input.name !== undefined && input.name !== null
+        ? String(input.name).trim().slice(0, 120) || null
+        : null;
     const supplier = (input.supplier || 'Standard Supplier').trim();
     const po = input.purchaseOrderNumber || input.orderNumber || null;
     const deliveryDate = (input.deliveryDate || now.slice(0, 10)).trim();
@@ -602,16 +609,17 @@ export class PalletTrackDbService {
       this.db
         .prepare(
           `INSERT INTO deliveries (
-            id, business_id, docket_number, supplier, purchase_order_number, delivery_date,
+            id, business_id, docket_number, name, supplier, purchase_order_number, delivery_date,
             delivery_status, carrier, pallet_count, supplier_profile, notes,
             needs_review, review_reason,
             created_by, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .bind(
           id,
           bizId,
           docketNumber,
+          name,
           supplier,
           po,
           deliveryDate,
@@ -754,6 +762,12 @@ export class PalletTrackDbService {
       updates.deliveryStatus || updates.status || existing.delivery_status;
     const docketNumber =
       updates.docketNumber !== undefined ? updates.docketNumber : existing.docket_number;
+    const name =
+      updates.name !== undefined
+        ? updates.name === null
+          ? null
+          : String(updates.name).trim().slice(0, 120) || null
+        : existing.name ?? null;
     const supplier = updates.supplier !== undefined ? updates.supplier : existing.supplier;
     const po =
       updates.purchaseOrderNumber !== undefined
@@ -779,7 +793,7 @@ export class PalletTrackDbService {
     await this.db
       .prepare(
         `UPDATE deliveries
-         SET docket_number = ?, supplier = ?, purchase_order_number = ?, delivery_date = ?,
+         SET docket_number = ?, name = ?, supplier = ?, purchase_order_number = ?, delivery_date = ?,
              delivery_status = ?, carrier = ?, pallet_count = ?, notes = ?,
              needs_review = ?, review_reason = ?,
              version = COALESCE(version, 1) + 1, updated_at = ?
@@ -787,6 +801,7 @@ export class PalletTrackDbService {
       )
       .bind(
         docketNumber,
+        name,
         supplier,
         po,
         deliveryDate,
@@ -2365,9 +2380,12 @@ export class PalletTrackDbService {
   ) {
     await this.ensureSchemaReady();
     const bizId = this.requireBusinessId(businessId);
-    const cleanName = String(input.name || '').trim();
+    const cleanName = String(input.name || '').trim().slice(0, 120);
     if (!cleanName) {
-      throw new Error('Group name is required.');
+      throw Object.assign(new Error('Group name is required.'), {
+        status: 400,
+        code: 'VALIDATION_ERROR',
+      });
     }
     const id = `grp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const now = new Date().toISOString();
@@ -2418,8 +2436,17 @@ export class PalletTrackDbService {
     }
 
     const now = new Date().toISOString();
-    const nextName =
-      updates.name !== undefined ? String(updates.name).trim() || existing.name : existing.name;
+    let nextName = existing.name;
+    if (updates.name !== undefined) {
+      const trimmedName = String(updates.name ?? '').trim().slice(0, 120);
+      if (!trimmedName) {
+        throw Object.assign(new Error('Group name cannot be empty.'), {
+          status: 400,
+          code: 'VALIDATION_ERROR',
+        });
+      }
+      nextName = trimmedName;
+    }
 
     const stmts: any[] = [
       this.db
@@ -2634,9 +2661,9 @@ export class PalletTrackDbService {
     // Load all member deliveries & their parts scoped to this business
     const placeholders = group.deliveryIds.map(() => '?').join(', ');
     const deliveriesRes = await this.db
-      .prepare(`SELECT id, docket_number, supplier FROM deliveries WHERE business_id = ? AND id IN (${placeholders})`)
+      .prepare(`SELECT id, docket_number, name, supplier FROM deliveries WHERE business_id = ? AND id IN (${placeholders})`)
       .bind(bizId, ...group.deliveryIds)
-      .all<{ id: string; docket_number: string; supplier: string }>();
+      .all<{ id: string; docket_number: string; name?: string | null; supplier: string }>();
     const partsRes = await this.db
       .prepare(
         `SELECT * FROM delivery_parts WHERE business_id = ? AND delivery_id IN (${placeholders}) ORDER BY docket_line_index ASC`
@@ -2653,6 +2680,7 @@ export class PalletTrackDbService {
     type CandidateMatch = {
       deliveryId: string;
       docketNumber: string;
+      deliveryName?: string;
       supplier: string;
       part: DeliveryPartRow;
       matchedMode: 'exact-part' | 'docket-no' | 'exact-item';
@@ -2679,6 +2707,7 @@ export class PalletTrackDbService {
         candidates.push({
           deliveryId: del.id,
           docketNumber: del.docket_number,
+          deliveryName: del.name || undefined,
           supplier: del.supplier,
           part,
           matchedMode,
@@ -2704,6 +2733,7 @@ export class PalletTrackDbService {
         conflictCandidates: candidates.map((c) => ({
           deliveryId: c.deliveryId,
           docketNumber: c.docketNumber,
+          deliveryName: c.deliveryName,
           supplier: c.supplier,
           partId: c.part.id,
           partNumber: c.part.part_number,
@@ -2937,7 +2967,7 @@ export class PalletTrackDbService {
             (SELECT COUNT(*) FROM (SELECT employee_code, sequence_number FROM allocated_employee_ids LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT id, active_business_id, pending_account_bindings_json FROM sessions LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT id, business_id, revision, manually_edited, original_ocr_values, last_edited_by, last_edited_at, version, last_scanned_by_id, last_scanned_by_name FROM delivery_parts LIMIT 1)) +
-            (SELECT COUNT(*) FROM (SELECT id, business_id, version, needs_review, review_reason FROM deliveries LIMIT 1)) +
+            (SELECT COUNT(*) FROM (SELECT id, business_id, name, version, needs_review, review_reason FROM deliveries LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT id, business_id, employee_name, employee_role, event_action, idempotency_key, sequence_number FROM scan_events LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT id, business_id, name FROM docket_groups LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT group_id, delivery_id, business_id FROM docket_group_items LIMIT 1)) +
@@ -3038,6 +3068,7 @@ export class PalletTrackDbService {
           id TEXT PRIMARY KEY,
           business_id TEXT NOT NULL DEFAULT 'biz_default',
           docket_number TEXT NOT NULL,
+          name TEXT,
           supplier TEXT NOT NULL,
           purchase_order_number TEXT,
           delivery_date TEXT NOT NULL,
@@ -3191,6 +3222,7 @@ export class PalletTrackDbService {
         { table: 'sessions', col: 'active_business_id', sql: 'ALTER TABLE sessions ADD COLUMN active_business_id TEXT' },
         { table: 'sessions', col: 'pending_account_bindings_json', sql: 'ALTER TABLE sessions ADD COLUMN pending_account_bindings_json TEXT' },
         { table: 'deliveries', col: 'business_id', sql: "ALTER TABLE deliveries ADD COLUMN business_id TEXT NOT NULL DEFAULT 'biz_default'" },
+        { table: 'deliveries', col: 'name', sql: 'ALTER TABLE deliveries ADD COLUMN name TEXT' },
         { table: 'deliveries', col: 'version', sql: 'ALTER TABLE deliveries ADD COLUMN version INTEGER NOT NULL DEFAULT 1' },
         { table: 'deliveries', col: 'needs_review', sql: 'ALTER TABLE deliveries ADD COLUMN needs_review INTEGER NOT NULL DEFAULT 0' },
         { table: 'deliveries', col: 'review_reason', sql: 'ALTER TABLE deliveries ADD COLUMN review_reason TEXT' },

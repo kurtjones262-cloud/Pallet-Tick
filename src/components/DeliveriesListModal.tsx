@@ -7,6 +7,8 @@ import {
   Loader2,
   Database,
   AlertTriangle,
+  Search,
+  Printer,
 } from 'lucide-react';
 import { Delivery, UserRole } from '../types/delivery';
 import {
@@ -16,6 +18,8 @@ import {
   clearAllDocketsAuthoritative,
 } from '../utils/storage';
 import { exportDeliveryZip, exportAllDeliveriesBackupZip } from '../utils/zipExport';
+import { exportDeliveryPdf } from '../utils/pdfExport';
+import { deliveryMatchesSmartQuery, HighlightMatch } from '../utils/partSearch';
 
 interface DeliveriesListModalProps {
   activeDeliveryId: string | null;
@@ -49,13 +53,15 @@ export const DeliveriesListModal: React.FC<DeliveriesListModalProps> = ({
 
   const [deliveries, setDeliveries] = useState<Delivery[]>(getStoredDeliveries());
   const [filter, setFilter] = useState<'all' | 'receiving' | 'completed'>('all');
+  const [searchQuery, setSearchQuery] = useState('');
   const [exportingId, setExportingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
   const filtered = deliveries.filter((d) => {
-    if (filter === 'all') return true;
-    return d.status === filter;
+    if (filter !== 'all' && d.status !== filter) return false;
+    if (!searchQuery.trim()) return true;
+    return deliveryMatchesSmartQuery(d, searchQuery);
   });
 
   const handleDelete = async (id: string, e: React.MouseEvent) => {
@@ -205,6 +211,30 @@ export const DeliveriesListModal: React.FC<DeliveriesListModalProps> = ({
           </div>
         )}
 
+        {/* Unified Docket & Part Search Bar */}
+        <div className="px-4 pt-3 pb-1 bg-[var(--pt-bg-secondary,#101321)]">
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-[var(--pt-text-muted,#737B94)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search docket #, docket name, part #, or supplier..."
+              className="w-full h-9 pl-8 pr-8 rounded-xl bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] focus:border-[var(--pt-primary,#A020F0)] text-xs font-mono text-white placeholder:text-[var(--pt-text-muted,#737B94)] outline-none"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--pt-text-muted,#737B94)] hover:text-white p-1 cursor-pointer"
+                title="Clear search"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+
         {/* Underline Filter Tabs */}
         <div className="px-4 pt-2 bg-[var(--pt-bg-secondary,#101321)] border-b border-[var(--pt-border,#29243D)] flex items-center gap-5 text-xs font-mono">
           <button
@@ -276,8 +306,15 @@ export const DeliveriesListModal: React.FC<DeliveriesListModalProps> = ({
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
                       <div className="flex items-baseline gap-2 flex-wrap">
-                        <span className="font-mono text-xs font-bold text-[var(--pt-text,#FFFFFF)]">
-                          {d.docketNumber}
+                        <span className="font-mono text-xs font-bold text-[var(--pt-text,#FFFFFF)] truncate">
+                          {d.name ? (
+                            <>
+                              <HighlightMatch text={d.name} query={searchQuery} /> (#
+                              <HighlightMatch text={d.docketNumber} query={searchQuery} />)
+                            </>
+                          ) : (
+                            <HighlightMatch text={d.docketNumber} query={searchQuery} />
+                          )}
                         </span>
                         {isActive && (
                           <span className="font-mono text-[10px] text-[var(--pt-primary-light,#C084FC)] font-semibold">
@@ -292,14 +329,26 @@ export const DeliveriesListModal: React.FC<DeliveriesListModalProps> = ({
                         )}
                       </div>
                       <p className="text-xs font-medium text-[var(--pt-text-secondary,#A3A8BD)] mt-0.5 truncate">
-                        {d.supplier}
+                        <HighlightMatch text={d.supplier} query={searchQuery} />
                       </p>
                     </div>
 
-                    <div className="flex items-center gap-2.5 shrink-0">
+                    <div className="flex items-center gap-2 shrink-0">
                       <span className="font-mono text-xs text-[var(--pt-text,#FFFFFF)] tabular-nums">
                         {received}/{total} ({percent}%)
                       </span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          exportDeliveryPdf(d);
+                        }}
+                        className="h-6 px-1.5 rounded bg-[var(--pt-bg,#080B12)] hover:bg-white/10 border border-[var(--pt-border,#29243D)] text-[10px] font-mono font-bold text-[var(--pt-primary-light,#C084FC)] inline-flex items-center gap-1 transition-colors cursor-pointer"
+                        title="Export PDF Report (available at any stage)"
+                      >
+                        <Printer className="w-3 h-3" />
+                        <span>PDF</span>
+                      </button>
                       <button
                         onClick={(e) => handleExportZip(d, e)}
                         disabled={exportingId === d.id}

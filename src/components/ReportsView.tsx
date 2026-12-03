@@ -429,7 +429,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                 >
                   {deliveries.map((d) => (
                     <option key={d.id} value={d.id}>
-                      #{d.docketNumber} — {d.supplier} ({d.parts?.length || 0} parts)
+                      {d.name ? `${d.name} (#${d.docketNumber})` : `#${d.docketNumber}`} — {d.supplier} ({d.parts?.length || 0} parts)
                     </option>
                   ))}
                 </select>
@@ -684,7 +684,14 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                         key={del.id}
                         className="hover:bg-[var(--pt-bg-secondary,#101321)] transition-colors"
                       >
-                        <td className="py-3 px-3 font-bold text-white">#{del.docketNumber}</td>
+                        <td className="py-3 px-3 font-bold text-white">
+                          <div>{del.name || `#${del.docketNumber}`}</div>
+                          {del.name && (
+                            <div className="text-[10px] text-[var(--pt-text-muted,#737B94)]">
+                              #{del.docketNumber}
+                            </div>
+                          )}
+                        </td>
                         <td className="py-3 px-3 font-sans text-[var(--pt-text-secondary,#A3A8BD)]">
                           {del.supplier}
                         </td>

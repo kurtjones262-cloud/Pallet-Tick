@@ -696,21 +696,32 @@ export function updateDelivery(updated: Delivery): void {
   // Sync to central database only when creating a new delivery or when delivery-level fields change
   if (typeof window !== 'undefined') {
     if (previous) {
-      const metadataChanged =
+      const prevName = (previous.name || '').trim() || undefined;
+      const nextName = (updated.name || '').trim() || undefined;
+      const nameChanged = prevName !== nextName;
+      const otherMetadataChanged =
         previous.status !== updated.status ||
         previous.carrier !== updated.carrier ||
         previous.notes !== updated.notes ||
         previous.docketNumber !== updated.docketNumber ||
         previous.supplier !== updated.supplier;
-      if (metadataChanged) {
+
+      if (otherMetadataChanged) {
         apiUpdateDelivery(updated.id, {
           status: updated.status,
           carrier: updated.carrier,
           notes: updated.notes,
           docketNumber: updated.docketNumber,
           supplier: updated.supplier,
+          ...(nameChanged ? { name: nextName ?? null } : {}),
         }).catch((err) => {
           console.warn('Central database update sync notice:', err?.message || err);
+        });
+      } else if (nameChanged) {
+        apiUpdateDelivery(updated.id, {
+          name: nextName ?? null,
+        }).catch((err) => {
+          console.warn('Central database docket rename sync notice:', err?.message || err);
         });
       }
     } else {
@@ -719,6 +730,35 @@ export function updateDelivery(updated: Delivery): void {
       });
     }
   }
+}
+
+export async function renameDeliveryAuthoritative(
+  id: string,
+  name: string | null
+): Promise<Delivery> {
+  const cleanName = name !== null ? name.trim().slice(0, 120) || null : null;
+  const saved = await apiUpdateDelivery(id, { name: cleanName });
+  const deliveries = getStoredDeliveries();
+  const now = new Date().toISOString();
+  let updatedRecord: Delivery | null = null;
+  const nextDeliveries = deliveries.map((d) => {
+    if (d.id !== id) return d;
+    updatedRecord = {
+      ...d,
+      ...saved,
+      name: saved.name ?? (cleanName || undefined),
+      docketAttachments:
+        saved.docketAttachments && saved.docketAttachments.length > 0
+          ? saved.docketAttachments
+          : d.docketAttachments || [],
+      updatedAt: saved.updatedAt || now,
+    };
+    return updatedRecord;
+  });
+  if (updatedRecord) {
+    saveStoredDeliveries(nextDeliveries);
+  }
+  return updatedRecord || saved;
 }
 
 
@@ -2322,6 +2362,7 @@ export function applyRealtimeEventToDeliveries(
         return {
           ...d,
           ...normalized,
+          name: normalized.name,
           docketAttachments:
             normalized.docketAttachments?.length > 0
               ? normalized.docketAttachments

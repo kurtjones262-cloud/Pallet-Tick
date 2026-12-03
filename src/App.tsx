@@ -46,6 +46,7 @@ import { CreateBusinessModal } from './components/CreateBusinessModal';
 import { AcceptInviteModal } from './components/AcceptInviteModal';
 import { BusinessSelectorView } from './components/BusinessSelectorView';
 import { FirstLoginPasscodeView } from './components/FirstLoginPasscodeView';
+import { BatchGroupPromptModal } from './components/BatchGroupPromptModal';
 import {
   apiGetSession,
   apiLogout,
@@ -118,6 +119,9 @@ export function App() {
   const [isTestSheetOpen, setIsTestSheetOpen] = useState(false);
   const [isUnexpectedOpen, setIsUnexpectedOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [batchGroupPromptDeliveries, setBatchGroupPromptDeliveries] = useState<Delivery[] | null>(
+    null
+  );
 
   // Startup splash screen state
   const [isAppReady, setIsAppReady] = useState(false);
@@ -383,6 +387,7 @@ export function App() {
       setIsUserManagementOpen(false);
       setIsBusinessDetailsOpen(false);
       setIsSettingsOpen(false);
+      setBatchGroupPromptDeliveries(null);
       setCurrentUser(updatedUser);
       setRequiresBusinessSelection(false);
       setActiveTab('dashboard');
@@ -495,6 +500,7 @@ export function App() {
     setIsAcceptInviteOpen(false);
     setIsMigrationModalOpen(false);
     setIsConnectionRequiredOpen(false);
+    setBatchGroupPromptDeliveries(null);
     setActiveTab('dashboard');
 
     // Revoke session server-side in the background without blocking navigation back to LoginView
@@ -846,6 +852,12 @@ export function App() {
         {activeTab === 'checklist' && (
           <ChecklistView
             delivery={activeDelivery}
+            allDeliveries={deliveries}
+            onSelectDelivery={(del) => {
+              setActiveDeliveryId(del.id);
+              setActiveDelivery(del);
+              setChecklistPalletFilter('all');
+            }}
             onUpdateDelivery={handleUpdateDelivery}
             onOpenTestSheet={() => setIsTestSheetOpen(true)}
             onOpenUnexpectedModal={() => setIsUnexpectedOpen(true)}
@@ -878,6 +890,7 @@ export function App() {
               setActiveDeliveryId(createdList[0].id);
               setActiveDelivery(createdList[0]);
               setActiveTab('orders');
+              setBatchGroupPromptDeliveries(createdList);
             } else if (createdList[0]) {
               setActiveDeliveryId(createdList[0].id);
               setActiveDelivery(createdList[0]);
@@ -885,6 +898,27 @@ export function App() {
               setActiveTab('checklist');
             }
           }}
+        />
+      )}
+
+      {batchGroupPromptDeliveries && batchGroupPromptDeliveries.length > 1 && (
+        <BatchGroupPromptModal
+          deliveries={batchGroupPromptDeliveries}
+          onGroupCreated={(createdGroup, startScanning) => {
+            setBatchGroupPromptDeliveries(null);
+            setGroups((prev) => [
+              createdGroup,
+              ...prev.filter((g) => g.id !== createdGroup.id),
+            ]);
+            setSelectedGroupId(createdGroup.id);
+            refreshGroups().catch(() => {});
+            if (startScanning) {
+              openScopedScanner({ mode: 'group', groupId: createdGroup.id });
+            } else {
+              setActiveTab('groups');
+            }
+          }}
+          onKeepSeparate={() => setBatchGroupPromptDeliveries(null)}
         />
       )}
 

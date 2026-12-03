@@ -21,6 +21,7 @@ import {
   Loader2,
   UserCheck,
   X,
+  ArrowUpRight,
 } from 'lucide-react';
 import {
   Delivery,
@@ -30,18 +31,26 @@ import {
 } from '../types/delivery';
 import {
   updateDelivery,
+  renameDeliveryAuthoritative,
   deleteDeliveryAuthoritative,
   getPartVerificationState,
 } from '../utils/storage';
 import { apiUpdateDelivery } from '../services/palletTrackApi';
 import { exportDeliveryPdf, formatPartScannersSummary } from '../utils/pdfExport';
 import { exportDeliveryCsv } from '../utils/csvExport';
-import { filterPartsSmart, HighlightMatch } from '../utils/partSearch';
+import {
+  filterPartsSmart,
+  deliveryHeaderMatchesQuery,
+  deliveryMatchesSmartQuery,
+  HighlightMatch,
+} from '../utils/partSearch';
 import { PartsListEditorModal, PartsEditorMode } from './PartsListEditorModal';
 import { DocketPhotosModal } from './DocketPhotosModal';
 
 interface ChecklistViewProps {
   delivery: Delivery | null;
+  allDeliveries?: Delivery[];
+  onSelectDelivery?: (delivery: Delivery) => void;
   onUpdateDelivery: (updated: Delivery) => void;
   initialPalletFilter?: string;
   onClearPalletFilter?: () => void;
@@ -60,6 +69,8 @@ type OrderDetailsTab = 'parts' | 'pallets' | 'details' | 'activity';
 
 export const ChecklistView: React.FC<ChecklistViewProps> = ({
   delivery,
+  allDeliveries = [],
+  onSelectDelivery,
   onUpdateDelivery,
   initialPalletFilter = 'all',
   onClearPalletFilter,
@@ -93,6 +104,9 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   const [isDeletingDocket, setIsDeletingDocket] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [isMarkingReviewed, setIsMarkingReviewed] = useState(false);
+  const [isRenamingDocket, setIsRenamingDocket] = useState(false);
+  const [renameDocketValue, setRenameDocketValue] = useState('');
+  const [isSavingDocketName, setIsSavingDocketName] = useState(false);
 
   useEffect(() => {
     if (initialPalletFilter) {
@@ -149,7 +163,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
     };
   }, [parts]);
 
-  // Filtered parts list
+  // Filtered parts list (if user searched the current docket's own name/number and no specific part narrowed it, keep parts visible)
   const filteredParts = useMemo(() => {
     const statusAndPalletFiltered = parts.filter((part) => {
       const vState = getPartVerificationState(part);
@@ -163,20 +177,45 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
       return true;
     });
 
-    if (!searchQuery.trim()) return statusAndPalletFiltered;
+    const trimmed = searchQuery.trim();
+    if (!trimmed) return statusAndPalletFiltered;
 
-    return filterPartsSmart(statusAndPalletFiltered, searchQuery, {
+    const partMatches = filterPartsSmart(statusAndPalletFiltered, trimmed, {
       docketNumber: delivery?.docketNumber,
       supplier: delivery?.supplier,
     });
+    if (partMatches.length > 0) return partMatches;
+    if (delivery && deliveryHeaderMatchesQuery(delivery, trimmed)) {
+      return statusAndPalletFiltered;
+    }
+    return partMatches;
   }, [
     parts,
     searchQuery,
     statusFilter,
     selectedPallet,
-    delivery?.docketNumber,
-    delivery?.supplier,
+    delivery,
   ]);
+
+  // Matching dockets across workspace when searching by docket number, docket name, or cross-docket parts
+  const matchingDockets = useMemo(() => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed || allDeliveries.length === 0) return [];
+
+    const results: Array<{ delivery: Delivery; matchedHeader: boolean }> = [];
+    for (const d of allDeliveries) {
+      if (d.id === delivery?.id) continue;
+      const matchedHeader = deliveryHeaderMatchesQuery(d, trimmed);
+      if (matchedHeader) {
+        results.push({ delivery: d, matchedHeader: true });
+      } else if (filteredParts.length === 0 && deliveryMatchesSmartQuery(d, trimmed)) {
+        results.push({ delivery: d, matchedHeader: false });
+      }
+    }
+    // Prioritise header matches (docket number / docket name) first
+    results.sort((a, b) => Number(b.matchedHeader) - Number(a.matchedHeader));
+    return results.slice(0, 8);
+  }, [searchQuery, allDeliveries, delivery?.id, filteredParts.length]);
 
   // Group parts by pallet for the Pallets tab
   const palletGroups = useMemo(() => {
@@ -330,6 +369,26 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
     }
   };
 
+  const handleSaveDocketName = async () => {
+    if (!delivery || isSavingDocketName) return;
+    const cleanName = renameDocketValue.trim().slice(0, 120);
+    if ((delivery.name || '') === cleanName) {
+      setIsRenamingDocket(false);
+      return;
+    }
+    setActionError(null);
+    setIsSavingDocketName(true);
+    try {
+      const updated = await renameDeliveryAuthoritative(delivery.id, cleanName || null);
+      onUpdateDelivery(updated);
+      setIsRenamingDocket(false);
+    } catch (err: any) {
+      setActionError(err?.message || 'Failed to save docket name.');
+    } finally {
+      setIsSavingDocketName(false);
+    }
+  };
+
   if (!delivery) {
     return (
       <div className="flex-1 w-full bg-[var(--pt-bg,#080B12)] text-white p-8 text-center">
@@ -365,28 +424,85 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
               )}
 
               <div className="min-w-0">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span className="font-mono font-extrabold text-base sm:text-lg text-white">
-                    Docket #{delivery.docketNumber}
-                  </span>
-                  <span className="text-[var(--pt-text-muted,#737B94)]">•</span>
-                  <span className="font-bold text-sm sm:text-base text-[var(--pt-primary-light,#C084FC)]">
-                    {delivery.supplier}
-                  </span>
-                  {isCompleted ? (
-                    <span className="px-2.5 py-0.5 rounded-md bg-[#00D979]/15 border border-[#00D979]/50 text-[#00D979] font-mono text-[10px] font-extrabold uppercase">
-                      COMPLETE
+                {isRenamingDocket ? (
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <input
+                      type="text"
+                      autoFocus
+                      maxLength={120}
+                      value={renameDocketValue}
+                      onChange={(e) => setRenameDocketValue(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') handleSaveDocketName();
+                        if (e.key === 'Escape') setIsRenamingDocket(false);
+                      }}
+                      placeholder="Enter docket name (blank to clear)"
+                      className="h-9 px-3 rounded-lg bg-[var(--pt-bg,#080B12)] border border-[var(--pt-primary,#A020F0)] text-sm font-bold text-white outline-none min-w-[200px]"
+                    />
+                    <button
+                      type="button"
+                      disabled={isSavingDocketName}
+                      onClick={handleSaveDocketName}
+                      className="h-9 px-3 rounded-lg bg-[#00D979] text-black font-mono font-bold text-xs cursor-pointer disabled:opacity-50"
+                    >
+                      {isSavingDocketName ? 'Saving...' : 'Save'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSavingDocketName}
+                      onClick={() => setIsRenamingDocket(false)}
+                      className="h-9 px-2.5 rounded-lg bg-[var(--pt-bg-secondary,#101321)] text-[var(--pt-text-secondary,#A3A8BD)] text-xs font-mono cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {delivery.name && (
+                      <span className="font-bold text-base sm:text-lg text-white truncate max-w-[260px] sm:max-w-[360px]">
+                        {delivery.name}
+                      </span>
+                    )}
+                    <span
+                      className={
+                        delivery.name
+                          ? 'font-mono font-bold text-xs text-[var(--pt-text-secondary,#A3A8BD)] px-2 py-0.5 rounded bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)]'
+                          : 'font-mono font-extrabold text-base sm:text-lg text-white'
+                      }
+                    >
+                      Docket #{delivery.docketNumber}
                     </span>
-                  ) : orderStats.receivedLines > 0 ? (
-                    <span className="px-2.5 py-0.5 rounded-md bg-[#078BFF]/15 border border-[#078BFF]/50 text-[#078BFF] font-mono text-[10px] font-extrabold uppercase">
-                      STARTED
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRenameDocketValue(delivery.name || '');
+                        setIsRenamingDocket(true);
+                      }}
+                      className="p-1 rounded-md text-[var(--pt-text-secondary,#A3A8BD)] hover:text-white hover:bg-white/10 cursor-pointer"
+                      title={delivery.name ? 'Rename docket' : 'Name docket'}
+                      aria-label={delivery.name ? 'Rename docket' : 'Name docket'}
+                    >
+                      <Edit3 className="w-3.5 h-3.5" />
+                    </button>
+                    <span className="text-[var(--pt-text-muted,#737B94)]">•</span>
+                    <span className="font-bold text-sm sm:text-base text-[var(--pt-primary-light,#C084FC)]">
+                      {delivery.supplier}
                     </span>
-                  ) : (
-                    <span className="px-2.5 py-0.5 rounded-md bg-[#F59E0B]/15 border border-[#F59E0B]/50 text-[#F59E0B] font-mono text-[10px] font-extrabold uppercase">
-                      INCOMPLETE
-                    </span>
-                  )}
-                </div>
+                    {isCompleted ? (
+                      <span className="px-2.5 py-0.5 rounded-md bg-[#00D979]/15 border border-[#00D979]/50 text-[#00D979] font-mono text-[10px] font-extrabold uppercase">
+                        COMPLETE
+                      </span>
+                    ) : orderStats.receivedLines > 0 ? (
+                      <span className="px-2.5 py-0.5 rounded-md bg-[#078BFF]/15 border border-[#078BFF]/50 text-[#078BFF] font-mono text-[10px] font-extrabold uppercase">
+                        STARTED
+                      </span>
+                    ) : (
+                      <span className="px-2.5 py-0.5 rounded-md bg-[#F59E0B]/15 border border-[#F59E0B]/50 text-[#F59E0B] font-mono text-[10px] font-extrabold uppercase">
+                        INCOMPLETE
+                      </span>
+                    )}
+                  </div>
+                )}
                 <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-[var(--pt-text-secondary,#A3A8BD)] mt-1">
                   <span>Date: {delivery.deliveryDate}</span>
                   <span>•</span>
@@ -441,7 +557,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                 title="Export colour-coded PDF report"
               >
                 <Printer className="w-3.5 h-3.5 text-[var(--pt-primary-light,#C084FC)]" />
-                <span className="hidden sm:inline">PDF</span>
+                <span>PDF</span>
               </button>
 
               {canManageDeletion && isCompleted && (
@@ -581,7 +697,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                     type="text"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Search full part #, partial digits, description or item No..."
+                    placeholder="Search part #, description, docket #, or docket name..."
                     className="w-full h-10 pl-9 pr-9 bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] focus:border-[var(--pt-primary,#A020F0)] rounded-xl text-xs font-mono text-white placeholder:text-[var(--pt-text-muted,#737B94)] outline-none"
                   />
                   {searchQuery && (
@@ -660,6 +776,87 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                       {pal}
                     </button>
                   ))}
+                </div>
+              )}
+
+              {/* Unified Search: Matching Dockets by Docket Number, Docket Name, or Cross-Docket Parts */}
+              {searchQuery.trim() && matchingDockets.length > 0 && (
+                <div className="pt-2 border-t border-[var(--pt-border,#29243D)] space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-wider text-[var(--pt-primary-light,#C084FC)] font-bold">
+                    <span>Matching Dockets ({matchingDockets.length})</span>
+                    <span className="text-[var(--pt-text-muted,#737B94)]">
+                      Tap to open or export PDF
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {matchingDockets.map(({ delivery: matchDel, matchedHeader }) => {
+                      const dParts = matchDel.parts || [];
+                      const dTotal = dParts.length;
+                      const dReceived = dParts.filter((p) => p.status === 'received').length;
+                      const dDone =
+                        matchDel.status === 'completed' || (dTotal > 0 && dReceived === dTotal);
+                      return (
+                        <div
+                          key={matchDel.id}
+                          onClick={() => onSelectDelivery?.(matchDel)}
+                          className="p-2.5 rounded-xl bg-[var(--pt-bg,#080B12)] hover:bg-white/[0.04] border border-[var(--pt-border,#29243D)] hover:border-[var(--pt-primary,#A020F0)] flex items-center justify-between gap-2.5 cursor-pointer transition-colors"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {matchDel.name && (
+                                <span className="font-bold text-xs text-white truncate max-w-[160px]">
+                                  <HighlightMatch text={matchDel.name} query={searchQuery} />
+                                </span>
+                              )}
+                              <span className="font-mono font-bold text-xs text-[var(--pt-primary-light,#C084FC)]">
+                                #<HighlightMatch text={matchDel.docketNumber} query={searchQuery} />
+                              </span>
+                              <span
+                                className={`text-[9px] font-mono font-bold uppercase px-1.5 py-0.2 rounded ${
+                                  dDone
+                                    ? 'bg-[#00D979]/15 text-[#00D979]'
+                                    : dReceived > 0
+                                    ? 'bg-[#078BFF]/15 text-[#078BFF]'
+                                    : 'bg-[#F59E0B]/15 text-[#F59E0B]'
+                                }`}
+                              >
+                                {dReceived}/{dTotal}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-[var(--pt-text-secondary,#A3A8BD)] truncate mt-0.5">
+                              <HighlightMatch text={matchDel.supplier} query={searchQuery} />
+                              {!matchedHeader && (
+                                <span className="text-[10px] text-[var(--pt-text-muted,#737B94)]">
+                                  {' '}
+                                  · part match
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                exportDeliveryPdf(matchDel);
+                              }}
+                              className="h-7 px-2 rounded-lg bg-[var(--pt-card,#15182A)] hover:bg-white/10 border border-[var(--pt-border,#29243D)] text-[10px] font-mono font-bold text-white inline-flex items-center gap-1 cursor-pointer"
+                              title="Export PDF Report"
+                            >
+                              <Printer className="w-3 h-3 text-[var(--pt-primary-light,#C084FC)]" />
+                              <span>PDF</span>
+                            </button>
+                            {onSelectDelivery && (
+                              <span className="w-7 h-7 rounded-lg bg-[var(--pt-card,#15182A)] border border-[var(--pt-border,#29243D)] text-[var(--pt-primary-light,#C084FC)] flex items-center justify-center">
+                                <ArrowUpRight className="w-3.5 h-3.5" />
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
             </div>
@@ -1024,7 +1221,28 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
               SHIPMENT &amp; DOCKET METADATA
             </h3>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 font-mono text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 font-mono text-xs">
+              <div className="p-3.5 rounded-xl bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[10px] text-[var(--pt-text-muted,#737B94)] uppercase">
+                    Docket Name
+                  </div>
+                  <div className="text-sm font-bold text-white mt-0.5 truncate">
+                    {delivery.name || '—'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRenameDocketValue(delivery.name || '');
+                    setIsRenamingDocket(true);
+                  }}
+                  className="p-1.5 rounded-lg bg-[var(--pt-bg-secondary,#101321)] hover:bg-white/10 text-[var(--pt-text-secondary,#A3A8BD)] hover:text-white cursor-pointer shrink-0"
+                  title={delivery.name ? 'Rename docket' : 'Name docket'}
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                </button>
+              </div>
               <div className="p-3.5 rounded-xl bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)]">
                 <div className="text-[10px] text-[var(--pt-text-muted,#737B94)] uppercase">
                   Docket Number

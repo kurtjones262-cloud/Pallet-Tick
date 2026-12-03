@@ -163,7 +163,11 @@ export const Navbar: React.FC<NavbarProps> = ({
                 className="flex items-center gap-1.5 py-1 px-2.5 rounded-lg bg-[var(--pt-bg-secondary,#101321)] hover:bg-[var(--pt-card,#15182A)] text-white transition-colors text-xs font-mono font-semibold truncate max-w-[130px] sm:max-w-[200px] cursor-pointer border border-[var(--pt-border,#29243D)]"
                 title="Switch active delivery docket"
               >
-                <span className="truncate">#{activeDelivery.docketNumber}</span>
+                <span className="truncate">
+                  {activeDelivery.name
+                    ? `${activeDelivery.name} (#${activeDelivery.docketNumber})`
+                    : `#${activeDelivery.docketNumber}`}
+                </span>
                 <span className="text-[10px] text-[var(--pt-text-secondary,#A3A8BD)] hidden sm:inline truncate">
                   ({activeDelivery.supplier})
                 </span>

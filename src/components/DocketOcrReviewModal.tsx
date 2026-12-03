@@ -63,6 +63,7 @@ interface DocketOcrReviewModalProps {
 interface DocketReviewDraft {
   draftId: string;
   docketNumber: string;
+  name: string;
   supplierRule: SupplierRuleId;
   supplier: string;
   deliveryDate: string;
@@ -109,6 +110,7 @@ function buildInitialDrafts(
     return {
       draftId: `draft_${idx}_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
       docketNumber: rule === 'gci' ? (src.docketNumber || '') : (src.docketNumber || `DK-${1001 + idx}`),
+      name: String((src as any).name || ''),
       supplierRule: rule,
       supplier:
         src.supplier &&
@@ -388,6 +390,7 @@ export const DocketOcrReviewModal: React.FC<DocketOcrReviewModalProps> = ({
       ).sort((a, b) => a - b);
       const merged: DocketReviewDraft = {
         ...previous,
+        name: previous.name || current.name,
         sourcePageNumbers: mergedPages,
         missingRowNumbers: Array.from(
           new Set([...previous.missingRowNumbers, ...current.missingRowNumbers])
@@ -474,6 +477,9 @@ export const DocketOcrReviewModal: React.FC<DocketOcrReviewModalProps> = ({
         for (const remaining of manualByItemNo.values()) merged.push(remaining);
         for (const extra of extraManualRows) merged.push(extra);
         rebuilt[0].items = merged;
+        if (activeDraft.name.trim()) {
+          rebuilt[0].name = activeDraft.name;
+        }
       }
 
       setDrafts(rebuilt);
@@ -700,6 +706,7 @@ export const DocketOcrReviewModal: React.FC<DocketOcrReviewModalProps> = ({
         const newDelivery: Delivery = {
           id: deliveryId,
           docketNumber: draft.docketNumber.trim().toUpperCase(),
+          name: draft.name.trim().slice(0, 120) || undefined,
           supplier: draft.supplier.trim() || SUPPLIER_RULES[draft.supplierRule].name,
           supplierProfile: draft.supplierRule,
           deliveryDate: draft.deliveryDate,
@@ -793,7 +800,9 @@ export const DocketOcrReviewModal: React.FC<DocketOcrReviewModalProps> = ({
               )}
             </div>
             <p className="text-[11px] text-zinc-500 mt-0.5">
-              Each distinct docket number creates an independent delivery docket record. Review parts and metadata before saving.
+              {drafts.length > 1
+                ? 'Each distinct docket number saves as its own record for completion and PDF reports. After saving, you can optionally group them for combined scanning.'
+                : 'Each distinct docket number creates an independent delivery docket record. Review parts and metadata before saving.'}
             </p>
           </div>
 
@@ -871,7 +880,11 @@ export const DocketOcrReviewModal: React.FC<DocketOcrReviewModalProps> = ({
                     }`}
                   >
                     <FileText className="w-3 h-3" />
-                    <span>{d.docketNumber || `Docket ${idx + 1}`}</span>
+                    <span>
+                      {d.name.trim()
+                        ? `${d.name.trim()} (${d.docketNumber || `Docket ${idx + 1}`})`
+                        : d.docketNumber || `Docket ${idx + 1}`}
+                    </span>
                     <span className="text-[10px] opacity-75">
                       ({d.items.length} parts · P{d.sourcePageNumbers.join(',')})
                     </span>
@@ -1028,7 +1041,23 @@ export const DocketOcrReviewModal: React.FC<DocketOcrReviewModalProps> = ({
           <div className="flex-1 flex flex-col overflow-y-auto">
             {/* Header Metadata Form */}
             <div className="p-3.5 bg-white border-b border-[#E4E3DE] space-y-2.5 text-xs">
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+              <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5">
+                <div>
+                  <label className="text-[10px] font-mono uppercase text-zinc-400 block mb-1">
+                    Docket Name (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={120}
+                    value={activeDraft.name}
+                    onChange={(e) =>
+                      updateActiveDraft((d) => ({ ...d, name: e.target.value }))
+                    }
+                    placeholder="e.g. Frame Pack 1"
+                    className="w-full h-8 px-2.5 text-xs font-medium bg-white border border-[#E4E3DE] focus:border-zinc-500 rounded-[3px] text-[#18181B] outline-none"
+                  />
+                </div>
+
                 <div>
                   <label className="text-[10px] font-mono uppercase text-zinc-400 block mb-1">
                     Docket / Ref #

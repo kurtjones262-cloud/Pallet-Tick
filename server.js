@@ -2777,6 +2777,7 @@ var NodeSqliteD1Adapter = class {
       safeAddCol("sessions", "active_business_id TEXT");
       safeAddCol("sessions", "pending_account_bindings_json TEXT");
       safeAddCol("deliveries", "business_id TEXT NOT NULL DEFAULT 'biz_default'");
+      safeAddCol("deliveries", "name TEXT");
       safeAddCol("deliveries", "version INTEGER NOT NULL DEFAULT 1");
       safeAddCol("deliveries", "needs_review INTEGER NOT NULL DEFAULT 0");
       safeAddCol("deliveries", "review_reason TEXT");
@@ -3249,6 +3250,7 @@ var PalletTrackDbService = class _PalletTrackDbService {
     return {
       id: row.id,
       docketNumber: row.docket_number,
+      name: row.name || void 0,
       supplier: row.supplier,
       orderNumber: row.purchase_order_number || void 0,
       purchaseOrderNumber: row.purchase_order_number || void 0,
@@ -3371,6 +3373,7 @@ var PalletTrackDbService = class _PalletTrackDbService {
     const id = input.id || `del_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const docketNumber = (input.docketNumber || "").trim();
+    const name = input.name !== void 0 && input.name !== null ? String(input.name).trim().slice(0, 120) || null : null;
     const supplier = (input.supplier || "Standard Supplier").trim();
     const po = input.purchaseOrderNumber || input.orderNumber || null;
     const deliveryDate = (input.deliveryDate || now.slice(0, 10)).trim();
@@ -3400,15 +3403,16 @@ var PalletTrackDbService = class _PalletTrackDbService {
     stmts.push(
       this.db.prepare(
         `INSERT INTO deliveries (
-            id, business_id, docket_number, supplier, purchase_order_number, delivery_date,
+            id, business_id, docket_number, name, supplier, purchase_order_number, delivery_date,
             delivery_status, carrier, pallet_count, supplier_profile, notes,
             needs_review, review_reason,
             created_by, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).bind(
         id,
         bizId,
         docketNumber,
+        name,
         supplier,
         po,
         deliveryDate,
@@ -3526,6 +3530,7 @@ var PalletTrackDbService = class _PalletTrackDbService {
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const deliveryStatus = updates.deliveryStatus || updates.status || existing.delivery_status;
     const docketNumber = updates.docketNumber !== void 0 ? updates.docketNumber : existing.docket_number;
+    const name = updates.name !== void 0 ? updates.name === null ? null : String(updates.name).trim().slice(0, 120) || null : existing.name ?? null;
     const supplier = updates.supplier !== void 0 ? updates.supplier : existing.supplier;
     const po = updates.purchaseOrderNumber !== void 0 ? updates.purchaseOrderNumber : existing.purchase_order_number;
     const deliveryDate = updates.deliveryDate !== void 0 ? updates.deliveryDate : existing.delivery_date;
@@ -3536,13 +3541,14 @@ var PalletTrackDbService = class _PalletTrackDbService {
     const reviewReason = updates.separationReason !== void 0 ? updates.separationReason : existing.review_reason ?? null;
     await this.db.prepare(
       `UPDATE deliveries
-         SET docket_number = ?, supplier = ?, purchase_order_number = ?, delivery_date = ?,
+         SET docket_number = ?, name = ?, supplier = ?, purchase_order_number = ?, delivery_date = ?,
              delivery_status = ?, carrier = ?, pallet_count = ?, notes = ?,
              needs_review = ?, review_reason = ?,
              version = COALESCE(version, 1) + 1, updated_at = ?
          WHERE id = ? AND business_id = ?`
     ).bind(
       docketNumber,
+      name,
       supplier,
       po,
       deliveryDate,
@@ -4582,9 +4588,12 @@ var PalletTrackDbService = class _PalletTrackDbService {
   async createGroup(input, businessId) {
     await this.ensureSchemaReady();
     const bizId = this.requireBusinessId(businessId);
-    const cleanName = String(input.name || "").trim();
+    const cleanName = String(input.name || "").trim().slice(0, 120);
     if (!cleanName) {
-      throw new Error("Group name is required.");
+      throw Object.assign(new Error("Group name is required."), {
+        status: 400,
+        code: "VALIDATION_ERROR"
+      });
     }
     const id = `grp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const now = (/* @__PURE__ */ new Date()).toISOString();
@@ -4615,7 +4624,17 @@ var PalletTrackDbService = class _PalletTrackDbService {
       throw new Error(`Docket group not found: ${groupId}`);
     }
     const now = (/* @__PURE__ */ new Date()).toISOString();
-    const nextName = updates.name !== void 0 ? String(updates.name).trim() || existing.name : existing.name;
+    let nextName = existing.name;
+    if (updates.name !== void 0) {
+      const trimmedName = String(updates.name ?? "").trim().slice(0, 120);
+      if (!trimmedName) {
+        throw Object.assign(new Error("Group name cannot be empty."), {
+          status: 400,
+          code: "VALIDATION_ERROR"
+        });
+      }
+      nextName = trimmedName;
+    }
     const stmts = [
       this.db.prepare("UPDATE docket_groups SET name = ?, updated_at = ? WHERE id = ? AND business_id = ?").bind(nextName, now, groupId, bizId)
     ];
@@ -4753,7 +4772,7 @@ var PalletTrackDbService = class _PalletTrackDbService {
       };
     }
     const placeholders = group.deliveryIds.map(() => "?").join(", ");
-    const deliveriesRes = await this.db.prepare(`SELECT id, docket_number, supplier FROM deliveries WHERE business_id = ? AND id IN (${placeholders})`).bind(bizId, ...group.deliveryIds).all();
+    const deliveriesRes = await this.db.prepare(`SELECT id, docket_number, name, supplier FROM deliveries WHERE business_id = ? AND id IN (${placeholders})`).bind(bizId, ...group.deliveryIds).all();
     const partsRes = await this.db.prepare(
       `SELECT * FROM delivery_parts WHERE business_id = ? AND delivery_id IN (${placeholders}) ORDER BY docket_line_index ASC`
     ).bind(bizId, ...group.deliveryIds).all();
@@ -4781,6 +4800,7 @@ var PalletTrackDbService = class _PalletTrackDbService {
         candidates.push({
           deliveryId: del.id,
           docketNumber: del.docket_number,
+          deliveryName: del.name || void 0,
           supplier: del.supplier,
           part,
           matchedMode
@@ -4804,6 +4824,7 @@ var PalletTrackDbService = class _PalletTrackDbService {
         conflictCandidates: candidates.map((c) => ({
           deliveryId: c.deliveryId,
           docketNumber: c.docketNumber,
+          deliveryName: c.deliveryName,
           supplier: c.supplier,
           partId: c.part.id,
           partNumber: c.part.part_number,
@@ -4994,7 +5015,7 @@ var PalletTrackDbService = class _PalletTrackDbService {
             (SELECT COUNT(*) FROM (SELECT employee_code, sequence_number FROM allocated_employee_ids LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT id, active_business_id, pending_account_bindings_json FROM sessions LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT id, business_id, revision, manually_edited, original_ocr_values, last_edited_by, last_edited_at, version, last_scanned_by_id, last_scanned_by_name FROM delivery_parts LIMIT 1)) +
-            (SELECT COUNT(*) FROM (SELECT id, business_id, version, needs_review, review_reason FROM deliveries LIMIT 1)) +
+            (SELECT COUNT(*) FROM (SELECT id, business_id, name, version, needs_review, review_reason FROM deliveries LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT id, business_id, employee_name, employee_role, event_action, idempotency_key, sequence_number FROM scan_events LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT id, business_id, name FROM docket_groups LIMIT 1)) +
             (SELECT COUNT(*) FROM (SELECT group_id, delivery_id, business_id FROM docket_group_items LIMIT 1)) +
@@ -5092,6 +5113,7 @@ var PalletTrackDbService = class _PalletTrackDbService {
           id TEXT PRIMARY KEY,
           business_id TEXT NOT NULL DEFAULT 'biz_default',
           docket_number TEXT NOT NULL,
+          name TEXT,
           supplier TEXT NOT NULL,
           purchase_order_number TEXT,
           delivery_date TEXT NOT NULL,
@@ -5242,6 +5264,7 @@ var PalletTrackDbService = class _PalletTrackDbService {
         { table: "sessions", col: "active_business_id", sql: "ALTER TABLE sessions ADD COLUMN active_business_id TEXT" },
         { table: "sessions", col: "pending_account_bindings_json", sql: "ALTER TABLE sessions ADD COLUMN pending_account_bindings_json TEXT" },
         { table: "deliveries", col: "business_id", sql: "ALTER TABLE deliveries ADD COLUMN business_id TEXT NOT NULL DEFAULT 'biz_default'" },
+        { table: "deliveries", col: "name", sql: "ALTER TABLE deliveries ADD COLUMN name TEXT" },
         { table: "deliveries", col: "version", sql: "ALTER TABLE deliveries ADD COLUMN version INTEGER NOT NULL DEFAULT 1" },
         { table: "deliveries", col: "needs_review", sql: "ALTER TABLE deliveries ADD COLUMN needs_review INTEGER NOT NULL DEFAULT 0" },
         { table: "deliveries", col: "review_reason", sql: "ALTER TABLE deliveries ADD COLUMN review_reason TEXT" },
@@ -9398,6 +9421,12 @@ async function handlePalletTrackApiRequest(request, db, env) {
         if (!body || !body.docketNumber) {
           return errorResponse("Missing required delivery docketNumber", 400);
         }
+        if (body.name !== void 0 && body.name !== null && typeof body.name !== "string") {
+          return errorResponse("Docket name must be a string.", 400, "VALIDATION_ERROR");
+        }
+        if (typeof body.name === "string" && body.name.trim().length > 120) {
+          return errorResponse("Docket name must be 120 characters or fewer.", 400, "VALIDATION_ERROR");
+        }
         body.createdBy = currentUser.id;
         try {
           const created = await service.createDelivery(body, businessId);
@@ -9483,19 +9512,31 @@ async function handlePalletTrackApiRequest(request, db, env) {
           return jsonResponse(delivery);
         }
         if (method === "PUT" || method === "PATCH") {
-          if (isEmployeeRole(currentUser.role)) {
+          const body = await request.json().catch(() => ({}));
+          if (!body || typeof body !== "object" || Array.isArray(body)) {
+            return errorResponse("Invalid delivery update payload.", 400, "VALIDATION_ERROR");
+          }
+          if (body.name !== void 0 && body.name !== null && typeof body.name !== "string") {
+            return errorResponse("Docket name must be a string.", 400, "VALIDATION_ERROR");
+          }
+          if (typeof body.name === "string" && body.name.trim().length > 120) {
+            return errorResponse("Docket name must be 120 characters or fewer.", 400, "VALIDATION_ERROR");
+          }
+          const definedKeys = Object.keys(body).filter((k) => body[k] !== void 0);
+          const isNameOnlyUpdate = definedKeys.length > 0 && definedKeys.every((k) => k === "name");
+          if (isEmployeeRole(currentUser.role) && !isNameOnlyUpdate) {
             return errorResponse(
               "Forbidden: Employees cannot modify delivery headers or status.",
               403,
               "FORBIDDEN"
             );
           }
-          const body = await request.json().catch(() => ({}));
           const prevDelivery = await service.getDeliveryById(deliveryId, businessId);
           if (!prevDelivery) {
             return errorResponse(`Delivery not found: ${deliveryId}`, 404, "NOT_FOUND");
           }
-          const updated = await service.updateDelivery(deliveryId, body, businessId);
+          const updatePayload = isEmployeeRole(currentUser.role) ? { name: body.name } : body;
+          const updated = await service.updateDelivery(deliveryId, updatePayload, businessId);
           if (updated) {
             const prevStatus = prevDelivery?.status || prevDelivery?.deliveryStatus;
             const nextStatus = updated.status || updated.deliveryStatus;
@@ -9834,12 +9875,15 @@ async function handlePalletTrackApiRequest(request, db, env) {
       }
       if (method === "POST") {
         const body = await request.json().catch(() => ({}));
-        if (!body?.name || !String(body.name).trim()) {
-          return errorResponse("Group name is required.", 400);
+        if (typeof body?.name !== "string" || !body.name.trim()) {
+          return errorResponse("Group name is required.", 400, "VALIDATION_ERROR");
+        }
+        if (body.name.trim().length > 120) {
+          return errorResponse("Group name must be 120 characters or fewer.", 400, "VALIDATION_ERROR");
         }
         const created = await service.createGroup(
           {
-            name: String(body.name).trim(),
+            name: body.name.trim(),
             deliveryIds: Array.isArray(body.deliveryIds) ? body.deliveryIds : [],
             createdBy: currentUser.id
           },
@@ -9873,12 +9917,20 @@ async function handlePalletTrackApiRequest(request, db, env) {
         }
         if (method === "PATCH" || method === "PUT") {
           const body = await request.json().catch(() => ({}));
+          if (body?.name !== void 0) {
+            if (typeof body.name !== "string" || !body.name.trim()) {
+              return errorResponse("Group name cannot be empty.", 400, "VALIDATION_ERROR");
+            }
+            if (body.name.trim().length > 120) {
+              return errorResponse("Group name must be 120 characters or fewer.", 400, "VALIDATION_ERROR");
+            }
+          }
           try {
             const updated = await service.updateGroup(
               groupId,
               {
-                name: body.name,
-                deliveryIds: Array.isArray(body.deliveryIds) ? body.deliveryIds : void 0
+                name: body?.name,
+                deliveryIds: Array.isArray(body?.deliveryIds) ? body.deliveryIds : void 0
               },
               businessId,
               currentUser.id
@@ -9893,7 +9945,8 @@ async function handlePalletTrackApiRequest(request, db, env) {
             });
             return jsonResponse({ ...updated, sequenceNumber: rtEvent.sequenceNumber });
           } catch (err) {
-            return errorResponse(err?.message || "Failed to update docket group", 404, "NOT_FOUND");
+            const { status, code } = resolveErrorStatus(err, 404);
+            return errorResponse(err?.message || "Failed to update docket group", status, code);
           }
         }
         if (method === "DELETE") {

@@ -883,6 +883,12 @@ export async function handlePalletTrackApiRequest(
         if (!body || !body.docketNumber) {
           return errorResponse('Missing required delivery docketNumber', 400);
         }
+        if (body.name !== undefined && body.name !== null && typeof body.name !== 'string') {
+          return errorResponse('Docket name must be a string.', 400, 'VALIDATION_ERROR');
+        }
+        if (typeof body.name === 'string' && body.name.trim().length > 120) {
+          return errorResponse('Docket name must be 120 characters or fewer.', 400, 'VALIDATION_ERROR');
+        }
         body.createdBy = currentUser.id;
         try {
           const created = await service.createDelivery(body, businessId);
@@ -979,7 +985,20 @@ export async function handlePalletTrackApiRequest(
         }
 
         if (method === 'PUT' || method === 'PATCH') {
-          if (isEmployeeRole(currentUser.role)) {
+          const body: any = await request.json().catch(() => ({}));
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            return errorResponse('Invalid delivery update payload.', 400, 'VALIDATION_ERROR');
+          }
+          if (body.name !== undefined && body.name !== null && typeof body.name !== 'string') {
+            return errorResponse('Docket name must be a string.', 400, 'VALIDATION_ERROR');
+          }
+          if (typeof body.name === 'string' && body.name.trim().length > 120) {
+            return errorResponse('Docket name must be 120 characters or fewer.', 400, 'VALIDATION_ERROR');
+          }
+          const definedKeys = Object.keys(body).filter((k) => body[k] !== undefined);
+          const isNameOnlyUpdate = definedKeys.length > 0 && definedKeys.every((k) => k === 'name');
+
+          if (isEmployeeRole(currentUser.role) && !isNameOnlyUpdate) {
             return errorResponse(
               'Forbidden: Employees cannot modify delivery headers or status.',
               403,
@@ -987,12 +1006,14 @@ export async function handlePalletTrackApiRequest(
             );
           }
 
-          const body: any = await request.json().catch(() => ({}));
           const prevDelivery = await service.getDeliveryById(deliveryId, businessId);
           if (!prevDelivery) {
             return errorResponse(`Delivery not found: ${deliveryId}`, 404, 'NOT_FOUND');
           }
-          const updated = await service.updateDelivery(deliveryId, body, businessId);
+          const updatePayload = isEmployeeRole(currentUser.role)
+            ? { name: body.name }
+            : body;
+          const updated = await service.updateDelivery(deliveryId, updatePayload, businessId);
           if (updated) {
             const prevStatus = prevDelivery?.status || (prevDelivery as any)?.deliveryStatus;
             const nextStatus = updated.status || (updated as any).deliveryStatus;
@@ -1378,12 +1399,15 @@ export async function handlePalletTrackApiRequest(
 
       if (method === 'POST') {
         const body: any = await request.json().catch(() => ({}));
-        if (!body?.name || !String(body.name).trim()) {
-          return errorResponse('Group name is required.', 400);
+        if (typeof body?.name !== 'string' || !body.name.trim()) {
+          return errorResponse('Group name is required.', 400, 'VALIDATION_ERROR');
+        }
+        if (body.name.trim().length > 120) {
+          return errorResponse('Group name must be 120 characters or fewer.', 400, 'VALIDATION_ERROR');
         }
         const created = await service.createGroup(
           {
-            name: String(body.name).trim(),
+            name: body.name.trim(),
             deliveryIds: Array.isArray(body.deliveryIds) ? body.deliveryIds : [],
             createdBy: currentUser.id,
           },
@@ -1421,12 +1445,20 @@ export async function handlePalletTrackApiRequest(
 
         if (method === 'PATCH' || method === 'PUT') {
           const body: any = await request.json().catch(() => ({}));
+          if (body?.name !== undefined) {
+            if (typeof body.name !== 'string' || !body.name.trim()) {
+              return errorResponse('Group name cannot be empty.', 400, 'VALIDATION_ERROR');
+            }
+            if (body.name.trim().length > 120) {
+              return errorResponse('Group name must be 120 characters or fewer.', 400, 'VALIDATION_ERROR');
+            }
+          }
           try {
             const updated = await service.updateGroup(
               groupId,
               {
-                name: body.name,
-                deliveryIds: Array.isArray(body.deliveryIds) ? body.deliveryIds : undefined,
+                name: body?.name,
+                deliveryIds: Array.isArray(body?.deliveryIds) ? body.deliveryIds : undefined,
               },
               businessId,
               currentUser.id
@@ -1441,7 +1473,8 @@ export async function handlePalletTrackApiRequest(
             });
             return jsonResponse({ ...updated, sequenceNumber: rtEvent.sequenceNumber });
           } catch (err: any) {
-            return errorResponse(err?.message || 'Failed to update docket group', 404, 'NOT_FOUND');
+            const { status, code } = resolveErrorStatus(err, 404);
+            return errorResponse(err?.message || 'Failed to update docket group', status, code);
           }
         }
 

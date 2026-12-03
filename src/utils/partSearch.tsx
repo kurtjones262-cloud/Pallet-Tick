@@ -480,16 +480,17 @@ export function highlightSegments(
   text: string,
   query: string
 ): Array<{ text: string; isMatch: boolean }> {
-  if (!text) return [];
-  const cleanQuery = query.trim();
+  if (text == null || text === '') return [];
+  const safeText = typeof text === 'string' ? text : String(text);
+  const cleanQuery = typeof query === 'string' ? query.trim() : String(query || '').trim();
   if (!cleanQuery) {
-    return [{ text, isMatch: false }];
+    return [{ text: safeText, isMatch: false }];
   }
 
   // 1. Direct full-query match first (highest accuracy for full part numbers)
   const directRegex = new RegExp(`(${escapeRegExp(cleanQuery)})`, 'gi');
-  if (directRegex.test(text)) {
-    const parts = text.split(new RegExp(`(${escapeRegExp(cleanQuery)})`, 'gi'));
+  if (directRegex.test(safeText)) {
+    const parts = safeText.split(new RegExp(`(${escapeRegExp(cleanQuery)})`, 'gi'));
     return parts
       .filter((p) => p.length > 0)
       .map((seg) => ({
@@ -500,28 +501,28 @@ export function highlightSegments(
 
   // 2. Separator-tolerant full part match (e.g. "LC100452048" highlighting "LC-10045-2048")
   const strippedQuery = stripPartDelimiters(cleanQuery);
-  const strippedText = stripPartDelimiters(text);
+  const strippedText = stripPartDelimiters(safeText);
   if (strippedQuery.length >= 2 && strippedQuery.length <= 40 && strippedText.includes(strippedQuery)) {
     const flexPattern = strippedQuery
       .split('')
       .map(escapeRegExp)
       .join('[^a-z0-9]*');
     const flexRegex = new RegExp(`(${flexPattern})`, 'i');
-    const match = flexRegex.exec(text);
+    const match = flexRegex.exec(safeText);
     if (match && match[0]) {
       const start = match.index;
       const end = start + match[0].length;
       const segs: Array<{ text: string; isMatch: boolean }> = [];
-      if (start > 0) segs.push({ text: text.slice(0, start), isMatch: false });
-      segs.push({ text: text.slice(start, end), isMatch: true });
-      if (end < text.length) segs.push({ text: text.slice(end), isMatch: false });
+      if (start > 0) segs.push({ text: safeText.slice(0, start), isMatch: false });
+      segs.push({ text: safeText.slice(start, end), isMatch: true });
+      if (end < safeText.length) segs.push({ text: safeText.slice(end), isMatch: false });
       return segs;
     }
   }
 
   // 3. Reverse full-part highlight: user entered a longer code containing this full part number
   if (strippedText.length >= 4 && strippedQuery.includes(strippedText)) {
-    return [{ text, isMatch: true }];
+    return [{ text: safeText, isMatch: true }];
   }
 
   // 4. Token-by-token highlight (longest tokens first to prevent partial shadowing)
@@ -529,16 +530,16 @@ export function highlightSegments(
     (a, b) => b.length - a.length
   );
   if (tokens.length === 0) {
-    return [{ text, isMatch: false }];
+    return [{ text: safeText, isMatch: false }];
   }
 
   const pattern = tokens.map(escapeRegExp).join('|');
   if (!pattern) {
-    return [{ text, isMatch: false }];
+    return [{ text: safeText, isMatch: false }];
   }
 
   const regex = new RegExp(`(${pattern})`, 'gi');
-  const parts = text.split(regex);
+  const parts = safeText.split(regex);
 
   return parts
     .filter((p) => p.length > 0)
@@ -557,12 +558,13 @@ export const HighlightMatch: React.FC<{
   className?: string;
   highlightClassName?: string;
 }> = ({ text, query, className = '', highlightClassName }) => {
-  if (!text) return null;
+  if (text == null || text === '') return null;
+  const safeText = typeof text === 'string' ? text : String(text);
   if (!query || !query.trim()) {
-    return <span className={className}>{text}</span>;
+    return <span className={className}>{safeText}</span>;
   }
 
-  const segments = highlightSegments(text, query);
+  const segments = highlightSegments(safeText, query);
   const defaultHighlightClass =
     highlightClassName ||
     'bg-cyan-500/30 text-cyan-200 font-extrabold px-0.5 rounded shadow-[0_0_6px_rgba(0,168,255,0.4)]';

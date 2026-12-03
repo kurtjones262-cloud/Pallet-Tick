@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AlertCircle, RefreshCw } from 'lucide-react';
 import { BRANDING } from '../config/branding';
 
@@ -26,21 +26,26 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({
 }) => {
   const [isFadingOut, setIsFadingOut] = useState(false);
   const [isMounted, setIsMounted] = useState(true);
+  const onTransitionCompleteRef = useRef(onTransitionComplete);
+  onTransitionCompleteRef.current = onTransitionComplete;
 
   useEffect(() => {
     if (isReady && !error) {
+      let exitTimer: ReturnType<typeof setTimeout> | null = null;
       const splashTimer = setTimeout(() => {
         setIsFadingOut(true);
-        const exitTimer = setTimeout(() => {
+        exitTimer = setTimeout(() => {
           setIsMounted(false);
-          onTransitionComplete?.();
+          onTransitionCompleteRef.current?.();
         }, 380);
-        return () => clearTimeout(exitTimer);
       }, 1500);
 
-      return () => clearTimeout(splashTimer);
+      return () => {
+        clearTimeout(splashTimer);
+        if (exitTimer) clearTimeout(exitTimer);
+      };
     }
-  }, [isReady, error, onTransitionComplete]);
+  }, [isReady, error]);
 
   if (!isMounted) return null;
 

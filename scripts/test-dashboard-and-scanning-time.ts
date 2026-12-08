@@ -1,5 +1,5 @@
 /**
- * Comprehensive verification suite for PartTrack Dashboard Redesign & Active Scanning Time Analytics
+ * Comprehensive verification suite for PalletTick Dashboard Redesign & Active Scanning Time Analytics
  * Run with: npx tsx scripts/test-dashboard-and-scanning-time.ts
  */
 

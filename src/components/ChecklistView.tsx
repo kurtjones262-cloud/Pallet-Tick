@@ -942,9 +942,14 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                                 />
                               </span>
                             )}
-                            <span className="font-mono font-extrabold text-sm text-white tracking-tight">
-                              <HighlightMatch text={part.partNumber} query={searchQuery} />
-                            </span>
+                            <div className="flex items-baseline gap-1.5 flex-wrap">
+                              <span className="text-[10px] font-mono uppercase tracking-wider text-[var(--pt-text-muted,#737B94)]">
+                                Client Part Code:
+                              </span>
+                              <span className="font-mono font-extrabold text-sm text-white tracking-tight">
+                                <HighlightMatch text={part.partNumber} query={searchQuery} />
+                              </span>
+                            </div>
                             {part.revision && (
                               <span className="px-1.5 py-0.5 rounded bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)] font-mono text-[10px] text-[var(--pt-text-secondary,#A3A8BD)]">
                                 Rev {part.revision}
@@ -963,6 +968,9 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                           </div>
 
                           <p className="text-xs text-[var(--pt-text-secondary,#A3A8BD)]">
+                            <span className="text-[10px] font-mono uppercase tracking-wider text-[var(--pt-text-muted,#737B94)] mr-1.5">
+                              Part Description:
+                            </span>
                             <HighlightMatch text={part.description} query={searchQuery} />
                           </p>
 

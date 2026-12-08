@@ -836,7 +836,6 @@ export function validateDocketExtractionQuality(
   let incompleteRowCount = 0;
   let duplicateRowCount = 0;
 
-  const seenCompositeKeys = new Map<string, number>();
   const seenItemNumbers = new Map<string, number>();
   const numericItemNumbers: number[] = [];
 
@@ -887,27 +886,9 @@ export function validateDocketExtractionQuality(
       }
     }
 
-    // 5. Check Duplicate Entries within the same docket (same partNumber + revision + palletNumber)
-    const revKey = String(item.revision || item.rev || '').trim().toUpperCase();
-    const palletKey = String(item.palletNumber || '').trim().toUpperCase();
+    // 5. Preserve repeated parts on the same docket (same Client Part Code appearing on multiple rows
+    // with distinct quantities or positions must NEVER be penalized or merged).
     const pageKey = String(item.pageNumber || 1);
-    const compositeKey = `${pn.toUpperCase()}::REV=${revKey}::PAL=${palletKey}`;
-    if (pn && seenCompositeKeys.has(compositeKey)) {
-      rowFlags.push('duplicate_entry');
-      duplicateRowCount++;
-      const firstIdx = seenCompositeKeys.get(compositeKey)!;
-      notesList.push(`Duplicate entry of Row #${items[firstIdx].itemNumber || firstIdx + 1}`);
-      const firstItem = items[firstIdx];
-      if (!firstItem.validationFlags?.includes('duplicate_entry')) {
-        firstItem.validationFlags = [...(firstItem.validationFlags || []), 'duplicate_entry'];
-        firstItem.confidence = 'low';
-        firstItem.notes = firstItem.notes
-          ? `${firstItem.notes}; Duplicate part entry`
-          : `Duplicate part entry (matches Row #${itemNo || i + 1})`;
-      }
-    } else if (pn) {
-      seenCompositeKeys.set(compositeKey, i);
-    }
 
     if (itemNo && /^\d+$/.test(itemNo)) {
       const n = parseInt(itemNo, 10);
@@ -916,12 +897,17 @@ export function validateDocketExtractionQuality(
         if (seenItemNumbers.has(scopedItemNoKey)) {
           const prevIdx = seenItemNumbers.get(scopedItemNoKey)!;
           const prevItem = items[prevIdx];
-          const isDistinctRevOrPallet =
+          const isExactRowCollision =
             prevItem &&
             prevItem.partNumber.toUpperCase() === pn.toUpperCase() &&
-            (String(prevItem.revision || prevItem.rev || '').toUpperCase() !== revKey ||
-              String(prevItem.palletNumber || '').toUpperCase() !== palletKey);
-          if (!isDistinctRevOrPallet && !rowFlags.includes('duplicate_entry')) {
+            prevItem.quantity === item.quantity &&
+            String(prevItem.description || '').trim().toUpperCase() ===
+              String(item.description || '').trim().toUpperCase() &&
+            String(prevItem.revision || prevItem.rev || '').toUpperCase() ===
+              String(item.revision || item.rev || '').toUpperCase() &&
+            String(prevItem.palletNumber || '').toUpperCase() ===
+              String(item.palletNumber || '').toUpperCase();
+          if (isExactRowCollision && !rowFlags.includes('duplicate_entry')) {
             rowFlags.push('duplicate_entry');
             duplicateRowCount++;
             notesList.push(`Duplicate Docket No. ${itemNo}`);
@@ -1818,12 +1804,17 @@ function extractTableItemsWithLayout(
       }
 
       // Check if this line is actually a wrapped right-hand description fragment of the immediately preceding row
-      // (e.g. "**J160798107 - COUNTERSINK" or "**J160798109" split onto the next line without a leading row index)
+      // (e.g. "**J160798107 - COUNTERSINK" without its own row index, unit anchor, or distinct quantity)
       const prevItem = items.length > 0 ? items[items.length - 1] : null;
       const rawHasExplicitRowStart = /^\s*['|]?\s*\d{1,3}\s+/.test(text);
+      const rawHasOwnQtyOrUnit =
+        /\b\d+\s+(?:EA|EACH|PC|PCS|SET|SETS|OFF)\b/i.test(text) ||
+        /\b\d+\s+\d+\s+\d+(?:\s*\||\s+[A-Z0-9])/i.test(text) ||
+        (prevItem && item.quantity > 0 && item.quantity !== prevItem.quantity);
       const isWrappedDescriptionFragment =
         prevItem &&
         !rawHasExplicitRowStart &&
+        !rawHasOwnQtyOrUnit &&
         prevItem.partNumber.toUpperCase() === item.partNumber.toUpperCase() &&
         (!item.revision || !prevItem.revision || item.revision === prevItem.revision) &&
         (!item.palletNumber || !prevItem.palletNumber || item.palletNumber === prevItem.palletNumber);
@@ -2265,7 +2256,7 @@ function extractColumnCellsFromLayout(
  * Parses a single table row using positional column cells (when available) + deterministic
  * Laser Central and GCI supplier patterns.
  */
-function parsePositionalAndSupplierLineItem(
+export function parsePositionalAndSupplierLineItem(
   rawLine: RawOcrLine,
   defaultPalletNumber: string,
   lineIndex: number,
@@ -2538,12 +2529,24 @@ function parsePositionalAndSupplierLineItem(
         partNumber = bestCode;
       }
 
+      const cleanedAfterCode = afterCode1
+        .replace(/^\s*(?:REV\.?\s*[A-Z0-9]{1,3}|[A-Z]{1,2}\s+\d{1,2})\b/i, '')
+        .replace(/^[\s\-–—:|¦]+|[\s\-–—:|¦]+$/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+
       const hasNoCsk = /\bNO\s*CSK\b/i.test(afterCode1);
       const hasOffcut = /\bOFFCUT\b/i.test(afterCode1);
       const tappedOrCountersink = !hasOffcut
         ? afterCode1.match(/\b(TAPPED|COUNTERSIN[K]?)\b/i)
         : null;
-      if (tappedOrCountersink && partNumber && !hasNoCsk) {
+      if (
+        cleanedAfterCode &&
+        cleanedAfterCode.length >= 2 &&
+        cleanedAfterCode.toUpperCase() !== (partNumber || '').toUpperCase()
+      ) {
+        description = cleanedAfterCode;
+      } else if (tappedOrCountersink && partNumber && !hasNoCsk) {
         const suffix = tappedOrCountersink[1].toUpperCase().startsWith('COUNTERSIN')
           ? 'COUNTERSINK'
           : 'TAPPED';
@@ -2920,36 +2923,48 @@ export function mergeComplementaryParsedItems(
   };
 
   const merged: ExtractedDocketItem[] = primaryItems.map((it) => ({ ...it }));
+  const matchedPrimaryIndices = new Set<number>();
 
   const findMatchingIndex = (candidate: ExtractedDocketItem): number => {
     const candPart = String(candidate.partNumber || '').trim().toUpperCase();
     const candItemNo = String(candidate.itemNumber || '').trim().toUpperCase();
     const candRev = String(candidate.revision || candidate.rev || '').trim().toUpperCase();
     const candPallet = String(candidate.palletNumber || '').trim().toUpperCase();
+    const candQty = candidate.quantity || 0;
     const candPage = candidate.pageNumber || 1;
 
     for (let i = 0; i < merged.length; i++) {
+      if (matchedPrimaryIndices.has(i)) continue;
       const ex = merged[i];
       const exPart = String(ex.partNumber || '').trim().toUpperCase();
       const exItemNo = String(ex.itemNumber || '').trim().toUpperCase();
       const exRev = String(ex.revision || ex.rev || '').trim().toUpperCase();
       const exPallet = String(ex.palletNumber || '').trim().toUpperCase();
+      const exQty = ex.quantity || 0;
       const exPage = ex.pageNumber || 1;
 
       if (exPage !== candPage) continue;
 
-      // Exact match on partNumber + compatible revision + compatible palletNumber
+      // Exact match on partNumber + compatible revision + compatible palletNumber + compatible quantity/itemNumber
       if (candPart && exPart === candPart) {
         const revCompatible = !candRev || !exRev || candRev === exRev;
         const palletCompatible = !candPallet || !exPallet || candPallet === exPallet;
         const itemNoCompatible = !candItemNo || !exItemNo || candItemNo === exItemNo;
-        if (revCompatible && palletCompatible && itemNoCompatible) {
+        const qtyCompatible = !candQty || !exQty || candQty === exQty;
+        if (revCompatible && palletCompatible && itemNoCompatible && qtyCompatible) {
           return i;
         }
       }
 
-      // Or same explicit printed itemNumber on the same page with identical partNumber
-      if (candItemNo && exItemNo === candItemNo && candPart === exPart && candRev === exRev && candPallet === exPallet) {
+      // Or same explicit printed itemNumber on the same page with identical partNumber & quantity
+      if (
+        candItemNo &&
+        exItemNo === candItemNo &&
+        candPart === exPart &&
+        candRev === exRev &&
+        candPallet === exPallet &&
+        (!candQty || !exQty || candQty === exQty)
+      ) {
         return i;
       }
     }
@@ -2959,6 +2974,7 @@ export function mergeComplementaryParsedItems(
   for (const sec of secondaryItems) {
     const matchIdx = findMatchingIndex(sec);
     if (matchIdx >= 0) {
+      matchedPrimaryIndices.add(matchIdx);
       const ex = merged[matchIdx];
       const secHigherConf = (confRank[sec.confidence] || 1) > (confRank[ex.confidence] || 1);
       const bestDesc =
@@ -3311,7 +3327,7 @@ export function normalizeExtractedDocketSingle(
     const revKey = String(it.rev || it.revision || '').trim().toUpperCase();
     const palletKey = String(it.palletNumber || '').trim().toUpperCase();
     const descKey = String(it.description || '').trim().toUpperCase().slice(0, 40);
-    const strictKey = `${pageKey}::NO=${itemNo}::PN=${it.partNumber.toUpperCase()}::REV=${revKey}::PAL=${palletKey}::DESC=${descKey}`;
+    const strictKey = `${pageKey}::NO=${itemNo}::PN=${it.partNumber.toUpperCase()}::QTY=${it.quantity}::REV=${revKey}::PAL=${palletKey}::DESC=${descKey}`;
 
     if (it.partNumber && seenExactRows.has(strictKey)) {
       const firstIdx = seenExactRows.get(strictKey)!;

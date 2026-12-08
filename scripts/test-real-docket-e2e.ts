@@ -8,7 +8,7 @@ import {
 import { validateAndNormalizeGeminiDocket } from '../src/utils/docketParser.ts';
 
 async function runEndToEnd() {
-  console.log('=== PartTrack Gemini-First Real Docket Fixture E2E Verification ===\n');
+  console.log('=== PalletTick Gemini-First Real Docket Fixture E2E Verification ===\n');
 
   const fixtures = [
     path.resolve(process.cwd(), 'public/assets/aistudio/20261110_145129_65392c1d.jpg'),

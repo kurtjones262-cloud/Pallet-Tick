@@ -1089,7 +1089,7 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
                 <span>Generate Employee Invite Code</span>
               </div>
               <p className="text-[11px] text-[#9E97B8]">
-                Share an invite code so a new or existing PartTrack user can join{' '}
+                Share an invite code so a new or existing PalletTick user can join{' '}
                 <strong className="text-white">{activeBusinessLabel}</strong>. New accounts
                 automatically receive the next sequential Employee ID; existing accounts retain
                 their current Employee ID.

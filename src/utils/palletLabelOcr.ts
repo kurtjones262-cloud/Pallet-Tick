@@ -137,12 +137,25 @@ export function evaluatePalletLabelMatch(
     };
   }
 
-  // 1. Check for strict exact match (preserving leading zeros, hyphens, alphanumeric chars)
-  const exactMatches = docketParts.filter(
+  // 1. Check for strict exact match against Client Part Code OR Part Description
+  const codeExactMatches = docketParts.filter(
     (p) => normalizePartNumberForComparison(p.partNumber) === normalizedTarget
   );
+  const descExactMatches =
+    codeExactMatches.length === 0
+      ? docketParts.filter((p) => {
+          const descNorm = normalizePartNumberForComparison(p.description || '');
+          return (
+            descNorm.length >= 2 &&
+            descNorm !== 'LASER CUT PART' &&
+            descNorm !== 'UNSPECIFIED PART' &&
+            descNorm === normalizedTarget
+          );
+        })
+      : [];
+  const exactMatches = codeExactMatches.length > 0 ? codeExactMatches : descExactMatches;
 
-  // If multiple lines share the same part number, prefer an outstanding or partially-scanned line first
+  // If multiple lines share the same part code/description, prefer an outstanding or partially-scanned line first
   const matchedPart =
     exactMatches.find((p) => {
       const req = Math.max(1, p.quantity ?? 1);
@@ -183,18 +196,26 @@ export function evaluatePalletLabelMatch(
     };
   }
 
-  // 2. Check for close/candidate matches (e.g., 1-2 character OCR substitution like 0/O or 1/I/L, or substring)
+  // 2. Check for close/candidate matches across Client Part Code or Part Description
   // NEVER automatically accept these — flag as 'uncertain' / 'unmatched' so operator must manually confirm/select.
   const strippedTarget = normalizedTarget.replace(/[-_\s/]/g, '');
   const candidateParts = docketParts.filter((p) => {
     const normP = normalizePartNumberForComparison(p.partNumber);
     const strippedP = normP.replace(/[-_\s/]/g, '');
-    if (!strippedP || strippedTarget.length < 2) return false;
-    if (strippedP === strippedTarget) return true;
-    if (strippedP.includes(strippedTarget) || strippedTarget.includes(strippedP)) return true;
-    // Levenshtein distance <= 2 for similar length strings
-    if (Math.abs(strippedP.length - strippedTarget.length) <= 2) {
-      return levenshteinDistance(strippedP, strippedTarget) <= 2;
+    const normDesc = normalizePartNumberForComparison(p.description || '');
+    const strippedDesc = normDesc.replace(/[-_\s/]/g, '');
+
+    if (strippedTarget.length < 2) return false;
+    if (strippedP) {
+      if (strippedP === strippedTarget) return true;
+      if (strippedP.includes(strippedTarget) || strippedTarget.includes(strippedP)) return true;
+      if (Math.abs(strippedP.length - strippedTarget.length) <= 2 && levenshteinDistance(strippedP, strippedTarget) <= 2) {
+        return true;
+      }
+    }
+    if (strippedDesc && strippedDesc.length >= 3) {
+      if (strippedDesc === strippedTarget) return true;
+      if (strippedDesc.includes(strippedTarget) || strippedTarget.includes(strippedDesc)) return true;
     }
     return false;
   });
@@ -356,7 +377,7 @@ export async function recognizePalletLabelWithGemini(
       : 'low';
 
   console.info(
-    `[PartTrack OCR] Gemini pallet label OCR finished in ${Math.round(performance.now() - startTime)}ms:`,
+    `[PalletTick OCR] Gemini pallet label OCR finished in ${Math.round(performance.now() - startTime)}ms:`,
     { partNumber: partNumber || '(none)', quantity, ocrConfidence }
   );
 
@@ -416,7 +437,7 @@ async function tryNativeMlKitTextRecognition(
       }
     }
   } catch (err) {
-    console.warn('[PartTrack OCR] Native ML Kit bridge fallback to Gemini Vision:', err);
+    console.warn('[PalletTick OCR] Native ML Kit bridge fallback to Gemini Vision:', err);
   }
 
   return null;
@@ -828,23 +849,35 @@ export function parsePalletLabelOcrText(
     }
   }
 
-  // 2. If Part Number wasn't found via explicit heading, check if any token/line matches a known part number on the compiled parts list
+  // 2. If Part Number wasn't found via explicit heading, check if any token/line matches a known Client Part Code or Part Description on the compiled parts list
   if (!extractedPartNumber && docketParts.length > 0) {
     for (const line of cleanLines) {
       if (isIrrelevantHeadingLine(line)) continue;
+      const normLine = normalizePartNumberForComparison(line);
       const tokens = line.split(/\s+/);
       for (const p of docketParts) {
         const normDocketPart = normalizePartNumberForComparison(p.partNumber);
-        if (!normDocketPart) continue;
-        if (normalizePartNumberForComparison(line) === normDocketPart) {
+        if (normDocketPart && normLine === normDocketPart) {
           extractedPartNumber = p.partNumber;
           break;
         }
-        for (const tok of tokens) {
-          const cleanedTok = cleanCandidatePartToken(tok);
-          if (normalizePartNumberForComparison(cleanedTok) === normDocketPart) {
-            extractedPartNumber = cleanedTok;
-            break;
+        const normDocketDesc = normalizePartNumberForComparison(p.description || '');
+        if (
+          normDocketDesc.length >= 3 &&
+          normDocketDesc !== 'LASER CUT PART' &&
+          normDocketDesc !== 'UNSPECIFIED PART' &&
+          normLine === normDocketDesc
+        ) {
+          extractedPartNumber = p.description;
+          break;
+        }
+        if (normDocketPart) {
+          for (const tok of tokens) {
+            const cleanedTok = cleanCandidatePartToken(tok);
+            if (normalizePartNumberForComparison(cleanedTok) === normDocketPart) {
+              extractedPartNumber = cleanedTok;
+              break;
+            }
           }
         }
         if (extractedPartNumber) break;

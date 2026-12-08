@@ -175,7 +175,7 @@ export async function handlePalletTrackApiRequest(
         );
         return jsonResponse({
           status: 'ok',
-          app: 'PartTrack',
+          app: 'PalletTick',
           tagline: 'Track every part. Every pallet. Every order.',
           database: 'Cloudflare D1 (centralised)',
           dbConnected: Boolean(ping),
@@ -191,7 +191,7 @@ export async function handlePalletTrackApiRequest(
         return jsonResponse(
           {
             status: 'degraded',
-            app: 'PartTrack',
+            app: 'PalletTick',
             database: 'Cloudflare D1 (error)',
             dbConnected: false,
             error: err?.message,
@@ -1696,7 +1696,7 @@ export async function handlePalletTrackApiRequest(
 
     return null;
   } catch (err: any) {
-    console.error('PartTrack API Error:', err);
+    console.error('PalletTick API Error:', err);
     return errorResponse(err?.message || 'Internal database server error', 500, 'INTERNAL_ERROR');
   }
 }

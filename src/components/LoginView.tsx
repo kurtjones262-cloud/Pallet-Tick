@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { apiLogin } from '../services/palletTrackApi';
 import { UserAccount } from '../types/delivery';
-import { PartTrackLogo } from './PartTrackLogo';
+import { PalletTickLogo } from './PalletTickLogo';
 
 interface LoginViewProps {
   onLoginSuccess: (user: UserAccount, requiresBusinessSelection?: boolean) => void;
@@ -130,7 +130,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
       {/* Top Brand Header */}
       <header className="w-full max-w-[420px] mx-auto flex items-center justify-center pt-1 relative z-10">
-        <PartTrackLogo size="md" showTagline />
+        <PalletTickLogo size="md" showTagline />
       </header>
 
       {/* Main Sign-In Card */}
@@ -139,7 +139,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
           {/* Card Title */}
           <div className="mb-4">
             <h1 className="text-xl font-bold tracking-tight text-[var(--pt-text,#FFFFFF)]">
-              Sign in to PartTrack
+              Sign in to PalletTick
             </h1>
             <p className="text-xs text-[var(--pt-text-secondary,#A3A8BD)] mt-1">
               Use your Employee ID and 4-digit passcode.

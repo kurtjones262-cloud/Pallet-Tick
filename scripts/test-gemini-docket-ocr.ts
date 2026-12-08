@@ -76,7 +76,7 @@ function createMemoryQueueStore(): PendingQueueStoreAdapter {
 
 async function runTests() {
   console.log('==================================================================');
-  console.log('🧪 PARTTRACK — GEMINI-FIRST OCR & OFFLINE QUEUE TEST SUITE');
+  console.log('🧪 PALLETTICK — GEMINI-FIRST OCR & OFFLINE QUEUE TEST SUITE');
   console.log('==================================================================\n');
   let passed = 0;
 

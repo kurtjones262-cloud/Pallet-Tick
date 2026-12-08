@@ -283,7 +283,7 @@ async function main() {
     const workerStart = Date.now();
     const { result: workerRes, observedCalls: workerCalls } = await runWithObservedFetch(() =>
       workerEntry.fetch(
-        new Request('https://parttrack.test/api/extract-docket', {
+        new Request('https://pallettick.test/api/extract-docket', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: payloadBody,
@@ -305,7 +305,7 @@ async function main() {
     const pagesStart = Date.now();
     const { result: pagesRes, observedCalls: pagesCalls } = await runWithObservedFetch(() =>
       pagesExtractPost({
-        request: new Request('https://parttrack.pages.dev/api/extract-docket', {
+        request: new Request('https://pallettick.pages.dev/api/extract-docket', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: payloadBody,

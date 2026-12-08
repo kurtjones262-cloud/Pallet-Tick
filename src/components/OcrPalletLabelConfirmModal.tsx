@@ -54,6 +54,7 @@ export const OcrPalletLabelConfirmModal: React.FC<OcrPalletLabelConfirmModalProp
       ? String(extraction.quantity)
       : '1'
   );
+  const [selectedPartId, setSelectedPartId] = useState<string | null>(null);
   const [manualOverrideConfirmed, setManualOverrideConfirmed] = useState<boolean>(
     false
   );
@@ -65,23 +66,52 @@ export const OcrPalletLabelConfirmModal: React.FC<OcrPalletLabelConfirmModalProp
     return !Number.isNaN(n) && n > 0 ? n : 0;
   }, [quantityInput]);
 
-  // Live evaluation against the compiled parts list
+  // Live evaluation against the compiled parts list (matches Client Part Code or Part Description)
   const evaluation = useMemo(() => {
     const effectiveConfidence = manualOverrideConfirmed
       ? 'high'
       : extraction.ocrConfidence;
-    return evaluatePalletLabelMatch(
+    const baseEval = evaluatePalletLabelMatch(
       partNumberInput,
       parsedQty,
       delivery.parts,
       effectiveConfidence
     );
+    if (selectedPartId) {
+      const explicitLine = baseEval.candidateParts.find((p) => p.id === selectedPartId);
+      if (explicitLine) {
+        const expectedQty = Math.max(1, explicitLine.quantity ?? 1);
+        const existingScannedQty =
+          explicitLine.status === 'received'
+            ? typeof explicitLine.receivedQuantity === 'number'
+              ? explicitLine.receivedQuantity
+              : expectedQty
+            : 0;
+        const newTotalScannedQty = existingScannedQty + Math.max(0, parsedQty);
+        const isQuantityExact = parsedQty > 0 && newTotalScannedQty === expectedQty;
+        return {
+          ...baseEval,
+          matchedPart: explicitLine,
+          expectedQty,
+          existingScannedQty,
+          newTotalScannedQty,
+          statusColor:
+            baseEval.matchStatus === 'uncertain'
+              ? ('orange' as const)
+              : isQuantityExact
+              ? ('green' as const)
+              : ('orange' as const),
+        };
+      }
+    }
+    return baseEval;
   }, [
     partNumberInput,
     parsedQty,
     delivery.parts,
     extraction.ocrConfidence,
     manualOverrideConfirmed,
+    selectedPartId,
   ]);
 
   // Check if an identical pallet label was previously scanned in this delivery
@@ -90,6 +120,7 @@ export const OcrPalletLabelConfirmModal: React.FC<OcrPalletLabelConfirmModalProp
   }, [delivery, partNumberInput, parsedQty]);
 
   const handleSelectCandidatePart = (part: DeliveryPart) => {
+    setSelectedPartId(part.id);
     setPartNumberInput(part.partNumber);
     if (!descriptionInput.trim()) {
       setDescriptionInput(part.description);
@@ -101,7 +132,7 @@ export const OcrPalletLabelConfirmModal: React.FC<OcrPalletLabelConfirmModalProp
   const handleConfirm = (e: React.FormEvent) => {
     e.preventDefault();
     if (!partNumberInput.trim()) {
-      setValidationError('Please enter or verify the Part Number from the label.');
+      setValidationError('Please enter or verify the Client Part Code or Part Description from the label.');
       return;
     }
     if (parsedQty <= 0) {
@@ -120,7 +151,7 @@ export const OcrPalletLabelConfirmModal: React.FC<OcrPalletLabelConfirmModalProp
       });
     } else {
       setValidationError(
-        'Part number does not match any item on the compiled parts list. Correct the part number above, select a matching docket part, or record as an Unexpected Part.'
+        'Code does not match any item on the compiled parts list. Correct the field above, select a matching docket part, or record as an Unexpected Part.'
       );
     }
   };
@@ -263,12 +294,12 @@ export const OcrPalletLabelConfirmModal: React.FC<OcrPalletLabelConfirmModalProp
                   htmlFor="ocr-label-part-number-input"
                   className="text-[11px] font-mono uppercase tracking-wider text-[var(--pt-text-secondary,#A3A8BD)] font-semibold"
                 >
-                  1. Extracted Part Number
+                  1. Client Part Code / Description
                 </label>
                 {delivery.parts.length > 0 && (
                   <select
-                    aria-label="Pick part number from compiled list"
-                    value=""
+                    aria-label="Pick part from compiled list"
+                    value={selectedPartId || ''}
                     onChange={(e) => {
                       const found = delivery.parts.find((p) => p.id === e.target.value);
                       if (found) handleSelectCandidatePart(found);
@@ -278,7 +309,7 @@ export const OcrPalletLabelConfirmModal: React.FC<OcrPalletLabelConfirmModalProp
                     <option value="">Select from docket list...</option>
                     {delivery.parts.map((p) => (
                       <option key={p.id} value={p.id}>
-                        {p.partNumber} (No. {p.itemNumber} · Exp: {p.quantity ?? 1})
+                        No. {p.itemNumber} · {p.partNumber} (Exp: {p.quantity ?? 1})
                       </option>
                     ))}
                   </select>
@@ -289,17 +320,46 @@ export const OcrPalletLabelConfirmModal: React.FC<OcrPalletLabelConfirmModalProp
                 type="text"
                 value={partNumberInput}
                 onChange={(e) => {
+                  setSelectedPartId(null);
                   setPartNumberInput(e.target.value);
                   setManualOverrideConfirmed(true);
                   setValidationError(null);
                 }}
-                placeholder="e.g. 0045-PLT-102"
+                placeholder="e.g. 0045-PLT-102 or Part Description"
                 className={`w-full h-10 px-3 bg-[var(--pt-input-bg,#080B12)] border rounded-xl font-mono text-sm font-bold text-[var(--pt-text,#FFFFFF)] outline-none ${
                   evaluation.matchedPart
                     ? 'border-[#00D979]/70 focus:border-[#00D979]'
                     : 'border-[#EF4444]/70 focus:border-[#EF4444]'
                 }`}
               />
+
+              {/* Multi-line selector if the same part appears multiple times on the docket */}
+              {evaluation.matchedPart && evaluation.candidateParts.length > 1 && (
+                <div className="mt-2 p-2.5 rounded-xl bg-[var(--pt-primary,#A020F0)]/15 border border-[var(--pt-primary,#A020F0)]/50">
+                  <span className="block text-[10px] font-mono font-bold uppercase text-[var(--pt-primary-light,#C084FC)] mb-1">
+                    Multiple lines on docket ({evaluation.candidateParts.length} occurrences) — select line &amp; confirm exact qty:
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {evaluation.candidateParts.map((cand) => {
+                      const active = cand.id === evaluation.matchedPart?.id;
+                      return (
+                        <button
+                          key={cand.id}
+                          type="button"
+                          onClick={() => handleSelectCandidatePart(cand)}
+                          className={`px-2 py-1 rounded font-mono text-[11px] border cursor-pointer ${
+                            active
+                              ? 'bg-[var(--pt-primary,#A020F0)] text-white border-[var(--pt-primary-light,#C084FC)] font-bold'
+                              : 'bg-[var(--pt-bg-secondary,#101321)] text-[var(--pt-text-secondary,#A3A8BD)] border-[var(--pt-border,#29243D)]'
+                          }`}
+                        >
+                          No. {cand.itemNumber} · Qty {cand.quantity ?? 1}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {/* Candidate suggestions from docket */}
               {!evaluation.matchedPart && evaluation.candidateParts.length > 0 && (

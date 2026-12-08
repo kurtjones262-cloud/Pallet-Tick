@@ -17,7 +17,7 @@ export const onRequestGet = async (context: EventContext): Promise<Response> => 
   return new Response(
     JSON.stringify({
       status: 'ok',
-      app: 'PartTrack',
+      app: 'PalletTick',
       runtime: 'cloudflare-pages',
       geminiConfigured: Boolean(apiKey),
       timestamp: new Date().toISOString(),

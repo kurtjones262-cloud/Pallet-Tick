@@ -1,5 +1,5 @@
 /**
- * PartTrack Dashboard Aggregate Metrics Calculator
+ * PalletTick Dashboard Aggregate Metrics Calculator
  *
  * Pure, testable aggregate statistics computed strictly from real delivery,
  * part, and scan history records. Never hardcodes or fabricates figures.

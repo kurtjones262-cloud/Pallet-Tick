@@ -55,8 +55,8 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         setSelectedDocketId(latest[0].id);
       }
     };
-    window.addEventListener('parttrack_deliveries_updated', sync);
-    return () => window.removeEventListener('parttrack_deliveries_updated', sync);
+    window.addEventListener('pallettick_deliveries_updated', sync);
+    return () => window.removeEventListener('pallettick_deliveries_updated', sync);
   }, [selectedDocketId]);
 
   useEffect(() => {
@@ -409,7 +409,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                 EXPORT VERIFICATION REPORTS &amp; ARCHIVES
               </h2>
               <p className="text-xs text-[var(--pt-text-secondary,#A3A8BD)] mt-0.5">
-                Generate official colour-coded PartTrack PDF reports, CSV spreadsheets, or complete warehouse backups
+                Generate official colour-coded PalletTick PDF reports, CSV spreadsheets, or complete warehouse backups
               </p>
             </div>
 

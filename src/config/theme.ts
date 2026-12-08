@@ -1,5 +1,5 @@
 /**
- * Global Theme System for PartTrack
+ * Global Theme System for PalletTick
  * Supports 4 complete industrial colour themes across both Dark Mode and Light Mode:
  *   1. Purple / Graphite (Default)
  *   2. Emerald / Black
@@ -342,8 +342,8 @@ export const STATUS_COLORS = {
   info: '#078BFF',
 } as const;
 
-const THEME_STORAGE_KEY_PREFIX = 'parttrack_app_theme_v1';
-const THEME_MODE_STORAGE_KEY_PREFIX = 'parttrack_app_theme_mode_v1';
+const THEME_STORAGE_KEY_PREFIX = 'pallettick_app_theme_v1';
+const THEME_MODE_STORAGE_KEY_PREFIX = 'pallettick_app_theme_mode_v1';
 
 function normalizeUserKey(userKey?: string | null): string | null {
   if (!userKey || typeof userKey !== 'string') return null;
@@ -502,7 +502,7 @@ export function setStoredTheme(
   applyThemeToDocument(validId, currentMode);
   if (typeof window !== 'undefined') {
     window.dispatchEvent(
-      new CustomEvent('parttrack_theme_changed', {
+      new CustomEvent('pallettick_theme_changed', {
         detail: { themeId: validId, mode: currentMode, userKey: normalizedUser },
       })
     );
@@ -538,7 +538,7 @@ export function setStoredThemeMode(
   applyThemeToDocument(currentTheme, validMode);
   if (typeof window !== 'undefined') {
     window.dispatchEvent(
-      new CustomEvent('parttrack_theme_changed', {
+      new CustomEvent('pallettick_theme_changed', {
         detail: { themeId: currentTheme, mode: validMode, userKey: normalizedUser },
       })
     );

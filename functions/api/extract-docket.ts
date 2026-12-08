@@ -2,7 +2,7 @@
  * Cloudflare Pages Function: POST /api/extract-docket
  *
  * Secure server-side Gemini AI Vision invoice & docket extraction aligned with
- * PartTrack's Express OCR pipeline (`src/server/docketOcr.ts`):
+ * PalletTick's Express OCR pipeline (`src/server/docketOcr.ts`):
  * - Per-page parallel batching (`pagesPerBatch = totalPages >= 5 ? 2 : 1`, max concurrency 3)
  * - Primary model: gemini-4-hydrogen (ThinkingLevel LOW), secondary fallback: gemini-3.1-flash-lite
  * - Per-request 75s AbortController timeout within an 85s Cloudflare edge wall-clock budget
@@ -79,7 +79,7 @@ function logPagesOcrEvent(
   }
   const msg = JSON.stringify({
     timestamp: new Date().toISOString(),
-    component: 'PartTrack-Pages-OCR',
+    component: 'PalletTick-Pages-OCR',
     event,
     ...safe,
   });

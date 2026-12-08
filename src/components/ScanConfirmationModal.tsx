@@ -68,6 +68,9 @@ export const ScanConfirmationModal: React.FC<ScanConfirmationModalProps> = ({
   const [quantityInput, setQuantityInput] = useState<string>(
     String(scan.detectedQuantity && scan.detectedQuantity > 0 ? scan.detectedQuantity : 1)
   );
+  const [selectedPartId, setSelectedPartId] = useState<string | null>(
+    scan.matchedPart?.id ?? null
+  );
   const [notes, setNotes] = useState<string>('');
   const [isEditingDetails, setIsEditingDetails] = useState<boolean>(false);
   const [isEditingPartFields, setIsEditingPartFields] = useState<boolean>(false);
@@ -90,24 +93,108 @@ export const ScanConfirmationModal: React.FC<ScanConfirmationModalProps> = ({
     return !Number.isNaN(val) && val > 0 ? val : 0;
   }, [quantityInput]);
 
-  // Live match detection against delivery parts based on partNumber
+  // Live match detection against delivery parts based on Client Part Code, Part Description, or Docket No.,
+  // always preserving the selected/matched occurrence ID when multiple docket lines share the same part.
   const resolvedMatchedPart = useMemo(() => {
     if (!delivery || !delivery.parts || !partNumber.trim()) return null;
-    const cleanNorm = partNumber.trim().toUpperCase().replace(/\s*-\s*/g, '-');
+    const normCode = (s?: string) =>
+      String(s || '')
+        .trim()
+        .toUpperCase()
+        .replace(/[–—−]/g, '-')
+        .replace(/\s*-\s*/g, '-')
+        .replace(/\s+/g, ' ');
+    const cleanNorm = normCode(partNumber);
+    const isCompletedRow = (p: DeliveryPart) => {
+      const req = Math.max(1, p.quantity ?? 1);
+      const rec = p.status === 'received' ? (p.receivedQuantity ?? req) : 0;
+      return p.status === 'received' && rec >= req;
+    };
+    const rowMatchesInput = (p: DeliveryPart) => {
+      if (normCode(p.partNumber) === cleanNorm) return true;
+      const itmClean = (p.itemNumber || '').trim().toUpperCase();
+      if (itmClean && (itmClean === cleanNorm || itmClean.replace(/^ITM-0*/, '') === cleanNorm)) {
+        return true;
+      }
+      const descNorm = normCode(p.description);
+      return (
+        descNorm.length >= 2 &&
+        descNorm !== 'LASER CUT PART' &&
+        descNorm !== 'UNSPECIFIED PART' &&
+        descNorm === cleanNorm
+      );
+    };
 
-    const exact = delivery.parts.find(
-      (p) => p.partNumber.trim().toUpperCase().replace(/\s*-\s*/g, '-') === cleanNorm
-    );
-    if (exact) return exact;
+    if (selectedPartId) {
+      const preserved = delivery.parts.find((p) => p.id === selectedPartId);
+      if (preserved && rowMatchesInput(preserved)) {
+        return preserved;
+      }
+    }
 
-    const itemMatch = delivery.parts.find((p) => {
+    // Prefer open/uncompleted rows first when resolving across repeated docket rows
+    const exactPartMatches = delivery.parts.filter((p) => normCode(p.partNumber) === cleanNorm);
+    if (exactPartMatches.length > 0) {
+      return exactPartMatches.find((p) => !isCompletedRow(p)) || exactPartMatches[0];
+    }
+
+    const itemMatches = delivery.parts.filter((p) => {
       const itmClean = (p.itemNumber || '').trim().toUpperCase();
       return itmClean && (itmClean === cleanNorm || itmClean.replace(/^ITM-0*/, '') === cleanNorm);
     });
-    if (itemMatch) return itemMatch;
+    if (itemMatches.length > 0) {
+      return itemMatches.find((p) => !isCompletedRow(p)) || itemMatches[0];
+    }
+
+    const descMatches = delivery.parts.filter((p) => {
+      const descNorm = normCode(p.description);
+      return (
+        descNorm.length >= 2 &&
+        descNorm !== 'LASER CUT PART' &&
+        descNorm !== 'UNSPECIFIED PART' &&
+        descNorm === cleanNorm
+      );
+    });
+    if (descMatches.length > 0) {
+      return descMatches.find((p) => !isCompletedRow(p)) || descMatches[0];
+    }
 
     return null;
-  }, [delivery, partNumber]);
+  }, [delivery, partNumber, selectedPartId]);
+
+  // Detect any OTHER docket rows for the same part (repeated parts with different quantities on the docket)
+  const otherOccurrences = useMemo(() => {
+    if (!resolvedMatchedPart || !delivery || !delivery.parts) return [];
+    const normCode = (s?: string) =>
+      String(s || '')
+        .trim()
+        .toUpperCase()
+        .replace(/[–—−]/g, '-')
+        .replace(/\s*-\s*/g, '-')
+        .replace(/\s+/g, ' ');
+    const targetPn = normCode(resolvedMatchedPart.partNumber);
+    const targetDesc = normCode(resolvedMatchedPart.description);
+    const isGenericDesc =
+      !targetDesc ||
+      targetDesc === 'LASER CUT PART' ||
+      targetDesc === 'UNSPECIFIED PART' ||
+      targetDesc === 'UNLISTED PART';
+
+    return delivery.parts.filter((p) => {
+      if (p.id === resolvedMatchedPart.id) return false;
+      if (targetPn && normCode(p.partNumber) === targetPn) return true;
+      if (!isGenericDesc && normCode(p.description) === targetDesc) return true;
+      return false;
+    });
+  }, [delivery, resolvedMatchedPart]);
+
+  const remainingOtherOccurrences = useMemo(() => {
+    return otherOccurrences.filter((p) => {
+      const req = Math.max(1, p.quantity ?? 1);
+      const rec = p.status === 'received' ? (p.receivedQuantity ?? req) : 0;
+      return !(p.status === 'received' && rec >= req);
+    });
+  }, [otherOccurrences]);
 
   const candidateParts = useMemo(() => {
     if (resolvedMatchedPart || !delivery || !delivery.parts) return [];
@@ -124,11 +211,12 @@ export const ScanConfirmationModal: React.FC<ScanConfirmationModalProps> = ({
   }, [delivery, partNumber, resolvedMatchedPart]);
 
   const handleSelectCandidate = (candidate: DeliveryPart) => {
+    setSelectedPartId(candidate.id);
     setPartNumber(candidate.partNumber);
     if (!description.trim() || description === 'Unlisted Part') {
       setDescription(candidate.description);
     }
-    if (candidate.quantity && candidate.quantity > 0 && parsedQty <= 1) {
+    if (candidate.quantity && candidate.quantity > 0) {
       setQuantityInput(String(candidate.quantity));
     }
     setValidationError(null);
@@ -268,7 +356,8 @@ export const ScanConfirmationModal: React.FC<ScanConfirmationModalProps> = ({
 
   const isMultiItemPart = Boolean(
     (resolvedMatchedPart && verificationStatus.requiredQty > 1) ||
-      (scan.detectedQuantity && scan.detectedQuantity > 1)
+      (scan.detectedQuantity && scan.detectedQuantity > 1) ||
+      otherOccurrences.length > 0
   );
 
   const heroToneClasses =
@@ -356,6 +445,30 @@ export const ScanConfirmationModal: React.FC<ScanConfirmationModalProps> = ({
             </div>
           </div>
 
+          {/* Multi-occurrence docket notice: warn operator when part appears multiple times with separate quantities */}
+          {resolvedMatchedPart && otherOccurrences.length > 0 && (
+            <div className="px-3.5 py-2.5 rounded-xl bg-[var(--pt-primary,#A020F0)]/15 border border-[var(--pt-primary,#A020F0)]/50 text-xs flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-[var(--pt-primary-light,#C084FC)] shrink-0 mt-0.5" />
+              <div className="min-w-0 flex-1">
+                <div className="font-mono font-bold text-[11px] uppercase tracking-wide text-[var(--pt-primary-light,#C084FC)]">
+                  Repeated Part on Docket ({otherOccurrences.length + 1} Separate Lines)
+                </div>
+                <p className="text-[11px] text-[var(--pt-text-secondary,#A3A8BD)] mt-0.5 leading-snug">
+                  Confirm exact quantity scanned for{' '}
+                  <strong className="text-white font-mono">
+                    No. {resolvedMatchedPart.itemNumber} (Exp {verificationStatus.requiredQty})
+                  </strong>
+                  {remainingOtherOccurrences.length > 0
+                    ? ` — ${remainingOtherOccurrences.length} more open line(s) later (${remainingOtherOccurrences
+                        .slice(0, 3)
+                        .map((o) => `No. ${o.itemNumber}: Qty ${o.quantity ?? 1}`)
+                        .join(', ')}${remainingOtherOccurrences.length > 3 ? '…' : ''}).`
+                    : ' — all other lines for this part are already received.'}
+                </p>
+              </div>
+            </div>
+          )}
+
           {/* Unconfident Field Warning if applicable */}
           {scan.unconfidentFields && scan.unconfidentFields.length > 0 && (
             <div className="px-3 py-2 rounded-lg bg-[#F59E0B]/15 border border-[#F59E0B]/40 text-amber-200 text-xs flex items-center gap-2">
@@ -407,17 +520,18 @@ export const ScanConfirmationModal: React.FC<ScanConfirmationModalProps> = ({
                 </button>
               </div>
 
-              {/* Optional expandable Part Number & Description inputs if editing or unlisted */}
+              {/* Optional expandable Client Part Code & Part Description inputs if editing or unlisted */}
               {(isEditingPartFields || !resolvedMatchedPart) && (
                 <div className="p-3.5 rounded-xl bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)] space-y-3">
                   <div>
                     <label className="text-[10px] font-mono uppercase tracking-wider text-[var(--pt-text-secondary,#A3A8BD)] font-semibold block mb-1">
-                      Part Number
+                      Client Part Code / Description
                     </label>
                     <input
                       type="text"
                       value={partNumber}
                       onChange={(e) => {
+                        setSelectedPartId(null);
                         setPartNumber(e.target.value.toUpperCase());
                         setValidationError(null);
                       }}
@@ -441,7 +555,7 @@ export const ScanConfirmationModal: React.FC<ScanConfirmationModalProps> = ({
                                 {c.partNumber}
                               </span>
                               <span className="text-[var(--pt-text-muted,#737B94)]">
-                                (Qty {c.quantity})
+                                (No. {c.itemNumber} · Qty {c.quantity})
                               </span>
                             </button>
                           ))}
@@ -451,7 +565,7 @@ export const ScanConfirmationModal: React.FC<ScanConfirmationModalProps> = ({
                   </div>
                   <div>
                     <label className="text-[10px] font-mono uppercase tracking-wider text-[var(--pt-text-secondary,#A3A8BD)] font-semibold block mb-1">
-                      Description / Material Spec
+                      Part Description / Material Spec
                     </label>
                     <input
                       type="text"
@@ -460,7 +574,7 @@ export const ScanConfirmationModal: React.FC<ScanConfirmationModalProps> = ({
                         setDescription(e.target.value);
                         setValidationError(null);
                       }}
-                      placeholder="Description or material spec"
+                      placeholder="Part description or material spec"
                       className="w-full h-9 px-3 rounded-lg bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] focus:border-[var(--pt-primary,#A020F0)] text-white text-xs outline-none"
                     />
                   </div>
@@ -582,7 +696,7 @@ export const ScanConfirmationModal: React.FC<ScanConfirmationModalProps> = ({
               <div>
                 <div className="flex items-center justify-between mb-1.5">
                   <label className="text-[11px] font-mono uppercase tracking-wider text-[var(--pt-text-secondary,#A3A8BD)] font-semibold">
-                    Part Number
+                    Client Part Code / Description
                   </label>
                   {resolvedMatchedPart ? (
                     <span className="text-[10px] font-mono text-[#00D979] font-bold">
@@ -598,6 +712,7 @@ export const ScanConfirmationModal: React.FC<ScanConfirmationModalProps> = ({
                   type="text"
                   value={partNumber}
                   onChange={(e) => {
+                    setSelectedPartId(null);
                     setPartNumber(e.target.value.toUpperCase());
                     setValidationError(null);
                   }}
@@ -623,7 +738,7 @@ export const ScanConfirmationModal: React.FC<ScanConfirmationModalProps> = ({
                             {c.partNumber}
                           </span>
                           <span className="text-[var(--pt-text-muted,#737B94)]">
-                            (Qty {c.quantity})
+                            (No. {c.itemNumber} · Qty {c.quantity})
                           </span>
                         </button>
                       ))}
@@ -635,7 +750,7 @@ export const ScanConfirmationModal: React.FC<ScanConfirmationModalProps> = ({
               {/* Field 2: Description */}
               <div>
                 <label className="text-[11px] font-mono uppercase tracking-wider text-[var(--pt-text-secondary,#A3A8BD)] font-semibold block mb-1.5">
-                  Description / Material Spec
+                  Part Description / Material Spec
                 </label>
                 <input
                   type="text"
@@ -644,7 +759,7 @@ export const ScanConfirmationModal: React.FC<ScanConfirmationModalProps> = ({
                     setDescription(e.target.value);
                     setValidationError(null);
                   }}
-                  placeholder="Description or material spec"
+                  placeholder="Part description or material spec"
                   className="w-full h-10 px-3.5 rounded-lg bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] focus:border-[var(--pt-primary,#A020F0)] text-white text-xs outline-none shadow-inner transition-colors"
                 />
               </div>

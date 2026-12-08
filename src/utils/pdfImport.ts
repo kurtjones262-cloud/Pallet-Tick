@@ -49,7 +49,7 @@ async function ensureMainThreadPdfWorker(): Promise<void> {
     }
     mainThreadWorkerLoaded = true;
   } catch (err) {
-    console.warn('[PartTrack PDF] Main-thread PDF worker fallback import failed:', err);
+    console.warn('[PalletTick PDF] Main-thread PDF worker fallback import failed:', err);
   }
 }
 
@@ -72,7 +72,7 @@ async function openPdfDocumentWithFallback(pdfjsLib: any, rawBytes: Uint8Array):
       throw firstErr;
     }
     console.warn(
-      '[PartTrack PDF] Web Worker PDF load failed on first attempt, retrying with main-thread PDF.js worker fallback:',
+      '[PalletTick PDF] Web Worker PDF load failed on first attempt, retrying with main-thread PDF.js worker fallback:',
       firstMsg
     );
     await ensureMainThreadPdfWorker();

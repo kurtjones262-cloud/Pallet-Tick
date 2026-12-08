@@ -6,7 +6,7 @@
 }
 
 /* ============================================================================
- * PARTTRACK GLOBAL THEME ENGINE (4 INDUSTRIAL THEMES × DARK & LIGHT MODES)
+ * PALLETTICK GLOBAL THEME ENGINE (4 INDUSTRIAL THEMES × DARK & LIGHT MODES)
  * 1. Purple / Graphite (Default)
  * 2. Emerald / Black
  * 3. Electric Blue / Black
@@ -430,7 +430,7 @@
 }
 
 /* Global Modal, Drawer & Fixed Overlay Safe-Area Protection */
-.fixed.inset-0:not([aria-label="PartTrack loading screen"]) {
+.fixed.inset-0:not([aria-label="PalletTick Startup"]) {
   padding-top: max(0.75rem, var(--pt-safe-top, env(safe-area-inset-top, 0px)));
   padding-bottom: max(0.75rem, var(--pt-safe-bottom, env(safe-area-inset-bottom, 0px)));
   padding-left: max(0.75rem, var(--pt-safe-left, env(safe-area-inset-left, 0px)));
@@ -439,8 +439,8 @@
 
 @media (max-width: 639px) {
   /* Bottom-sheet drawers and edge-to-edge mobile modals sit flush above system nav bar */
-  .fixed.inset-0.p-0:not([aria-label="PartTrack loading screen"]),
-  .fixed.inset-0.items-end:not([aria-label="PartTrack loading screen"]) {
+  .fixed.inset-0.p-0:not([aria-label="PalletTick Startup"]),
+  .fixed.inset-0.items-end:not([aria-label="PalletTick Startup"]) {
     padding-top: env(safe-area-inset-top, 0px);
     padding-top: var(--pt-safe-top, env(safe-area-inset-top, 0px));
     padding-bottom: env(safe-area-inset-bottom, 0px);
@@ -451,7 +451,7 @@
     padding-right: var(--pt-safe-right, env(safe-area-inset-right, 0px));
   }
 
-  .fixed.inset-0:not([aria-label="PartTrack loading screen"]) > div {
+  .fixed.inset-0:not([aria-label="PalletTick Startup"]) > div {
     max-height: calc(100dvh - var(--pt-safe-top, 0px) - var(--pt-safe-bottom, 0px));
   }
 }

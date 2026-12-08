@@ -608,7 +608,7 @@ export const DocketOcrReviewModal: React.FC<DocketOcrReviewModalProps> = ({
       if (existingStoredDockets.has(cleanDk)) {
         setActiveDraftIdx(dIdx);
         setRetryOcrError(
-          `Duplicate Docket # "${cleanDk}": This docket already exists in PalletTrack. Rename or delete the duplicate before saving.`
+          `Duplicate Docket # "${cleanDk}": This docket already exists in PalletTick. Rename or delete the duplicate before saving.`
         );
         return;
       }
@@ -951,7 +951,7 @@ export const DocketOcrReviewModal: React.FC<DocketOcrReviewModalProps> = ({
             <span>
               <strong>Duplicate Docket Number:</strong>{' '}
               {isDuplicateExisting
-                ? `Docket "${activeDocketKey}" already exists in PalletTrack. Rename the docket number or cancel to avoid duplicate docket creation.`
+                ? `Docket "${activeDocketKey}" already exists in PalletTick. Rename the docket number or cancel to avoid duplicate docket creation.`
                 : `Another separated tab already uses Docket "${activeDocketKey}". Use unique docket numbers or click "Merge with Prev".`}
             </span>
           </div>
@@ -1306,7 +1306,7 @@ export const DocketOcrReviewModal: React.FC<DocketOcrReviewModalProps> = ({
                 <thead className="bg-[#F6F5F2] text-[10px] font-mono uppercase text-zinc-500 sticky top-0 border-b border-[#E4E3DE] z-10">
                   <tr>
                     <th className="py-2 px-2.5 w-20 text-center text-[#059669] font-bold">No</th>
-                    <th className="py-2 px-2.5 min-w-[130px]">Part #</th>
+                    <th className="py-2 px-2.5 min-w-[140px]">Client Part Code</th>
                     <th className="py-2 px-2.5 min-w-[190px]">Part Description</th>
                     <th className="py-2 px-2 w-16 text-center">Rev</th>
                     <th className="py-2 px-2 min-w-[90px]">Material</th>
@@ -1882,7 +1882,7 @@ export const DocketOcrReviewModal: React.FC<DocketOcrReviewModalProps> = ({
                     <thead className="bg-[#F6F5F2] text-[11px] font-mono uppercase text-zinc-600 sticky top-0 border-b border-[#E4E3DE] z-10">
                       <tr>
                         <th className="py-2.5 px-3 w-20 text-center text-[#059669] font-bold">No</th>
-                        <th className="py-2.5 px-3 min-w-[150px]">Part #</th>
+                        <th className="py-2.5 px-3 min-w-[155px]">Client Part Code</th>
                         <th className="py-2.5 px-3 min-w-[230px]">Part Description</th>
                         <th className="py-2.5 px-2.5 w-16 text-center">Rev</th>
                         <th className="py-2.5 px-2.5 min-w-[100px]">Material</th>

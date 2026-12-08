@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import { Delivery, UserAccount } from '../types/delivery';
 import { getStoredDeliveries, reconnectAndSyncWithCentralDb } from '../utils/storage';
-import { PartTrackGeometricIcon } from './PartTrackLogo';
+import { PalletTickGeometricIcon } from './PalletTickLogo';
 import { BusinessAdminMenu } from './BusinessAdminMenu';
 import { realtimeClient, RealtimeClientState } from '../services/realtimeSync';
 import {
@@ -171,7 +171,7 @@ export const DeliveryDashboard: React.FC<DeliveryDashboardProps> = ({
 
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
-    window.addEventListener('parttrack_deliveries_updated', refreshDeliveries);
+    window.addEventListener('pallettick_deliveries_updated', refreshDeliveries);
     window.addEventListener(SCANNING_SESSIONS_UPDATED_EVENT, refreshScanningSessions);
     window.addEventListener(PENDING_DOCKET_QUEUE_UPDATED_EVENT, refreshPendingDockets);
 
@@ -190,7 +190,7 @@ export const DeliveryDashboard: React.FC<DeliveryDashboardProps> = ({
     return () => {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
-      window.removeEventListener('parttrack_deliveries_updated', refreshDeliveries);
+      window.removeEventListener('pallettick_deliveries_updated', refreshDeliveries);
       window.removeEventListener(SCANNING_SESSIONS_UPDATED_EVENT, refreshScanningSessions);
       window.removeEventListener(PENDING_DOCKET_QUEUE_UPDATED_EVENT, refreshPendingDockets);
       unsubHealth();
@@ -390,11 +390,11 @@ export const DeliveryDashboard: React.FC<DeliveryDashboardProps> = ({
                 } as React.CSSProperties
               }
             >
-              <PartTrackGeometricIcon className="w-full h-full" />
+              <PalletTickGeometricIcon className="w-full h-full" />
             </div>
             <div className="min-w-0 relative" ref={businessMenuRef}>
               <div className="text-[15px] font-bold tracking-tight text-[#F9FAFB] leading-tight">
-                Part<span className="text-[#00D979]">Track</span>
+                Pallet<span className="text-[#00D979]">Tick</span>
               </div>
               {activeBusinessName &&
                 (canSwitchBusinesses ? (

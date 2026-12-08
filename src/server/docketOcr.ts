@@ -379,7 +379,7 @@ export function logOcrEvent(
     }
   }
   const timestamp = new Date().toISOString();
-  const payload = JSON.stringify({ timestamp, component: 'PartTrack-OCR', event, ...sanitizedMeta });
+  const payload = JSON.stringify({ timestamp, component: 'PalletTick-OCR', event, ...sanitizedMeta });
   if (level === 'error') {
     console.error(payload);
   } else if (level === 'warn') {
@@ -723,6 +723,8 @@ export interface BatchExtractionResponse {
 export const DOCKET_EXTRACTION_SYSTEM_INSTRUCTION = `You are a 100%-recall industrial delivery docket, tax invoice, and steel/laser-cutting manifest extraction engine.
 Your job is to transcribe EVERY physical part row literally visible across the provided page image(s) and/or extracted PDF text into the JSON 'items' array without skipping or merging any rows.
 INDUSTRIAL DOCKET & ANTI-HALLUCINATION RULES:
+- Always extract BOTH the "Client Part Code" (Part Number, Drawing #, Mark) into 'part' AND the "Part Description" into 'desc' for every row, keeping them separate.
+- NEVER merge, collapse, deduplicate, or sum repeated part rows: if the same part code or description appears multiple times on the docket (e.g. with different quantities or on different lines), emit EVERY occurrence as its own separate item in top-to-bottom order.
 - Preserve original part numbers (including Laser Central, GCI, and J-series formats), revisions, units, and quantities exactly as printed.
 - If a part number wraps across two visual lines inside a narrow column cell, join the continuation text cleanly without adding extra words.
 - Never confuse contact phone/fax numbers, ABN numbers, postcodes, dates, bank details, weights (kg), dimensions (mm), or unit prices ($) with part numbers or quantities.
@@ -1286,7 +1288,7 @@ MANDATORY 100%-RECALL EXTRACTION RULES:
 2. EXTRACT EVERY SINGLE PART ROW FROM TOP TO BOTTOM:
    - Never skip a numbered row and never merge two separate numbered rows into one item.
    - If a page is presented with a FULL PAGE view and/or UPPER/LOWER zoomed slices, read top-to-bottom without duplicating rows and without confusing multiple slices of one page for separate pages.
-   - Preserve legitimate separate rows even if the same part number appears multiple times with different revisions, pallets, descriptions, or line numbers.
+   - Preserve EVERY separate row literally as printed, even if the same Client Part Code and/or Part Description appears multiple times on the docket with different quantities, revisions, pallets, or line numbers. NEVER merge, combine, or sum repeated rows.
 3. IGNORE NON-PART LINES:
    - Exclude phone/fax numbers, ABN numbers, street/postal codes, delivery instructions, header barcodes, consignment notes, column headers, weights/kg totals, and tax/charge rows (Freight, Delivery, Setup, Pallet Fee, Subtotal, GST, Total, Balance Due).
 4. MULTIPLE DOCKETS / PAGE HEADERS:
@@ -1296,8 +1298,8 @@ MANDATORY 100%-RECALL EXTRACTION RULES:
 5. FIELD MAPPING FOR EACH PART ROW:
    - page: Page number (${pageNumbers.join(' or ')}) where row appears.
    - no: Exact printed "No" / "Item" / "Pos" / "Line" / "#" number (if a NEW docket starts and numbering restarts at 1, keep "1").
-   - part: Exact Part Number, Client Part Code, Drawing Number, J-series code, Mark, or Profile Name as printed. Join wrapped multi-line part codes cleanly. Never place row numbers, phone numbers, or quantities into 'part'.
-   - desc: Full part description written on the row. If quantity/unit like "4 EA" appears beside description while Qty column is numeric, keep unit ("EA") in 'unit'.
+   - part: Exact "Client Part Code" (Part Number, Drawing Number, J-series code, Mark, or Profile Name) as printed. Join wrapped multi-line part codes cleanly. Never place row numbers, phone numbers, or quantities into 'part'.
+   - desc: Exact "Part Description" written on the row (kept separate from 'part'). If quantity/unit like "4 EA" appears beside description while Qty column is numeric, keep unit ("EA") in 'unit'.
    - rev: Drawing revision / Rev code if shown ("A", "B", "01"), else "".
    - mat: Material grade if printed, else "".
    - thk: Thickness if printed, else "".
@@ -2410,23 +2412,37 @@ export async function finalizeExtractedDocketBatches(params: {
         if (!existing) {
           segByNo.set(numNo, { ...norm.item, itemNumber: String(numNo) });
         } else if (existing.pageNumber === itemPage) {
-          segByNo.set(numNo, {
-            ...existing,
-            partNumber:
-              existing.partNumber && existing.partNumber !== 'PART'
-                ? existing.partNumber
-                : norm.item.partNumber,
-            description:
-              norm.item.description.length > existing.description.length
-                ? norm.item.description
-                : existing.description,
-            revision: existing.revision || norm.item.revision,
-            material: existing.material || norm.item.material,
-            thickness: existing.thickness || norm.item.thickness,
-            dimensions: existing.dimensions || norm.item.dimensions,
-            weight: existing.weight || norm.item.weight,
-            quantity: existing.quantity || norm.item.quantity,
-          });
+          const samePartCode =
+            existing.partNumber.trim().toUpperCase() === norm.item.partNumber.trim().toUpperCase() ||
+            existing.partNumber === 'PART' ||
+            norm.item.partNumber === 'PART';
+          const sameQty = existing.quantity === norm.item.quantity;
+          const descA = existing.description.trim().toUpperCase().slice(0, 24);
+          const descB = norm.item.description.trim().toUpperCase().slice(0, 24);
+          const compatibleDesc = !descA || !descB || descA === descB;
+
+          if (samePartCode && sameQty && compatibleDesc) {
+            segByNo.set(numNo, {
+              ...existing,
+              partNumber:
+                existing.partNumber && existing.partNumber !== 'PART'
+                  ? existing.partNumber
+                  : norm.item.partNumber,
+              description:
+                norm.item.description.length > existing.description.length
+                  ? norm.item.description
+                  : existing.description,
+              revision: existing.revision || norm.item.revision,
+              material: existing.material || norm.item.material,
+              thickness: existing.thickness || norm.item.thickness,
+              dimensions: existing.dimensions || norm.item.dimensions,
+              weight: existing.weight || norm.item.weight,
+              quantity: existing.quantity || norm.item.quantity,
+            });
+          } else {
+            // Distinct line sharing a fallback/repeated row number (e.g. different quantity or part) -> preserve separately
+            segUnnumbered.push(norm.item);
+          }
         } else {
           segUnnumbered.push(norm.item);
         }
@@ -3106,9 +3122,9 @@ export async function extractPartCodeWithGeminiVision(
 
   const knownContext =
     Array.isArray(knownParts) && knownParts.length > 0
-      ? `\nActive Docket Expected Parts (cross-reference part number or docket "######-<No>" code):\n${knownParts
+      ? `\nActive Docket Expected Parts (cross-reference Client Part Code, Part Description, or docket "######-<No>" code):\n${knownParts
           .slice(0, 120)
-          .map((p) => `- Docket No: ${p.itemNumber} | Part#: ${p.partNumber} (${p.description || ''})`)
+          .map((p) => `- Docket No: ${p.itemNumber} | Client Part Code: ${p.partNumber} | Part Description: ${p.description || ''}`)
           .join('\n')}`
       : '';
 

@@ -182,7 +182,7 @@ export const AcceptInviteModal: React.FC<AcceptInviteModalProps> = ({
               </div>
               <p className="text-[11px] text-[var(--pt-text-secondary,#A3A8BD)]">
                 Use <strong className="text-white font-mono">{createdResult.user.employeeCode}</strong>{' '}
-                and your 4-digit passcode to sign in to PartTrack.
+                and your 4-digit passcode to sign in to PalletTick.
               </p>
             </div>
 
@@ -279,7 +279,7 @@ export const AcceptInviteModal: React.FC<AcceptInviteModalProps> = ({
                         Auto-assigned sequentially (EMP-001, EMP-002, ...)
                       </div>
                       <div className="text-[10px] text-[var(--pt-text-secondary,#A3A8BD)]">
-                        Globally unique across PartTrack and shown as soon as you join.
+                        Globally unique across PalletTick and shown as soon as you join.
                       </div>
                     </div>
                   </div>

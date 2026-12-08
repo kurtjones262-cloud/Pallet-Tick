@@ -21,7 +21,7 @@ export type {
   PendingDocketUploadStatus,
 };
 
-export const PENDING_DOCKET_QUEUE_UPDATED_EVENT = 'parttrack_pending_docket_queue_updated';
+export const PENDING_DOCKET_QUEUE_UPDATED_EVENT = 'pallettick_pending_docket_queue_updated';
 
 export interface PendingQueueStoreAdapter {
   save: (record: PendingDocketUpload) => Promise<void>;
@@ -91,7 +91,7 @@ export async function enqueuePendingDocketUpload(
 
   const activeBusinessId =
     typeof localStorage !== 'undefined'
-      ? localStorage.getItem('parttrack_active_business_id') || 'biz_default'
+      ? localStorage.getItem('pallettick_active_business_id') || 'biz_default'
       : 'biz_default';
 
   const nowIso = new Date().toISOString();
@@ -206,7 +206,7 @@ export async function processPendingDocketUploads(options?: {
 
     const activeBiz =
       typeof localStorage !== 'undefined'
-        ? localStorage.getItem('parttrack_active_business_id') || 'biz_default'
+        ? localStorage.getItem('pallettick_active_business_id') || 'biz_default'
         : 'biz_default';
 
     const queue = allItems
@@ -223,7 +223,7 @@ export async function processPendingDocketUploads(options?: {
       }
       if (
         typeof localStorage !== 'undefined' &&
-        (localStorage.getItem('parttrack_active_business_id') || 'biz_default') !== activeBiz
+        (localStorage.getItem('pallettick_active_business_id') || 'biz_default') !== activeBiz
       ) {
         break;
       }

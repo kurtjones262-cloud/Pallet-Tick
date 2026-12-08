@@ -99,7 +99,7 @@ export interface PendingQuantityConfirmation {
   part: DeliveryPart;
   code: string;
   detectedType: ScanMethod;
-  matchedMode: 'exact-part' | 'docket-no' | 'exact-item';
+  matchedMode: 'exact-part' | 'exact-description' | 'docket-no' | 'exact-item';
 }
 
 export interface UnexpectedPart {
@@ -194,7 +194,7 @@ export interface GroupScanConflictCandidate {
   requiredQuantity: number;
   receivedQuantity: number;
   status: PartStatus;
-  matchedMode: 'exact-part' | 'docket-no' | 'exact-item';
+  matchedMode: 'exact-part' | 'exact-description' | 'docket-no' | 'exact-item';
 }
 
 export interface ScanFeedback {

@@ -887,31 +887,10 @@ export class PalletTrackDbService {
       palletNumber?: string | null;
     }
   ): boolean {
-    const p1 = String(existing.partNumber || '').trim().toUpperCase();
-    const p2 = String(incoming.partNumber || '').trim().toUpperCase();
-    if (!p1 || !p2 || p1 !== p2) return false;
-
-    // If caller explicitly specified an itemNumber that collides with the existing row's itemNumber, always conflict
-    const item1 = String(existing.itemNumber || '').trim();
-    const item2 = String(incoming.explicitItemNumber || '').trim();
-    if (item1 && item2 && item1 === item2) {
-      return true;
-    }
-
-    const rev1 = String(existing.revision || '').trim().toUpperCase();
-    const rev2 = String(incoming.revision || '').trim().toUpperCase();
-    const hasDistinctRevision = rev1 !== '' && rev2 !== '' && rev1 !== rev2;
-
-    const pal1 = String(existing.palletNumber || '').trim().toUpperCase();
-    const pal2 = String(incoming.palletNumber || '').trim().toUpperCase();
-    const hasDistinctPallet = pal1 !== '' && pal2 !== '' && pal1 !== pal2;
-
-    // Legitimate split lines must explicitly differentiate either Revision or Pallet allocation
-    if (hasDistinctRevision || hasDistinctPallet) {
-      return false;
-    }
-
-    return true;
+    // Repeated parts with distinct rows/quantities on the same docket are legitimately allowed.
+    void existing;
+    void incoming;
+    return false;
   }
 
   /**
@@ -2683,8 +2662,17 @@ export class PalletTrackDbService {
       deliveryName?: string;
       supplier: string;
       part: DeliveryPartRow;
-      matchedMode: 'exact-part' | 'docket-no' | 'exact-item';
+      matchedMode: 'exact-part' | 'exact-description' | 'docket-no' | 'exact-item';
     };
+
+    const genericDescriptions = new Set([
+      'LASER CUT PART',
+      'UNSPECIFIED PART',
+      'UNLISTED PART',
+      'PART',
+      'N/A',
+      'NONE',
+    ]);
 
     const candidates: CandidateMatch[] = [];
     for (const part of partsRes.results || []) {
@@ -2692,6 +2680,8 @@ export class PalletTrackDbService {
       if (!del) continue;
       const pNorm = this.normalizePartMatchCode(part.part_number);
       const pRawUpper = String(part.part_number || '').trim().toUpperCase();
+      const descRawUpper = String(part.description || '').trim().toUpperCase().replace(/\s+/g, ' ');
+      const descNorm = this.normalizePartMatchCode(part.description || '');
       const itemNorm = String(part.item_number || '').trim();
 
       let matchedMode: CandidateMatch['matchedMode'] | null = null;
@@ -2701,6 +2691,12 @@ export class PalletTrackDbService {
         matchedMode = 'docket-no';
       } else if (itemNorm === cleanCode) {
         matchedMode = 'exact-item';
+      } else if (
+        descRawUpper &&
+        !genericDescriptions.has(descRawUpper) &&
+        (descRawUpper === normUpper || (normCode.length >= 4 && descNorm === normCode))
+      ) {
+        matchedMode = 'exact-description';
       }
 
       if (matchedMode) {
@@ -2723,14 +2719,23 @@ export class PalletTrackDbService {
       };
     }
 
-    const distinctDeliveries = new Set(candidates.map((c) => c.deliveryId));
-    if (distinctDeliveries.size > 1) {
+    const uncompletedCandidates = candidates.filter((c) => {
+      const req = Math.max(1, c.part.required_quantity ?? 1);
+      const rec = c.part.status === 'received' ? (c.part.received_quantity ?? req) : 0;
+      return !(c.part.status === 'received' && rec >= req);
+    });
+
+    const distinctDeliveries = new Set(uncompletedCandidates.map((c) => c.deliveryId));
+    if (uncompletedCandidates.length > 1) {
       return {
         status: 'ambiguous',
         ambiguous: true,
         matched: true,
-        message: `Part "${cleanCode}" appears in ${distinctDeliveries.size} dockets in group "${group.name}". Please select which docket to allocate this scan to.`,
-        conflictCandidates: candidates.map((c) => ({
+        message:
+          distinctDeliveries.size > 1
+            ? `Part "${cleanCode}" appears in ${distinctDeliveries.size} dockets in group "${group.name}". Please select which docket to allocate this scan to.`
+            : `Part "${cleanCode}" appears on ${uncompletedCandidates.length} lines in Docket #${uncompletedCandidates[0].docketNumber}. Please select which line to confirm.`,
+        conflictCandidates: uncompletedCandidates.map((c) => ({
           deliveryId: c.deliveryId,
           docketNumber: c.docketNumber,
           deliveryName: c.deliveryName,
@@ -2747,8 +2752,7 @@ export class PalletTrackDbService {
       };
     }
 
-    const chosen =
-      candidates.find((c) => c.part.status === 'outstanding') || candidates[0];
+    const chosen = uncompletedCandidates[0] || candidates[0];
     const qtyToCommit =
       input.receivedQuantity !== undefined
         ? Number(input.receivedQuantity)

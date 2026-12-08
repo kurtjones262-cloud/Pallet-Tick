@@ -2,9 +2,9 @@ import { openDB, IDBPDatabase } from 'idb';
 import { Delivery, SupplierRuleId } from '../types/delivery';
 import type { ExtractedDocketResult } from '../server/docketOcr';
 
-const DB_NAME = 'parttrack_offline_db';
+const DB_NAME = 'pallettick_offline_db';
 const DB_VERSION = 3;
-const ACTIVE_BUSINESS_KEY = 'parttrack_active_business_id';
+const ACTIVE_BUSINESS_KEY = 'pallettick_active_business_id';
 
 function resolveCurrentBusinessId(): string {
   try {

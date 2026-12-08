@@ -180,7 +180,7 @@ app.get('/api/export-project-zip', async (_req: ExpressRequest, res: ExpressResp
     });
 
     res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Disposition', 'attachment; filename="parttrack-app-source.zip"');
+    res.setHeader('Content-Disposition', 'attachment; filename="pallettick-app-source.zip"');
     res.send(zipBuffer);
   } catch (err: any) {
     console.error('Error generating project zip:', err);
@@ -360,7 +360,7 @@ async function startServer() {
       appType: 'spa',
       plugins: [
         {
-          name: 'parttrack-disable-hmr-client-ws',
+          name: 'pallettick-disable-hmr-client-ws',
           enforce: 'post',
           transform(code, id) {
             if (id.includes('vite/dist/client/client.mjs')) {
@@ -471,7 +471,7 @@ async function startServer() {
   });
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`PartTrack server running on http://localhost:${PORT}`);
+    console.log(`PalletTick server running on http://localhost:${PORT}`);
   });
 }
 

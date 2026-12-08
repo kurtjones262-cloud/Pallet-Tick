@@ -70,7 +70,7 @@ if (!self.define) {
 define(['./workbox-bcb628bb'], (function (workbox) { 'use strict';
 
   workbox.setCacheNameDetails({
-    prefix: "parttrack-pwa-v6"
+    prefix: "pallettick-pwa-v8"
   });
   self.skipWaiting();
   workbox.clientsClaim();
@@ -81,67 +81,61 @@ define(['./workbox-bcb628bb'], (function (workbox) { 'use strict';
    */
   workbox.precacheAndRoute([{
     "url": "pwa-maskable-512x512.png",
-    "revision": "e723b1bb417fd0567550f43ebdb1e616"
+    "revision": "6343330892527cd3c0f063ac8defc01c"
   }, {
     "url": "pwa-512x512.png",
-    "revision": "e12ae8248d5080e19dd877ef1a601853"
+    "revision": "6343330892527cd3c0f063ac8defc01c"
   }, {
     "url": "pwa-192x192.png",
-    "revision": "7a52e160f50991f044063a9ffcdfc711"
+    "revision": "04a560851648a62af029035ace6593ba"
   }, {
-    "url": "parttrack-splash.png",
-    "revision": "82040bf6cb1b2e4ba6e4d9ee876df38e"
-  }, {
-    "url": "parttrack-icon.png",
-    "revision": "a97e529fb3248c9efe257394280d1822"
-  }, {
-    "url": "parttrack-horizontal-logo.png",
-    "revision": "eab660acc4ef544407ebe10513263b77"
-  }, {
-    "url": "pallettrack-icon.png",
-    "revision": "4dd7a5c27e821555e550582f98e87587"
-  }, {
-    "url": "pallettrack-horizontal-logo.png",
-    "revision": "174df71c72e77628a56252fa6013464f"
+    "url": "pallettick-splash.png",
+    "revision": "bc524ac4aff17637ba1dd51920112fe0"
   }, {
     "url": "pallettick-logo-pdf.png",
-    "revision": "cce7e7339bb17bdb58c8ad7a2441b5c2"
+    "revision": "531917551d1237e8e1895c4dfa89f0a3"
   }, {
     "url": "pallettick-icon.png",
-    "revision": "4dd7a5c27e821555e550582f98e87587"
+    "revision": "6343330892527cd3c0f063ac8defc01c"
   }, {
     "url": "pallettick-horizontal-logo.png",
-    "revision": "4dd7a5c27e821555e550582f98e87587"
+    "revision": "2bcb64235165b3210901824fb041ced5"
   }, {
     "url": "index.html",
-    "revision": "5ebef0ace207f067a36f1af55ea027e3"
+    "revision": "52f47f23b7d55f2be8a6c5623e5503a2"
   }, {
     "url": "icon.svg",
-    "revision": "a14a21b049c428373d02178a3ff3ac7d"
+    "revision": "dd788c0c2f7959e244db8fe2ea8b496f"
   }, {
     "url": "icon-maskable-512.png",
-    "revision": "e12ae8248d5080e19dd877ef1a601853"
+    "revision": "6343330892527cd3c0f063ac8defc01c"
   }, {
     "url": "icon-512.png",
-    "revision": "e12ae8248d5080e19dd877ef1a601853"
+    "revision": "6343330892527cd3c0f063ac8defc01c"
   }, {
     "url": "icon-192.png",
-    "revision": "7a52e160f50991f044063a9ffcdfc711"
+    "revision": "04a560851648a62af029035ace6593ba"
   }, {
     "url": "favicon.png",
-    "revision": "9e2e206eccd6fa00ea29ec7e166fb5e5"
+    "revision": "a92d96feb41a4200fd102aeb5b0e8486"
   }, {
     "url": "favicon.ico",
-    "revision": "608c5948e4c46e53bcc64f647464b042"
+    "revision": "4221d62ce018dd00f1c978397a1db038"
   }, {
     "url": "favicon-32x32.png",
-    "revision": "47145c93d2db74f1d087a5265ab18be0"
+    "revision": "d809dd55498ac69f355ad358ea5c1b9e"
   }, {
     "url": "favicon-16x16.png",
-    "revision": "b524afd209c50f26de52c60da18be6aa"
+    "revision": "624c072df85a560482bff36278ac81da"
   }, {
     "url": "apple-touch-icon.png",
-    "revision": "3241818148c1334ebd6a2d6be5eafd9a"
+    "revision": "d7b735d25024c25fc8e217c9ec33b14a"
+  }, {
+    "url": "assets/zxing_reader-DphUacma.wasm",
+    "revision": null
+  }, {
+    "url": "assets/rolldown-runtime-COiEfhsA.js",
+    "revision": null
   }, {
     "url": "assets/purify.es-Dqk5qvad.js",
     "revision": null
@@ -149,50 +143,50 @@ define(['./workbox-bcb628bb'], (function (workbox) { 'use strict';
     "url": "assets/pdf-YwugTw7Y.js",
     "revision": null
   }, {
-    "url": "assets/index.es-BGlkpso7.js",
+    "url": "assets/index.es-CDYBR6IW.js",
     "revision": null
   }, {
-    "url": "assets/index-DDw9fm_k.js",
+    "url": "assets/index-DbKTcGXo.css",
     "revision": null
   }, {
-    "url": "assets/index-B7oGaH1R.css",
+    "url": "assets/index-C7OFYaPd.js",
     "revision": null
   }, {
-    "url": "assets/html2canvas-B_8U3SDi.js",
+    "url": "assets/html2canvas-BTnHhQlH.js",
     "revision": null
   }, {
     "url": "apple-touch-icon.png",
-    "revision": "3241818148c1334ebd6a2d6be5eafd9a"
+    "revision": "d7b735d25024c25fc8e217c9ec33b14a"
   }, {
     "url": "favicon-16x16.png",
-    "revision": "b524afd209c50f26de52c60da18be6aa"
+    "revision": "624c072df85a560482bff36278ac81da"
   }, {
     "url": "favicon-32x32.png",
-    "revision": "47145c93d2db74f1d087a5265ab18be0"
+    "revision": "d809dd55498ac69f355ad358ea5c1b9e"
   }, {
     "url": "favicon.ico",
-    "revision": "608c5948e4c46e53bcc64f647464b042"
+    "revision": "4221d62ce018dd00f1c978397a1db038"
   }, {
     "url": "icon-192.png",
-    "revision": "7a52e160f50991f044063a9ffcdfc711"
+    "revision": "04a560851648a62af029035ace6593ba"
   }, {
     "url": "icon-512.png",
-    "revision": "e12ae8248d5080e19dd877ef1a601853"
+    "revision": "6343330892527cd3c0f063ac8defc01c"
   }, {
     "url": "icon-maskable-512.png",
-    "revision": "e12ae8248d5080e19dd877ef1a601853"
+    "revision": "6343330892527cd3c0f063ac8defc01c"
   }, {
     "url": "icon.svg",
-    "revision": "a14a21b049c428373d02178a3ff3ac7d"
+    "revision": "dd788c0c2f7959e244db8fe2ea8b496f"
   }, {
-    "url": "parttrack-horizontal-logo.png",
-    "revision": "eab660acc4ef544407ebe10513263b77"
+    "url": "pallettick-horizontal-logo.png",
+    "revision": "2bcb64235165b3210901824fb041ced5"
   }, {
-    "url": "parttrack-icon.png",
-    "revision": "a97e529fb3248c9efe257394280d1822"
+    "url": "pallettick-icon.png",
+    "revision": "6343330892527cd3c0f063ac8defc01c"
   }, {
     "url": "manifest.webmanifest",
-    "revision": "2ec1c852d72acb7f57a8fe96cdec5b5e"
+    "revision": "807108f4be90d9151e9009f3026255e6"
   }], {});
   workbox.cleanupOutdatedCaches();
   workbox.registerRoute(new workbox.NavigationRoute(workbox.createHandlerBoundToURL("/index.html"), {

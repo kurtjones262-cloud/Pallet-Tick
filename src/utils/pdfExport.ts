@@ -1046,8 +1046,8 @@ function renderSingleDeliveryContent(
     doc.setFontSize(6.6);
     doc.setTextColor(PALETTE.slateDark[0], PALETTE.slateDark[1], PALETTE.slateDark[2]);
     doc.text('NO.', COL.noX, textY);
-    doc.text('PART NUMBER', COL.partX, textY);
-    doc.text('DESCRIPTION & SPEC', COL.descX, textY);
+    doc.text('CLIENT PART CODE', COL.partX, textY);
+    doc.text('PART DESCRIPTION', COL.descX, textY);
     doc.text('REQ', COL.reqRightX, textY, { align: 'right' });
     doc.text('REC', COL.recRightX, textY, { align: 'right' });
     doc.text('REM', COL.remRightX, textY, { align: 'right' });
@@ -1865,7 +1865,7 @@ function isEmbeddedIframe(): boolean {
 export function dispatchFileExportFallback(blob: Blob, filename: string, mimeType?: string): void {
   if (typeof window === 'undefined') return;
   window.dispatchEvent(
-    new CustomEvent('parttrack_pdf_export_ready', {
+    new CustomEvent('pallettick_pdf_export_ready', {
       detail: {
         blob,
         filename,
@@ -1996,9 +1996,9 @@ export function exportGroupPdf(group: DocketGroup, memberDeliveries: Delivery[])
 export function generateDeliveryCsvContent(delivery: Delivery): string {
   const headers = [
     'Docket No.',
-    'Part Number (QR)',
+    'Client Part Code',
     'Item Number (Barcode)',
-    'Description',
+    'Part Description',
     'Material',
     'Thickness',
     'Required Qty',

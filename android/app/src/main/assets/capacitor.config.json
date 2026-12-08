@@ -1,6 +1,6 @@
 {
 	"appId": "com.pallettick.app",
-	"appName": "PartTrack",
+	"appName": "PalletTick",
 	"webDir": "dist",
 	"backgroundColor": "#080B12",
 	"server": {

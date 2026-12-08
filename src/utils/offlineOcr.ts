@@ -720,7 +720,7 @@ export async function executeGeminiDocketExtraction(
 
       const attemptStartMs = performance.now();
       lastClientStartedAt = new Date().toISOString();
-      console.info('[PartTrack OCR] request_started', {
+      console.info('[PalletTick OCR] request_started', {
         totalPages,
         imageCount: clientWireImageCount,
         approxPayloadBytes,
@@ -746,7 +746,7 @@ export async function executeGeminiDocketExtraction(
           networkErr?.name === 'AbortError' ||
           /aborted|timed out|timeout/i.test(netMsg);
 
-        console.warn('[PartTrack OCR] request_failed', {
+        console.warn('[PalletTick OCR] request_failed', {
           totalPages,
           imageCount: clientWireImageCount,
           approxPayloadBytes,
@@ -802,7 +802,7 @@ export async function executeGeminiDocketExtraction(
         const rawMsg = String(errBody?.error || '');
         const serverDiag = errBody?.diagnostics;
 
-        console.warn('[PartTrack OCR] request_error_response', {
+        console.warn('[PalletTick OCR] request_error_response', {
           statusCode: response.status,
           code,
           model: serverDiag?.model,
@@ -853,7 +853,7 @@ export async function executeGeminiDocketExtraction(
         ) {
           const delayMs = computeClientBackoffWithJitter(retryAttempt, baseBackoffMs);
           console.warn(
-            `[PartTrack OCR] HTTP ${response.status} (${code || 'TRANSIENT_ERROR'}) — automatic retry ${
+            `[PalletTick OCR] HTTP ${response.status} (${code || 'TRANSIENT_ERROR'}) — automatic retry ${
               retryAttempt + 1
             }/${CLIENT_MAX_AUTOMATIC_RETRIES} in ${delayMs}ms`
           );
@@ -994,7 +994,7 @@ export async function executeGeminiDocketExtraction(
         approxPayloadBytes,
       };
 
-      console.info('[PartTrack OCR] request_succeeded', {
+      console.info('[PalletTick OCR] request_succeeded', {
         configuredPrimaryModel:
           mergedDiagnostics.configuredPrimaryModel || DEFAULT_PRIMARY_VISION_MODEL,
         model: resolvedModelName,

@@ -2,7 +2,7 @@ import type { CapacitorConfig } from '@capacitor/cli';
 
 const config: CapacitorConfig = {
   appId: 'com.pallettick.app',
-  appName: 'PartTrack',
+  appName: 'PalletTick',
   webDir: 'dist',
   backgroundColor: '#080B12',
   server: {

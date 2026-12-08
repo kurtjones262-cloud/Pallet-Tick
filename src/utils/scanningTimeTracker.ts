@@ -1,7 +1,7 @@
 /**
- * PartTrack Active Scanning Time Tracker & Analytics Engine
+ * PalletTick Active Scanning Time Tracker & Analytics Engine
  *
- * Exclusively tracks genuine active scanning time for the PartTrack Dashboard.
+ * Exclusively tracks genuine active scanning time for the PalletTick Dashboard.
  * - Uses monotonic elapsed clocks within active segments to resist device clock jumps.
  * - Aligns UTC timestamps with server time whenever server timestamps are available.
  * - Excludes idle periods, pauses, stopped scanner states, and backgrounded app time.
@@ -67,8 +67,8 @@ export interface ScanningTimeSummary {
   hasAnyRecordedSessions: boolean;
 }
 
-export const SCANNING_SESSIONS_STORAGE_KEY = 'parttrack_scanning_sessions_v1';
-export const SCANNING_SESSIONS_UPDATED_EVENT = 'parttrack_scanning_sessions_updated';
+export const SCANNING_SESSIONS_STORAGE_KEY = 'pallettick_scanning_sessions_v1';
+export const SCANNING_SESSIONS_UPDATED_EVENT = 'pallettick_scanning_sessions_updated';
 
 /**
  * Inactivity threshold: if the scanner stays open with zero scan/shutter/touch/key activity
@@ -420,7 +420,7 @@ export function computeScanningTimeSummary(
 // LOCAL PERSISTENCE & OFFLINE-FIRST STORAGE
 // ============================================================================
 
-const ACTIVE_BUSINESS_KEY = 'parttrack_active_business_id';
+const ACTIVE_BUSINESS_KEY = 'pallettick_active_business_id';
 
 function getScanningBusinessScope(): string {
   try {

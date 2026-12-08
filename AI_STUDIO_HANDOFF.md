@@ -1,7 +1,7 @@
-# PartTrack — AI Studio source handoff
+# PalletTick — AI Studio source handoff
 
 ## Important identity check
-The uploaded archive filename says `paycheck-australian-wage-shift-tracker`, but the actual application source identifies itself throughout as **PartTrack**, an industrial parts receiving and delivery verification app. Its React entry point is `src/App.tsx`; its UI includes delivery dashboard, scanner, checklist, docket OCR review, and settings. Confirm this is the app you intended to restore before making changes.
+The uploaded archive filename says `paycheck-australian-wage-shift-tracker`, but the actual application source identifies itself throughout as **PalletTick**, an industrial parts receiving and delivery verification app. Its React entry point is `src/App.tsx`; its UI includes delivery dashboard, scanner, checklist, docket OCR review, and settings. Confirm this is the app you intended to restore before making changes.
 
 ## What is included
 - `src/`: full React/TypeScript application source, components, scanning, Gemini-first OCR orchestration (`src/utils/offlineOcr.ts`, `src/utils/docketParser.ts`, `src/utils/palletLabelOcr.ts`), IndexedDB storage & offline docket queue (`src/utils/indexedDb.ts`, `src/utils/offlineDocketQueue.ts`), PDF/ZIP exports, and server-side Gemini docket extraction source (`src/server/docketOcr.ts`).

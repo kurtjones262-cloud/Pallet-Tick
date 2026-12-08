@@ -1,7 +1,7 @@
 import React from 'react';
 import { BRANDING } from '../config/branding';
 
-interface PartTrackLogoProps {
+interface PalletTickLogoProps {
   /** Visual lockup style */
   variant?: 'horizontal' | 'compact' | 'stacked' | 'icon-only';
   /** Size preset */
@@ -14,9 +14,9 @@ interface PartTrackLogoProps {
 
 /**
  * Vector 3-Layer Geometric Stacked Diamond / Chevron Mark
- * Matches the supplied PartTrack reference logo & icon and adapts dynamically to active theme
+ * Matches the PalletTick brand logo & icon and adapts dynamically to active theme
  */
-export const PartTrackGeometricIcon: React.FC<{ className?: string }> = ({
+export const PalletTickGeometricIcon: React.FC<{ className?: string }> = ({
   className = 'w-7 h-7',
 }) => (
   <svg
@@ -60,7 +60,7 @@ export const PartTrackGeometricIcon: React.FC<{ className?: string }> = ({
   </svg>
 );
 
-export const PartTrackLogo: React.FC<PartTrackLogoProps> = ({
+export const PalletTickLogo: React.FC<PalletTickLogoProps> = ({
   variant = 'horizontal',
   size = 'md',
   showTagline = false,
@@ -87,7 +87,7 @@ export const PartTrackLogo: React.FC<PartTrackLogoProps> = ({
       <div
         className={`relative rounded-xl bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] shadow-[0_0_16px_var(--pt-glow,rgba(160,32,240,0.35))] flex items-center justify-center p-1 shrink-0 ${iconSizes[size]} ${className}`}
       >
-        <PartTrackGeometricIcon className="w-full h-full" />
+        <PalletTickGeometricIcon className="w-full h-full" />
       </div>
     );
   }
@@ -100,12 +100,12 @@ export const PartTrackLogo: React.FC<PartTrackLogoProps> = ({
             className="absolute -inset-2 rounded-full blur-xl opacity-60 pointer-events-none"
             style={{ background: 'var(--pt-glow, rgba(160, 32, 240, 0.4))' }}
           />
-          <PartTrackGeometricIcon className={iconSizes[size]} />
+          <PalletTickGeometricIcon className={iconSizes[size]} />
         </div>
         <div
           className={`font-extrabold italic tracking-tight leading-none font-sans ${textSizes[size]}`}
         >
-          <span className="text-[var(--pt-text,#FFFFFF)]">Part</span>
+          <span className="text-[var(--pt-text,#FFFFFF)]">Pallet</span>
           <span
             className="bg-clip-text text-transparent"
             style={{
@@ -113,7 +113,7 @@ export const PartTrackLogo: React.FC<PartTrackLogoProps> = ({
                 'linear-gradient(135deg, var(--pt-accent-secondary, #C084FC) 0%, var(--pt-primary, #A020F0) 100%)',
             }}
           >
-            Track
+            Tick
           </span>
         </div>
         {showTagline && (
@@ -136,14 +136,14 @@ export const PartTrackLogo: React.FC<PartTrackLogoProps> = ({
       <div
         className={`relative rounded-xl bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] shadow-[0_0_14px_var(--pt-glow,rgba(160,32,240,0.3))] flex items-center justify-center p-1 shrink-0 ${iconSizes[size]}`}
       >
-        <PartTrackGeometricIcon className="w-full h-full" />
+        <PalletTickGeometricIcon className="w-full h-full" />
       </div>
 
       <div className="flex flex-col justify-center min-w-0">
         <div
           className={`font-extrabold italic tracking-tight leading-none font-sans flex items-center ${textSizes[size]}`}
         >
-          <span className="text-[var(--pt-text,#FFFFFF)]">Part</span>
+          <span className="text-[var(--pt-text,#FFFFFF)]">Pallet</span>
           <span
             className="bg-clip-text text-transparent pr-0.5"
             style={{
@@ -151,7 +151,7 @@ export const PartTrackLogo: React.FC<PartTrackLogoProps> = ({
                 'linear-gradient(135deg, var(--pt-accent-secondary, #C084FC) 0%, var(--pt-primary, #A020F0) 100%)',
             }}
           >
-            Track
+            Tick
           </span>
         </div>
 
@@ -165,4 +165,4 @@ export const PartTrackLogo: React.FC<PartTrackLogoProps> = ({
   );
 };
 
-export default PartTrackLogo;
+export default PalletTickLogo;

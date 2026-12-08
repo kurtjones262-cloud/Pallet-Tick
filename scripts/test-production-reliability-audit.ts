@@ -1,5 +1,5 @@
 /**
- * PartTrack — Production Reliability Verification Audit Suite
+ * PalletTick — Production Reliability Verification Audit Suite
  *
  * Executes end-to-end automated verification across all 6 production reliability domains:
  * 1. Multi-user concurrency (same-isolate & cross-isolate CAS race conditions, set & increment modes, 3-worker simultaneous scanning)
@@ -123,7 +123,7 @@ function createInMemoryStorage(): Storage {
 
 async function runAudit() {
   console.log('================================================================================');
-  console.log(' PARTTRACK — PRODUCTION RELIABILITY VERIFICATION AUDIT');
+  console.log(' PALLETTICK — PRODUCTION RELIABILITY VERIFICATION AUDIT');
   console.log('================================================================================\n');
 
   // Set up localStorage & sessionStorage polyfills for Node test environment
@@ -786,7 +786,7 @@ async function runAudit() {
     fetch: async (req: Request) => {
       const u = new URL(req.url);
       if (u.pathname === '/' || u.pathname === '/index.html') {
-        return new Response('<!doctype html><html><head><title>PartTrack</title></head><body><div id="root"></div></body></html>', {
+        return new Response('<!doctype html><html><head><title>PalletTick</title></head><body><div id="root"></div></body></html>', {
           status: 200,
           headers: { 'Content-Type': 'text/html' },
         });
@@ -803,7 +803,7 @@ async function runAudit() {
 
   // 4A. /api/health reaches Worker
   const healthRes = await workerEntry.fetch(
-    new Request('https://parttrack.example.com/api/health', { method: 'GET' }),
+    new Request('https://pallettick.example.com/api/health', { method: 'GET' }),
     workerEnv
   );
   const healthData: any = await healthRes.json();
@@ -816,7 +816,7 @@ async function runAudit() {
 
   // 4B. Unmatched GET /api/* route returns 404 JSON and NEVER falls through to SPA index.html
   const unknownApiRes = await workerEntry.fetch(
-    new Request('https://parttrack.example.com/api/non-existent-route', { method: 'GET' }),
+    new Request('https://pallettick.example.com/api/non-existent-route', { method: 'GET' }),
     workerEnv
   );
   const unknownApiContentType = unknownApiRes.headers.get('Content-Type') || '';
@@ -832,19 +832,19 @@ async function runAudit() {
 
   // 4C. Frontend SPA route (e.g. /scanner) falls back to index.html via env.ASSETS
   const spaRes = await workerEntry.fetch(
-    new Request('https://parttrack.example.com/scanner', { method: 'GET' }),
+    new Request('https://pallettick.example.com/scanner', { method: 'GET' }),
     workerEnv
   );
   const spaHtml = await spaRes.text();
   assert(
-    spaRes.status === 200 && spaHtml.includes('<title>PartTrack</title>'),
+    spaRes.status === 200 && spaHtml.includes('<title>PalletTick</title>'),
     SEC4,
     'Frontend navigation route (/scanner) serves SPA index.html via env.ASSETS'
   );
 
   // 4D. WebSocket upgrade validation on /api/realtime/ws
   const wsNoUpgradeRes = await workerEntry.fetch(
-    new Request('https://parttrack.example.com/api/realtime/ws', { method: 'GET' }),
+    new Request('https://pallettick.example.com/api/realtime/ws', { method: 'GET' }),
     workerEnv
   );
   assert(
@@ -854,7 +854,7 @@ async function runAudit() {
   );
 
   const wsUnauthRes = await workerEntry.fetch(
-    new Request('https://parttrack.example.com/api/realtime/ws?token=invalid_token', {
+    new Request('https://pallettick.example.com/api/realtime/ws?token=invalid_token', {
       method: 'GET',
       headers: { Upgrade: 'websocket' },
     }),
@@ -885,7 +885,7 @@ async function runAudit() {
 
   try {
     const wsUpgradeRes: any = await workerEntry.fetch(
-      new Request(`https://parttrack.example.com/api/realtime/ws?token=${encodeURIComponent(tokenA)}&lastSeq=0`, {
+      new Request(`https://pallettick.example.com/api/realtime/ws?token=${encodeURIComponent(tokenA)}&lastSeq=0`, {
         method: 'GET',
         headers: { Upgrade: 'websocket' },
       }),

@@ -382,9 +382,9 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     const handleRuleChange = () => {
       setPreferredRuleId(getPreferredSupplierRuleId());
     };
-    window.addEventListener('parttrack_supplier_rule_changed', handleRuleChange);
+    window.addEventListener('pallettick_supplier_rule_changed', handleRuleChange);
     return () => {
-      window.removeEventListener('parttrack_supplier_rule_changed', handleRuleChange);
+      window.removeEventListener('pallettick_supplier_rule_changed', handleRuleChange);
     };
   }, []);
 
@@ -501,7 +501,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
   const appendDiagnosticLog = useCallback(
     (category: DiagnosticCategory, message: string) => {
-      const prefix = `[PartTrack ${category.toUpperCase()}]`;
+      const prefix = `[PalletTick ${category.toUpperCase()}]`;
       if (category === 'error') {
         console.warn(prefix, message);
       } else {
@@ -890,7 +890,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       // Online-only receiving guard
       if (!isBackendOnline()) {
         if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('parttrack_connection_required'));
+          window.dispatchEvent(new CustomEvent('pallettick_connection_required'));
         }
         playAudio.duplicate(appSettings.soundEnabled);
         triggerHaptic('duplicate', appSettings.vibrationEnabled);
@@ -983,15 +983,18 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         return;
       }
 
-      // Group mode ambiguity: require explicit operator docket allocation if >1 member docket has this part
-      if (isGroupMode && uncompleted.length > 1) {
+      // Ambiguity / multi-occurrence check: require operator line selection when >1 open line matches
+      // (either across multiple dockets in a group OR repeated lines with different quantities on the same docket)
+      if (uncompleted.length > 1) {
         playAudio.unexpected(appSettings.soundEnabled);
         triggerHaptic('unexpected', appSettings.vibrationEnabled);
         const candidates: GroupScanConflictCandidate[] = uncompleted.map((m) => {
           const req = Math.max(1, m.part.quantity ?? 1);
           const rec =
-            m.part.status === 'received' && typeof m.part.receivedQuantity === 'number'
+            typeof m.part.receivedQuantity === 'number'
               ? m.part.receivedQuantity
+              : m.part.status === 'received'
+              ? req
               : 0;
           return {
             deliveryId: m.delivery.id,
@@ -1752,7 +1755,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
             return;
           }
 
-          if (isGroupMode && uncompleted.length > 1) {
+          if (uncompleted.length > 1) {
             playAudio.unexpected(appSettings.soundEnabled);
             triggerHaptic('unexpected', appSettings.vibrationEnabled);
             const conflictState: GroupScanConflictModalState = {
@@ -1763,12 +1766,15 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               candidates: uncompleted.map((m) => {
                 const req = Math.max(1, m.part.quantity ?? 1);
                 const rec =
-                  m.part.status === 'received' && typeof m.part.receivedQuantity === 'number'
+                  typeof m.part.receivedQuantity === 'number'
                     ? m.part.receivedQuantity
+                    : m.part.status === 'received'
+                    ? req
                     : 0;
                 return {
                   deliveryId: m.delivery.id,
                   docketNumber: m.delivery.docketNumber,
+                  deliveryName: m.delivery.name,
                   supplier: m.delivery.supplier,
                   partId: m.part.id,
                   partNumber: m.part.partNumber,
@@ -2320,28 +2326,35 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           return;
         }
 
-        if (isGroupMode && uncompleted.length > 1) {
+        if (uncompleted.length > 1) {
           const conflictState: GroupScanConflictModalState = {
             rawCode: ocrResult.partNumber,
             scanMethod: 'ocr_label',
             detectedQuantity: ocrResult.quantity || (uncompleted[0].part.quantity ?? 1),
             rawOcrText: ocrResult.rawOcrText,
-            candidates: uncompleted.map((m) => ({
-              deliveryId: m.delivery.id,
-              docketNumber: m.delivery.docketNumber,
-              supplier: m.delivery.supplier,
-              partId: m.part.id,
-              partNumber: m.part.partNumber,
-              itemNumber: m.part.itemNumber,
-              description: m.part.description,
-              requiredQuantity: Math.max(1, m.part.quantity ?? 1),
-              receivedQuantity:
-                m.part.status === 'received' && typeof m.part.receivedQuantity === 'number'
+            candidates: uncompleted.map((m) => {
+              const req = Math.max(1, m.part.quantity ?? 1);
+              const rec =
+                typeof m.part.receivedQuantity === 'number'
                   ? m.part.receivedQuantity
-                  : 0,
-              status: m.part.status,
-              matchedMode: m.matchMode,
-            })),
+                  : m.part.status === 'received'
+                  ? req
+                  : 0;
+              return {
+                deliveryId: m.delivery.id,
+                docketNumber: m.delivery.docketNumber,
+                deliveryName: m.delivery.name,
+                supplier: m.delivery.supplier,
+                partId: m.part.id,
+                partNumber: m.part.partNumber,
+                itemNumber: m.part.itemNumber,
+                description: m.part.description,
+                requiredQuantity: req,
+                receivedQuantity: rec,
+                status: m.part.status,
+                matchedMode: m.matchMode,
+              };
+            }),
           };
           groupConflictModalRef.current = conflictState;
           setGroupConflictModal(conflictState);
@@ -2457,7 +2470,13 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       ? [delivery]
       : [];
 
-    const results: Array<{ part: DeliveryPart; docketNumber: string; docketName?: string }> = [];
+    const results: Array<{
+      part: DeliveryPart;
+      deliveryId: string;
+      docketNumber: string;
+      docketName?: string;
+      supplier: string;
+    }> = [];
     for (const del of scopedDels) {
       const delParts = del.parts || [];
       let matches = filterPartsSmart(delParts, q, {
@@ -2468,17 +2487,65 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         matches = delParts;
       }
       for (const m of matches) {
-        results.push({ part: m, docketNumber: del.docketNumber, docketName: del.name });
-        if (results.length >= 12) return results;
+        results.push({
+          part: m,
+          deliveryId: del.id,
+          docketNumber: del.docketNumber,
+          docketName: del.name,
+          supplier: del.supplier || '',
+        });
+        if (results.length >= 16) return results;
       }
     }
     return results;
   }, [scanScope?.mode, group, groupDeliveries, delivery, manualCodeInput]);
 
-  const handleSelectCandidate = (partNumber: string) => {
+  const handleSelectCandidate = (candidate: {
+    part: DeliveryPart;
+    deliveryId: string;
+    docketNumber: string;
+    supplier: string;
+  }) => {
     setIsManualModalOpen(false);
     setManualCodeInput('');
-    handleScannedCode(partNumber, 'manual');
+
+    const req = Math.max(1, candidate.part.quantity ?? 1);
+    const rec =
+      typeof candidate.part.receivedQuantity === 'number'
+        ? candidate.part.receivedQuantity
+        : candidate.part.status === 'received'
+        ? req
+        : 0;
+    if (candidate.part.status === 'received' && rec >= req) {
+      triggerDuplicateWarning({
+        partNumber: candidate.part.partNumber,
+        description: candidate.part.description,
+        code: candidate.part.partNumber,
+        itemNumber: candidate.part.itemNumber,
+        palletNumber: candidate.part.palletNumber,
+        scannedAt: candidate.part.scannedAt,
+        scannedBy: candidate.part.lastScannedByName,
+        receivedQuantity: rec,
+      });
+      return;
+    }
+
+    playAudio.success(appSettings.soundEnabled);
+    triggerHaptic('success', appSettings.vibrationEnabled);
+    const scanData: ActiveScanData = {
+      scanMethod: 'manual',
+      rawCode: candidate.part.partNumber,
+      detectedPartNumber: candidate.part.partNumber,
+      detectedDescription: candidate.part.description,
+      detectedQuantity: req,
+      matchedPart: candidate.part,
+      docketNumber: candidate.docketNumber,
+      customerOrSupplier: candidate.supplier,
+      targetDeliveryId: candidate.deliveryId,
+      isUnlisted: false,
+    };
+    activeScanConfirmationRef.current = scanData;
+    setActiveScanConfirmation(scanData);
   };
 
   /**
@@ -2575,28 +2642,35 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         return;
       }
 
-      if (isGroupMode && uncompleted.length > 1) {
+      if (uncompleted.length > 1) {
         const conflictState: GroupScanConflictModalState = {
           rawCode: partNo,
           scanMethod: 'ocr_label',
           detectedQuantity: ocrResult.quantity || (uncompleted[0].part.quantity ?? 1),
           rawOcrText: ocrResult.rawOcrText,
-          candidates: uncompleted.map((m) => ({
-            deliveryId: m.delivery.id,
-            docketNumber: m.delivery.docketNumber,
-            supplier: m.delivery.supplier,
-            partId: m.part.id,
-            partNumber: m.part.partNumber,
-            itemNumber: m.part.itemNumber,
-            description: m.part.description,
-            requiredQuantity: Math.max(1, m.part.quantity ?? 1),
-            receivedQuantity:
-              m.part.status === 'received' && typeof m.part.receivedQuantity === 'number'
+          candidates: uncompleted.map((m) => {
+            const req = Math.max(1, m.part.quantity ?? 1);
+            const rec =
+              typeof m.part.receivedQuantity === 'number'
                 ? m.part.receivedQuantity
-                : 0,
-            status: m.part.status,
-            matchedMode: m.matchMode,
-          })),
+                : m.part.status === 'received'
+                ? req
+                : 0;
+            return {
+              deliveryId: m.delivery.id,
+              docketNumber: m.delivery.docketNumber,
+              deliveryName: m.delivery.name,
+              supplier: m.delivery.supplier,
+              partId: m.part.id,
+              partNumber: m.part.partNumber,
+              itemNumber: m.part.itemNumber,
+              description: m.part.description,
+              requiredQuantity: req,
+              receivedQuantity: rec,
+              status: m.part.status,
+              matchedMode: m.matchMode,
+            };
+          }),
         };
         groupConflictModalRef.current = conflictState;
         setGroupConflictModal(conflictState);
@@ -2841,7 +2915,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           onClick={(e) => e.stopPropagation()}
           className="absolute top-0 inset-x-0 z-30 px-3 py-2.5 bg-gradient-to-b from-[#080B12]/90 via-[#080B12]/60 to-transparent flex items-center justify-between gap-2"
         >
-          {/* Left: Back/Close button + PartTrack branding + Docket number */}
+          {/* Left: Back/Close button + PalletTick branding + Docket number */}
           <div className="flex items-center gap-2 min-w-0">
             {onClose && (
               <button
@@ -2857,12 +2931,12 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
             <div className="flex items-center gap-1.5 shrink-0">
               <img
-                src="/parttrack-icon.png"
-                alt="PartTrack"
+                src="/pallettick-icon.png"
+                alt="PalletTick"
                 className="w-5 h-5 rounded-[4px] object-cover shadow-xs"
               />
               <span className="font-bold text-xs text-white tracking-tight hidden sm:inline">
-                PartTrack
+                PalletTick
               </span>
             </div>
 
@@ -3154,107 +3228,133 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       )}
 
       {/* ============================================================ */}
-      {/* DOCKET GROUP SCAN CONFLICT ALLOCATION MODAL                  */}
+      {/* DOCKET / MULTI-LINE SCAN ALLOCATION MODAL                    */}
       {/* ============================================================ */}
-      {groupConflictModal && (
-        <div
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
-          onClick={() => {
-            groupConflictModalRef.current = null;
-            setGroupConflictModal(null);
-          }}
-        >
-          <div
-            className="w-full max-w-md rounded-2xl bg-[var(--pt-card,#15182A)] border border-[var(--pt-primary,#A020F0)]/60 p-5 shadow-2xl space-y-4 text-white"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <div className="inline-flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-wider text-[var(--pt-primary-light,#C084FC)] font-bold">
-                  <FolderKanban className="w-3.5 h-3.5" />
-                  <span>Multiple Dockets Match Part</span>
-                </div>
-                <h3 className="font-mono font-extrabold text-sm mt-1">
-                  Allocate Scan &ldquo;{groupConflictModal.rawCode}&rdquo;
-                </h3>
-                <p className="text-xs text-[var(--pt-text-secondary,#A3A8BD)] mt-0.5">
-                  Select which docket in &ldquo;{group?.name}&rdquo; should receive this part:
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  groupConflictModalRef.current = null;
-                  setGroupConflictModal(null);
-                }}
-                className="w-7 h-7 rounded-full bg-[var(--pt-bg-secondary,#101321)] text-zinc-400 hover:text-white flex items-center justify-center cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
+      {groupConflictModal &&
+        (() => {
+          const distinctDeliveryCount = new Set(
+            groupConflictModal.candidates.map((c) => c.deliveryId)
+          ).size;
+          const isMultiDocket = distinctDeliveryCount > 1;
+          const firstCand = groupConflictModal.candidates[0];
+          const targetPool =
+            scanScope?.mode === 'group' ? groupDeliveries : delivery ? [delivery] : [];
 
-            <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
-              {groupConflictModal.candidates.map((cand) => {
-                const remaining = Math.max(0, cand.requiredQuantity - cand.receivedQuantity);
-                return (
+          return (
+            <div
+              className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+              onClick={() => {
+                groupConflictModalRef.current = null;
+                setGroupConflictModal(null);
+              }}
+            >
+              <div
+                className="w-full max-w-md rounded-2xl bg-[var(--pt-card,#15182A)] border border-[var(--pt-primary,#A020F0)]/60 p-5 shadow-2xl space-y-4 text-white"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="inline-flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-wider text-[var(--pt-primary-light,#C084FC)] font-bold">
+                      <FolderKanban className="w-3.5 h-3.5" />
+                      <span>
+                        {isMultiDocket
+                          ? 'Multiple Dockets Match Part'
+                          : 'Multiple Lines on Docket Match Part'}
+                      </span>
+                    </div>
+                    <h3 className="font-mono font-extrabold text-sm mt-1">
+                      Select Line for &ldquo;{groupConflictModal.rawCode}&rdquo;
+                    </h3>
+                    <p className="text-xs text-[var(--pt-text-secondary,#A3A8BD)] mt-0.5">
+                      {isMultiDocket
+                        ? `Select which docket line in "${group?.name || 'Group'}" you scanned — then confirm the exact quantity:`
+                        : `This part appears ${groupConflictModal.candidates.length} times on Docket #${
+                            firstCand?.docketNumber || delivery?.docketNumber || ''
+                          } with separate quantities. Pick the line you scanned and confirm the quantity:`}
+                    </p>
+                  </div>
                   <button
-                    key={`${cand.deliveryId}_${cand.partId}`}
                     type="button"
                     onClick={() => {
-                      const targetDel = groupDeliveries.find((d) => d.id === cand.deliveryId);
-                      const targetPart = targetDel?.parts.find((p) => p.id === cand.partId);
-                      if (!targetDel || !targetPart) return;
-                      const scanData: ActiveScanData = {
-                        scanMethod: groupConflictModal.scanMethod,
-                        rawCode: groupConflictModal.rawCode,
-                        detectedPartNumber: targetPart.partNumber,
-                        detectedDescription: targetPart.description,
-                        detectedQuantity:
-                          groupConflictModal.detectedQuantity || Math.max(1, targetPart.quantity ?? 1),
-                        matchedPart: targetPart,
-                        docketNumber: targetDel.docketNumber,
-                        customerOrSupplier: targetDel.supplier || '',
-                        targetDeliveryId: targetDel.id,
-                        rawOcrText: groupConflictModal.rawOcrText,
-                        isUnlisted: false,
-                      };
                       groupConflictModalRef.current = null;
                       setGroupConflictModal(null);
-                      activeScanConfirmationRef.current = scanData;
-                      setActiveScanConfirmation(scanData);
                     }}
-                    className="w-full p-3 rounded-xl bg-[var(--pt-bg-secondary,#101321)] hover:bg-white/10 border border-[var(--pt-border,#29243D)] hover:border-[var(--pt-primary,#A020F0)] text-left transition-all cursor-pointer flex items-center justify-between gap-3"
+                    className="w-7 h-7 rounded-full bg-[var(--pt-bg-secondary,#101321)] text-zinc-400 hover:text-white flex items-center justify-center cursor-pointer"
                   >
-                    <div className="min-w-0">
-                      <div className="font-mono font-extrabold text-xs text-white flex items-center gap-2">
-                        <span>
-                          {cand.deliveryName
-                            ? `${cand.deliveryName} (#${cand.docketNumber})`
-                            : `Docket #${cand.docketNumber}`}
-                        </span>
-                        <span className="text-[var(--pt-primary-light,#C084FC)] font-semibold truncate">
-                          {cand.supplier}
-                        </span>
-                      </div>
-                      <div className="text-[11px] font-mono text-[var(--pt-text-secondary,#A3A8BD)] mt-0.5 truncate">
-                        {cand.partNumber} · No. {cand.itemNumber}
-                      </div>
-                    </div>
-                    <div className="text-right font-mono shrink-0">
-                      <div className="text-xs font-bold text-[#F59E0B] tabular-nums">
-                        {cand.receivedQuantity} / {cand.requiredQuantity}
-                      </div>
-                      <div className="text-[10px] text-[var(--pt-text-muted,#737B94)]">
-                        {remaining} left
-                      </div>
-                    </div>
+                    <X className="w-4 h-4" />
                   </button>
-                );
-              })}
+                </div>
+
+                <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                  {groupConflictModal.candidates.map((cand) => {
+                    const remaining = Math.max(0, cand.requiredQuantity - cand.receivedQuantity);
+                    return (
+                      <button
+                        key={`${cand.deliveryId}_${cand.partId}`}
+                        type="button"
+                        onClick={() => {
+                          const targetDel =
+                            targetPool.find((d) => d.id === cand.deliveryId) || delivery;
+                          const targetPart = targetDel?.parts.find((p) => p.id === cand.partId);
+                          if (!targetDel || !targetPart) return;
+                          const scanData: ActiveScanData = {
+                            scanMethod: groupConflictModal.scanMethod,
+                            rawCode: groupConflictModal.rawCode,
+                            detectedPartNumber: targetPart.partNumber,
+                            detectedDescription: targetPart.description,
+                            detectedQuantity:
+                              groupConflictModal.scanMethod === 'ocr_label'
+                                ? groupConflictModal.detectedQuantity ||
+                                  Math.max(1, targetPart.quantity ?? 1)
+                                : Math.max(1, targetPart.quantity ?? 1),
+                            matchedPart: targetPart,
+                            docketNumber: targetDel.docketNumber,
+                            customerOrSupplier: targetDel.supplier || '',
+                            targetDeliveryId: targetDel.id,
+                            rawOcrText: groupConflictModal.rawOcrText,
+                            isUnlisted: false,
+                          };
+                          groupConflictModalRef.current = null;
+                          setGroupConflictModal(null);
+                          activeScanConfirmationRef.current = scanData;
+                          setActiveScanConfirmation(scanData);
+                        }}
+                        className="w-full p-3 rounded-xl bg-[var(--pt-bg-secondary,#101321)] hover:bg-white/10 border border-[var(--pt-border,#29243D)] hover:border-[var(--pt-primary,#A020F0)] text-left transition-all cursor-pointer flex items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-mono font-extrabold text-xs text-white flex items-center gap-2">
+                            <span className="px-1.5 py-0.5 rounded bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] text-[var(--pt-primary-light,#C084FC)]">
+                              No. {cand.itemNumber}
+                            </span>
+                            <span>
+                              {cand.deliveryName
+                                ? `${cand.deliveryName} (#${cand.docketNumber})`
+                                : `Docket #${cand.docketNumber}`}
+                            </span>
+                          </div>
+                          <div className="text-[11px] font-mono text-white font-semibold mt-1 truncate">
+                            {cand.partNumber}
+                          </div>
+                          <div className="text-[11px] text-[var(--pt-text-secondary,#A3A8BD)] truncate">
+                            {cand.description}
+                          </div>
+                        </div>
+                        <div className="text-right font-mono shrink-0">
+                          <div className="text-xs font-bold text-[#F59E0B] tabular-nums">
+                            {cand.receivedQuantity} / {cand.requiredQuantity}
+                          </div>
+                          <div className="text-[10px] text-[var(--pt-text-muted,#737B94)]">
+                            {remaining} left
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
-          </div>
-        </div>
-      )}
+          );
+        })()}
 
       {/* ============================================================ */}
       {/* STRICT DUPLICATE SCAN WARNING MODAL (PROMINENT RED POPUP)    */}
@@ -3461,15 +3561,15 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
             <form onSubmit={handleManualCodeSubmit} className="space-y-4">
               <div>
-                <label className="text-[11px] font-mono uppercase text-[var(--pt-text-secondary,#A3A8BD)] block mb-1.5 font-semibold">
-                  Enter Full Part #, Partial Digits or Barcode:
+                  <label className="text-[11px] font-mono uppercase text-[var(--pt-text-secondary,#A3A8BD)] block mb-1.5 font-semibold">
+                  Enter Client Part Code, Part Description, or Barcode:
                 </label>
                 <input
                   type="text"
                   autoFocus
                   value={manualCodeInput}
                   onChange={(e) => setManualCodeInput(e.target.value.toUpperCase())}
-                  placeholder="e.g. LC-10045-2048, 2048, or 482910-03"
+                  placeholder="e.g. LC-10045-2048, description, or 482910-03"
                   className="w-full h-11 px-3.5 rounded-xl bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] focus:border-[var(--pt-primary,#A020F0)] text-white font-mono font-bold text-base outline-none uppercase shadow-inner"
                 />
 
@@ -3485,12 +3585,18 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                         <button
                           key={`${item.docketNumber}_${item.part.id}`}
                           type="button"
-                          onClick={() => handleSelectCandidate(item.part.partNumber)}
+                          onClick={() => handleSelectCandidate(item)}
                           className="w-full text-left p-2 rounded-lg bg-[var(--pt-bg-secondary,#101321)] hover:bg-white/10 border border-[var(--pt-border,#29243D)] text-xs transition-colors flex items-center justify-between gap-2 cursor-pointer"
                         >
                           <div className="min-w-0">
                             <span className="font-mono font-bold text-white block truncate">
+                              <span className="text-[10px] text-[var(--pt-primary-light,#C084FC)] mr-1.5">
+                                No. {item.part.itemNumber}
+                              </span>
                               <HighlightMatch text={item.part.partNumber} query={manualCodeInput} />
+                              <span className="ml-1.5 text-[10px] text-zinc-400">
+                                (Qty {item.part.quantity ?? 1})
+                              </span>
                               {scanScope?.mode === 'group' && (
                                 <span className="ml-1.5 text-[10px] text-[var(--pt-primary-light,#C084FC)]">
                                   {item.docketName ? (

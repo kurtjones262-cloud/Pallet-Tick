@@ -609,7 +609,7 @@ export const PartsListEditorModal: React.FC<PartsListEditorModalProps> = ({
 
                   <div className="col-span-9 sm:col-span-5">
                     <label className="block text-[10px] font-mono uppercase text-zinc-700 font-bold mb-1">
-                      Part Number <span className="text-red-600">*</span>
+                      Client Part Code <span className="text-red-600">*</span>
                     </label>
                     <input
                       type="text"
@@ -854,7 +854,7 @@ export const PartsListEditorModal: React.FC<PartsListEditorModalProps> = ({
 
               <div className="col-span-8">
                 <label className="block text-[10px] font-mono uppercase text-zinc-700 font-bold mb-1">
-                  Part Number <span className="text-red-600">*</span>
+                  Client Part Code <span className="text-red-600">*</span>
                 </label>
                 <input
                   type="text"
@@ -1095,8 +1095,8 @@ export const PartsListEditorModal: React.FC<PartsListEditorModalProps> = ({
             <thead className="bg-[#F6F5F2] text-[10px] font-mono uppercase text-zinc-500 sticky top-0 border-b border-[#E4E3DE] z-10">
               <tr>
                 <th className="py-2 px-2 w-16 text-center text-[#059669] font-bold">No</th>
-                <th className="py-2 px-2 min-w-[140px]">Part Number *</th>
-                <th className="py-2 px-2 min-w-[200px]">Description</th>
+                <th className="py-2 px-2 min-w-[150px]">Client Part Code *</th>
+                <th className="py-2 px-2 min-w-[200px]">Part Description</th>
                 <th className="py-2 px-2 w-20 text-center">Rev</th>
                 <th className="py-2 px-2 w-20 text-center">Qty *</th>
                 <th className="py-2 px-2 w-24">Material</th>

@@ -9,11 +9,14 @@ import {
   X,
   AlertTriangle,
   Loader2,
+  Edit3,
+  Check,
 } from 'lucide-react';
 import { Delivery, UserRole } from '../types/delivery';
 import {
   getStoredDeliveries,
   clearAllDocketsAuthoritative,
+  renameDeliveryAuthoritative,
 } from '../utils/storage';
 import { exportDeliveryPdf } from '../utils/pdfExport';
 import { deliveryMatchesSmartQuery, HighlightMatch } from '../utils/partSearch';
@@ -54,14 +57,17 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   const [actionError, setActionError] = useState<string | null>(null);
   const [confirmClearAllOpen, setConfirmClearAllOpen] = useState(false);
   const [isClearingAll, setIsClearingAll] = useState(false);
+  const [editingDocketId, setEditingDocketId] = useState<string | null>(null);
+  const [editingNameValue, setEditingNameValue] = useState('');
+  const [isSavingName, setIsSavingName] = useState(false);
 
   // Sync with storage updates
   useEffect(() => {
     const syncDeliveries = () => {
       setDeliveries(getStoredDeliveries());
     };
-    window.addEventListener('parttrack_deliveries_updated', syncDeliveries);
-    return () => window.removeEventListener('parttrack_deliveries_updated', syncDeliveries);
+    window.addEventListener('pallettick_deliveries_updated', syncDeliveries);
+    return () => window.removeEventListener('pallettick_deliveries_updated', syncDeliveries);
   }, []);
 
   // Categorise deliveries into Incomplete, Started, Finished
@@ -134,6 +140,40 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       setActionError(err?.message || 'Failed to clear all dockets.');
     } finally {
       setIsClearingAll(false);
+    }
+  };
+
+  const handleStartEditingName = (del: Delivery) => {
+    setActionError(null);
+    setEditingDocketId(del.id);
+    setEditingNameValue(del.name || '');
+  };
+
+  const handleCancelEditingName = () => {
+    if (isSavingName) return;
+    setEditingDocketId(null);
+    setEditingNameValue('');
+  };
+
+  const handleSaveDocketName = async (del: Delivery) => {
+    if (isSavingName) return;
+    const cleanName = editingNameValue.trim().slice(0, 120);
+    if ((del.name || '') === cleanName) {
+      setEditingDocketId(null);
+      return;
+    }
+    setActionError(null);
+    setIsSavingName(true);
+    try {
+      const updated = await renameDeliveryAuthoritative(del.id, cleanName || null);
+      setDeliveries((prev) =>
+        prev.map((item) => (item.id === del.id ? { ...item, ...updated, docketNumber: item.docketNumber } : item))
+      );
+      setEditingDocketId(null);
+    } catch (err: any) {
+      setActionError(err?.message || 'Failed to save docket name.');
+    } finally {
+      setIsSavingName(false);
     }
   };
 
@@ -270,18 +310,29 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                   ? 'bg-[#078BFF]'
                   : 'bg-[#F59E0B]';
 
+              const isEditing = editingDocketId === del.id;
+
               return (
                 <div
                   key={del.id}
-                  onClick={() => handleOpenDocket(del)}
-                  className={`px-4 py-3.5 flex items-center justify-between gap-3 cursor-pointer transition-colors ${
+                  onClick={() => {
+                    if (!isEditing) handleOpenDocket(del);
+                  }}
+                  className={`px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors ${
+                    isEditing ? '' : 'cursor-pointer'
+                  } ${
                     isActive
                       ? 'bg-[var(--pt-bg-secondary,#101321)]/90 border-l-2 border-l-[var(--pt-primary,#A020F0)]'
                       : 'hover:bg-white/[0.03]'
                   }`}
                 >
-                  {/* Left: Status Indicator + Docket Name / Number */}
-                  <div className="flex items-center gap-3 min-w-0">
+                  {/* Left: Status Indicator + Docket Name (Editable) + Original Docket Number (Always Visible) */}
+                  <div
+                    className="flex items-center gap-3 min-w-0 flex-1"
+                    onClick={(e) => {
+                      if (isEditing) e.stopPropagation();
+                    }}
+                  >
                     <span
                       className={`w-2.5 h-2.5 rounded-full shrink-0 ${statusDotClass}`}
                       title={
@@ -292,22 +343,87 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                           : 'Incomplete'
                       }
                     />
-                    <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                      {del.name && (
-                        <span className="font-bold text-sm sm:text-base text-white truncate max-w-[220px] sm:max-w-[360px]">
-                          <HighlightMatch text={del.name} query={searchQuery} />
+
+                    {isEditing ? (
+                      <div className="flex items-center gap-2 min-w-0 flex-wrap flex-1">
+                        <input
+                          type="text"
+                          autoFocus
+                          maxLength={120}
+                          disabled={isSavingName}
+                          value={editingNameValue}
+                          onChange={(e) => setEditingNameValue(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              handleSaveDocketName(del);
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              handleCancelEditingName();
+                            }
+                          }}
+                          placeholder="Docket name (blank to clear)"
+                          aria-label="Docket name"
+                          className="h-9 px-3 rounded-lg bg-[var(--pt-bg,#080B12)] border border-[var(--pt-primary,#A020F0)] text-sm font-bold text-white outline-none min-w-[180px] flex-1 max-w-xs"
+                        />
+                        <span className="font-mono font-bold text-xs text-[var(--pt-text-secondary,#A3A8BD)] px-2 py-1 rounded bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)] shrink-0">
+                          Docket #{del.docketNumber}
                         </span>
-                      )}
-                      <span
-                        className={
-                          del.name
-                            ? 'font-mono font-bold text-xs text-[var(--pt-text-secondary,#A3A8BD)] px-2 py-0.5 rounded bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)]'
-                            : 'font-mono font-extrabold text-sm sm:text-base text-white'
-                        }
-                      >
-                        Docket #<HighlightMatch text={del.docketNumber} query={searchQuery} />
-                      </span>
-                    </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={isSavingName}
+                            onClick={() => handleSaveDocketName(del)}
+                            className="h-9 px-3 rounded-lg bg-[#00D979] hover:bg-[#00c56d] text-black font-mono font-bold text-xs inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                            title="Save docket name"
+                          >
+                            {isSavingName ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Check className="w-3.5 h-3.5" />
+                            )}
+                            <span>{isSavingName ? 'Saving' : 'Save'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isSavingName}
+                            onClick={handleCancelEditingName}
+                            className="h-9 px-2.5 rounded-lg bg-[var(--pt-bg-secondary,#101321)] hover:bg-white/10 border border-[var(--pt-border,#29243D)] text-[var(--pt-text-secondary,#A3A8BD)] hover:text-white text-xs font-mono font-bold cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                        {del.name && (
+                          <span className="font-bold text-sm sm:text-base text-white truncate max-w-[220px] sm:max-w-[360px]">
+                            <HighlightMatch text={del.name} query={searchQuery} />
+                          </span>
+                        )}
+                        <span
+                          className={
+                            del.name
+                              ? 'font-mono font-bold text-xs text-[var(--pt-text-secondary,#A3A8BD)] px-2 py-0.5 rounded bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)]'
+                              : 'font-mono font-extrabold text-sm sm:text-base text-white'
+                          }
+                        >
+                          Docket #<HighlightMatch text={del.docketNumber} query={searchQuery} />
+                        </span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleStartEditingName(del);
+                          }}
+                          className="p-1.5 rounded-lg text-[var(--pt-text-secondary,#A3A8BD)] hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+                          title={del.name ? 'Edit docket name' : 'Add docket name'}
+                          aria-label={del.name ? 'Edit docket name' : 'Add docket name'}
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
                   </div>
 
                   {/* Right: Print & Open Buttons */}

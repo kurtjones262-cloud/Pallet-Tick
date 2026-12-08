@@ -50,7 +50,7 @@ import {
   setStoredThemeMode,
 } from '../config/theme';
 import { BRANDING } from '../config/branding';
-import { PartTrackLogo } from './PartTrackLogo';
+import { PalletTickLogo } from './PalletTickLogo';
 import { realtimeClient } from '../services/realtimeSync';
 import {
   checkBackendConnection,
@@ -340,7 +340,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         {/* Header */}
         <div className="px-5 py-4 bg-[var(--pt-card,#15182A)] border-b border-[var(--pt-border,#29243D)] flex items-center justify-between shrink-0">
           <div className="flex items-center gap-3">
-            <PartTrackLogo size="xs" />
+            <PalletTickLogo size="xs" />
             <span className="text-[var(--pt-text-muted,#737B94)]">/</span>
             <h2 className="font-mono font-bold text-sm uppercase tracking-wider text-[var(--pt-text,#FFFFFF)]">
               SYSTEM SETTINGS
@@ -1245,13 +1245,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </section>
 
           {/* =================================================================
-           * SECTION 8: ABOUT PARTTRACK
+           * SECTION 8: ABOUT PALLETTICK
            * ================================================================= */}
           <section className="p-4 rounded-2xl bg-[var(--pt-card,#15182A)] border border-[var(--pt-border,#29243D)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="space-y-1">
               <div className="flex items-center gap-2 font-mono font-bold uppercase tracking-wider text-white">
                 <Info className="w-4 h-4 text-[var(--pt-primary-light,#C084FC)]" />
-                <span>8. About PartTrack</span>
+                <span>8. About PalletTick</span>
               </div>
               <div className="text-[11px] font-mono text-[var(--pt-primary-light,#C084FC)] font-bold">
                 {BRANDING.tagline}

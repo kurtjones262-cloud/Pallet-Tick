@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import { Delivery, UserAccount } from '../types/delivery';
 import { BRANDING } from '../config/branding';
-import { PartTrackLogo } from './PartTrackLogo';
+import { PalletTickLogo } from './PalletTickLogo';
 import { BusinessAdminMenu } from './BusinessAdminMenu';
 
 export type NavTabId = 'dashboard' | 'orders' | 'groups' | 'reports' | 'checklist' | 'scanner';
@@ -87,14 +87,14 @@ export const Navbar: React.FC<NavbarProps> = ({
       {activeTab !== 'dashboard' && (
       <header className="sticky top-0 z-30 bg-[var(--pt-bg,#080B12)]/95 backdrop-blur-md border-b border-[var(--pt-border,#29243D)] pt-safe">
         <div className="max-w-6xl mx-auto px-3 sm:px-6 h-13 flex items-center justify-between gap-2 sm:gap-3">
-          {/* Left: PartTrack Brand + Business Switcher + Active Docket Selector */}
+          {/* Left: PalletTick Brand + Business Switcher + Active Docket Selector */}
           <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
             <button
               onClick={() => setActiveTab('dashboard')}
               className="flex items-center gap-2 shrink-0 cursor-pointer text-left group"
               title={`${BRANDING.appName} — ${BRANDING.tagline}`}
             >
-              <PartTrackLogo size="xs" />
+              <PalletTickLogo size="xs" />
             </button>
 
             {currentUser?.activeBusinessName && (

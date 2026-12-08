@@ -35,9 +35,9 @@ export interface BackendHealth {
 
 const TOKEN_KEY = 'pallettrack_token';
 const USER_KEY = 'pallettrack_user';
-const LAST_SYNCED_KEY = 'parttrack_last_synced_at';
-const ACTIVE_BUSINESS_KEY = 'parttrack_active_business_id';
-const LAST_BUSINESS_KEY = 'parttrack_last_business_id';
+const LAST_SYNCED_KEY = 'pallettick_last_synced_at';
+const ACTIVE_BUSINESS_KEY = 'pallettick_active_business_id';
+const LAST_BUSINESS_KEY = 'pallettick_last_business_id';
 
 let inMemoryToken: string | null = null;
 let inMemoryLastSyncedAt: string | undefined = undefined;
@@ -94,7 +94,7 @@ export function getLastBusinessId(): string | null {
   }
 }
 
-const LAST_BUSINESS_BY_EMPLOYEE_PREFIX = 'parttrack_last_biz_emp_';
+const LAST_BUSINESS_BY_EMPLOYEE_PREFIX = 'pallettick_last_biz_emp_';
 
 export function getLastBusinessIdForEmployee(employeeCode?: string | null): string | null {
   const cleanCode = (employeeCode || '').trim().toUpperCase();
@@ -182,7 +182,7 @@ export function setStoredUser(user: UserAccount | null) {
   }
 }
 
-const BUSINESS_PROFILE_CACHE_PREFIX = 'parttrack_business_profile_v1::';
+const BUSINESS_PROFILE_CACHE_PREFIX = 'pallettick_business_profile_v1::';
 
 export function getStoredBusinessProfile(businessId?: string | null): BusinessProfile | null {
   try {
@@ -332,7 +332,7 @@ export async function checkBackendConnection(maxAttempts = 2): Promise<BackendHe
           }
           const health: BackendHealth = {
             connected: isConnected,
-            app: data.app || 'PartTrack',
+            app: data.app || 'PalletTick',
             database: data.database || 'Cloudflare D1',
             dbConnected: data.dbConnected,
             hasAdmin: data.hasAdmin,
@@ -428,9 +428,9 @@ function getLoginDirectoryCacheKey(businessId?: string | null): string {
   try {
     const base = typeof window !== 'undefined' ? window.location.origin : 'http://localhost';
     const parsed = new URL(endpoint, base);
-    return `parttrack_login_directory:${parsed.origin}:${scope}`;
+    return `pallettick_login_directory:${parsed.origin}:${scope}`;
   } catch {
-    return `parttrack_login_directory:local:${scope}`;
+    return `pallettick_login_directory:local:${scope}`;
   }
 }
 

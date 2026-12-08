@@ -7,7 +7,7 @@ export interface ExportFallbackPayload {
   mimeType?: string;
 }
 
-export const PDF_EXPORT_FALLBACK_EVENT = 'parttrack_pdf_export_ready';
+export const PDF_EXPORT_FALLBACK_EVENT = 'pallettick_pdf_export_ready';
 
 export const PdfExportFallbackModal: React.FC = () => {
   const [payload, setPayload] = useState<ExportFallbackPayload | null>(null);

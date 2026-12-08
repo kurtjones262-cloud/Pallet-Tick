@@ -225,7 +225,7 @@ export const TestBarcodesModal: React.FC<TestBarcodesModalProps> = ({
                       onClick={() => {
                         onClose();
                         window.dispatchEvent(
-                          new CustomEvent('parttrack_simulate_ocr_label', {
+                          new CustomEvent('pallettick_simulate_ocr_label', {
                             detail: { partId: part.id },
                           })
                         );

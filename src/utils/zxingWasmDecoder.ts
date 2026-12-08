@@ -91,7 +91,7 @@ export function prewarmZxingWasm(): Promise<boolean> {
       wasmReady = true;
       return true;
     } catch (err) {
-      console.warn('[PartTrack Scanner] zxing-wasm initialization failed, falling back to JS ZXing:', err);
+      console.warn('[PalletTick Scanner] zxing-wasm initialization failed, falling back to JS ZXing:', err);
       wasmFailed = true;
       return false;
     }

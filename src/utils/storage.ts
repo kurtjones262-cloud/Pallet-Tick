@@ -40,11 +40,11 @@ import { realtimeClient, ClientRealtimeEvent } from '../services/realtimeSync';
 import { isIgnoredNonPartQrPayload } from './ignoredQrCodes';
 
 
-const DELIVERIES_KEY = 'parttrack_deliveries_v2';
-const ACTIVE_DELIVERY_KEY = 'parttrack_active_delivery_id_v2';
-const SETTINGS_KEY = 'parttrack_settings_v1';
-const PREFERRED_SUPPLIER_RULE_KEY = 'parttrack_preferred_supplier_rule_v1';
-const RESET_FLAG = 'parttrack_fresh_reset_20261105';
+const DELIVERIES_KEY = 'pallettick_deliveries_v2';
+const ACTIVE_DELIVERY_KEY = 'pallettick_active_delivery_id_v2';
+const SETTINGS_KEY = 'pallettick_settings_v1';
+const PREFERRED_SUPPLIER_RULE_KEY = 'pallettick_preferred_supplier_rule_v1';
+const RESET_FLAG = 'pallettick_fresh_reset_20261105';
 
 function getStorageBusinessScope(): string {
   return getActiveBusinessId() || 'biz_default';
@@ -123,7 +123,7 @@ export function setPreferredSupplierRuleId(ruleId: SupplierRuleId): void {
   try {
     writeScopedStorageItem(PREFERRED_SUPPLIER_RULE_KEY, ruleId);
     window.dispatchEvent(
-      new CustomEvent('parttrack_supplier_rule_changed', { detail: ruleId })
+      new CustomEvent('pallettick_supplier_rule_changed', { detail: ruleId })
     );
   } catch {}
 }
@@ -164,10 +164,10 @@ export function setDeliverySupplierRule(
 if (typeof window !== 'undefined') {
   try {
     if (!localStorage.getItem(RESET_FLAG)) {
-      localStorage.removeItem('parttrack_deliveries_v1');
-      localStorage.removeItem('parttrack_active_delivery_id');
-      localStorage.removeItem('parttrack_deliveries_v2');
-      localStorage.removeItem('parttrack_active_delivery_id_v2');
+      localStorage.removeItem('pallettick_deliveries_v1');
+      localStorage.removeItem('pallettick_active_delivery_id');
+      localStorage.removeItem('pallettick_deliveries_v2');
+      localStorage.removeItem('pallettick_active_delivery_id_v2');
       localStorage.setItem(DELIVERIES_KEY, JSON.stringify([]));
       localStorage.setItem(RESET_FLAG, 'true');
     }
@@ -341,7 +341,7 @@ export async function syncDeliveriesFromCentralDatabase(): Promise<Delivery[]> {
         const localPartsById = new Map(matchingLocal.parts.map((p) => [p.id, p]));
         const localPartsByKey = new Map(
           matchingLocal.parts.map((p) => [
-            `${(p.itemNumber || '').trim()}__${(p.partNumber || '').trim().toUpperCase()}`,
+            `${p.docketLineIndex ?? 0}__${(p.itemNumber || '').trim()}__${(p.partNumber || '').trim().toUpperCase()}__${p.quantity ?? 1}`,
             p,
           ])
         );
@@ -350,7 +350,7 @@ export async function syncDeliveriesFromCentralDatabase(): Promise<Delivery[]> {
           const lPart =
             localPartsById.get(cPart.id) ||
             localPartsByKey.get(
-              `${(cPart.itemNumber || '').trim()}__${(cPart.partNumber || '').trim().toUpperCase()}`
+              `${cPart.docketLineIndex ?? 0}__${(cPart.itemNumber || '').trim()}__${(cPart.partNumber || '').trim().toUpperCase()}__${cPart.quantity ?? 1}`
             );
           if (!lPart) return cPart;
 
@@ -426,7 +426,7 @@ export async function syncDeliveriesFromCentralDatabase(): Promise<Delivery[]> {
           clearBusinessIndexedDb().catch(() => {});
         }
         if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('parttrack_active_delivery_changed', { detail: null }));
+          window.dispatchEvent(new CustomEvent('pallettick_active_delivery_changed', { detail: null }));
         }
         return [];
       }
@@ -593,8 +593,8 @@ export function clearAllDeliveries(): void {
     removeScopedStorageItem(ACTIVE_DELIVERY_KEY);
     writeScopedStorageItem(DELIVERIES_KEY, JSON.stringify([]));
     clearBusinessIndexedDb().catch(console.error);
-    window.dispatchEvent(new CustomEvent('parttrack_deliveries_updated'));
-    window.dispatchEvent(new CustomEvent('parttrack_active_delivery_changed', { detail: null }));
+    window.dispatchEvent(new CustomEvent('pallettick_deliveries_updated'));
+    window.dispatchEvent(new CustomEvent('pallettick_active_delivery_changed', { detail: null }));
   } catch (e) {
     console.error('Failed to clear deliveries:', e);
   }
@@ -641,7 +641,7 @@ export function saveStoredDeliveries(deliveries: Delivery[]): void {
       scopedDeliveries.forEach((d) => saveDeliveryToIndexedDb(d).catch(console.error));
     }
     if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
-      window.dispatchEvent(new CustomEvent('parttrack_deliveries_updated'));
+      window.dispatchEvent(new CustomEvent('pallettick_deliveries_updated'));
     }
   } catch (e) {
     console.error('Failed to dispatch delivery update:', e);
@@ -662,7 +662,7 @@ export function setActiveDeliveryId(id: string): void {
   try {
     writeScopedStorageItem(ACTIVE_DELIVERY_KEY, id);
     if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
-      window.dispatchEvent(new CustomEvent('parttrack_active_delivery_changed', { detail: id }));
+      window.dispatchEvent(new CustomEvent('pallettick_active_delivery_changed', { detail: id }));
     }
   } catch {}
 }
@@ -824,7 +824,7 @@ export function deleteDelivery(id: string): void {
     } else {
       removeScopedStorageItem(ACTIVE_DELIVERY_KEY);
       if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('parttrack_active_delivery_changed', { detail: null }));
+        window.dispatchEvent(new CustomEvent('pallettick_active_delivery_changed', { detail: null }));
       }
     }
   }
@@ -888,7 +888,7 @@ export function setPartStatus(
   const part = delivery.parts[partIndex];
   if (status === 'received' && !isBackendOnline()) {
     if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('parttrack_connection_required'));
+      window.dispatchEvent(new CustomEvent('pallettick_connection_required'));
     }
     return null;
   }
@@ -1027,7 +1027,7 @@ export function confirmScannedPartQuantity(
 
   if (!isBackendOnline()) {
     if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('parttrack_connection_required'));
+      window.dispatchEvent(new CustomEvent('pallettick_connection_required'));
     }
     return {
       updatedDelivery: delivery,
@@ -1526,24 +1526,69 @@ function doesPartNumberMatchQrPayload(part: DeliveryPart, normalizedInput: strin
   return false;
 }
 
+const GENERIC_PART_DESCRIPTIONS = new Set([
+  'LASER CUT PART',
+  'UNSPECIFIED PART',
+  'UNLISTED PART',
+  'PART',
+  'N/A',
+  'NONE',
+]);
+
+/**
+ * Checks if a QR payload, barcode, OCR text, or manual entry matches a part's Part Description.
+ */
+export function doesDescriptionMatchPayload(
+  part: DeliveryPart,
+  normalizedInput: string
+): boolean {
+  const descNorm = normalizePartCodeForMatch(part.description || '');
+  const inputNorm = normalizePartCodeForMatch(normalizedInput);
+  if (!descNorm || !inputNorm || descNorm.length < 2) return false;
+  if (GENERIC_PART_DESCRIPTIONS.has(descNorm)) return false;
+
+  if (descNorm === inputNorm) return true;
+
+  const strippedDesc = descNorm.replace(/[^A-Z0-9]/g, '');
+  const strippedInput = inputNorm.replace(/[^A-Z0-9]/g, '');
+  if (strippedDesc.length >= 4 && strippedDesc === strippedInput) {
+    return true;
+  }
+
+  // Structured QR payloads containing Part Description token
+  if (descNorm.length >= 4 && inputNorm.includes(descNorm)) {
+    const escaped = descNorm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const tokenRegex = new RegExp(`(?:^|[^A-Z0-9-])${escaped}(?:$|[^A-Z0-9-])`, 'i');
+    if (tokenRegex.test(inputNorm)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 /**
  * Checks if a part on the delivery docket matches the scanned code:
  * 1. If the barcode is "######-<No>", cross-references <No> (the numbers after the dash)
  *    against the part's sequential number in the "No" section of the docket.
- * 2. Also supports exact/QR match on internal partNumber or itemNumber.
+ * 2. Matches on either "Client Part Code" (`partNumber`) OR "Part Description" (`description`),
+ *    as well as docket line `itemNumber`.
  */
 function doesPartMatchScannedCode(
   part: DeliveryPart,
   normalizedInput: string,
   parsedBarcode: ReturnType<typeof parseBarcodeDocketNo>,
   supplierRuleId: SupplierRuleId = 'laser_central'
-): { matched: boolean; matchMode: 'exact-part' | 'docket-no' | 'exact-item' } {
+): { matched: boolean; matchMode: 'exact-part' | 'exact-description' | 'docket-no' | 'exact-item' } {
   const itemNumUpper = part.itemNumber.trim().toUpperCase();
 
-  // If GCI (QR code rule), check internal Part Number match first
+  // If GCI (QR code rule), check internal Client Part Code / Description match first
   if (supplierRuleId === 'gci') {
     if (doesPartNumberMatchQrPayload(part, normalizedInput)) {
       return { matched: true, matchMode: 'exact-part' };
+    }
+    if (doesDescriptionMatchPayload(part, normalizedInput)) {
+      return { matched: true, matchMode: 'exact-description' };
     }
   }
 
@@ -1555,12 +1600,15 @@ function doesPartMatchScannedCode(
     }
   }
 
-  // 2. Exact / QR match on internal Part Number or Item Number
+  // 2. Exact / QR match on Client Part Code (`partNumber`), Part Description (`description`), or Item Number
   if (doesPartNumberMatchQrPayload(part, normalizedInput)) {
     return { matched: true, matchMode: 'exact-part' };
   }
   if (itemNumUpper === normalizedInput || part.id.toUpperCase() === normalizedInput) {
     return { matched: true, matchMode: 'exact-item' };
+  }
+  if (doesDescriptionMatchPayload(part, normalizedInput)) {
+    return { matched: true, matchMode: 'exact-description' };
   }
 
   // 3. Direct numeric Docket "No" match (e.g. entering "3" or "03" directly)
@@ -1610,7 +1658,7 @@ export function mergePartAttributionList(
 export interface ScopedPartMatch {
   delivery: Delivery;
   part: DeliveryPart;
-  matchMode: 'exact-part' | 'docket-no' | 'exact-item';
+  matchMode: 'exact-part' | 'exact-description' | 'docket-no' | 'exact-item';
   detectedType: 'qr' | 'barcode';
   alreadyFullyScanned: boolean;
 }
@@ -1639,7 +1687,9 @@ export function findMatchingPartsInDelivery(
     );
     if (check.matched) {
       const detectedType: 'qr' | 'barcode' =
-        check.matchMode === 'exact-part' ? 'qr' : 'barcode';
+        check.matchMode === 'exact-part' || check.matchMode === 'exact-description'
+          ? 'qr'
+          : 'barcode';
       const req = Math.max(1, part.quantity ?? 1);
       const rec =
         part.status === 'received'
@@ -1696,11 +1746,11 @@ export function processScannedCode(
   const supplierRule = getDeliverySupplierRule(delivery);
 
   let matchingOutstandingPart: DeliveryPart | undefined;
-  let matchedMode: 'exact-part' | 'docket-no' | 'exact-item' =
+  let matchedMode: 'exact-part' | 'exact-description' | 'docket-no' | 'exact-item' =
     supplierRule.id === 'gci' ? 'exact-part' : 'docket-no';
 
   if (supplierRule.id === 'gci') {
-    // GCI Supplier Rule: Prioritize QR Code -> internal Part Number matching
+    // GCI Supplier Rule: Prioritize QR Code -> Client Part Code, then Part Description
     for (const p of delivery.parts) {
       if (p.status !== 'outstanding') continue;
       if (doesPartNumberMatchQrPayload(p, normalizedInput)) {
@@ -1709,9 +1759,19 @@ export function processScannedCode(
         break;
       }
     }
+    if (!matchingOutstandingPart) {
+      for (const p of delivery.parts) {
+        if (p.status !== 'outstanding') continue;
+        if (doesDescriptionMatchPayload(p, normalizedInput)) {
+          matchingOutstandingPart = p;
+          matchedMode = 'exact-description';
+          break;
+        }
+      }
+    }
   } else {
     // Laser Central (or OCR Label mode with live barcode/QR):
-    // First check if the scanned code is an exact internal Part Number (e.g. QR code) when not a docket barcode
+    // First check if the scanned code is an exact Client Part Code or Part Description when not a docket barcode
     if (!parsedBarcode.hasDashFormat) {
       for (const p of delivery.parts) {
         if (p.status !== 'outstanding') continue;
@@ -1719,6 +1779,16 @@ export function processScannedCode(
           matchingOutstandingPart = p;
           matchedMode = 'exact-part';
           break;
+        }
+      }
+      if (!matchingOutstandingPart) {
+        for (const p of delivery.parts) {
+          if (p.status !== 'outstanding') continue;
+          if (doesDescriptionMatchPayload(p, normalizedInput)) {
+            matchingOutstandingPart = p;
+            matchedMode = 'exact-description';
+            break;
+          }
         }
       }
     }
@@ -1736,7 +1806,7 @@ export function processScannedCode(
     }
   }
 
-  // Fallback check across all supported matching modes so both Laser Central barcodes and GCI QR codes work seamlessly
+  // Fallback check across all supported matching modes so Client Part Code, Part Description, barcodes, and QR codes work interchangeably
   if (!matchingOutstandingPart) {
     for (const p of delivery.parts) {
       if (p.status !== 'outstanding') continue;
@@ -1757,13 +1827,26 @@ export function processScannedCode(
   // If found an outstanding match:
   if (matchingOutstandingPart) {
     const detectedType: 'qr' | 'barcode' =
-      matchedMode === 'exact-part' ? 'qr' : 'barcode';
+      matchedMode === 'exact-part' || matchedMode === 'exact-description' ? 'qr' : 'barcode';
 
     const requiredQty = Math.max(1, matchingOutstandingPart.quantity ?? 1);
+    const matchedNormPart = normalizePartCodeForMatch(matchingOutstandingPart.partNumber);
+    const matchedNormDesc = normalizePartCodeForMatch(matchingOutstandingPart.description);
+    const outstandingOccurrencesCount = delivery.parts.filter((p) => {
+      if (p.status !== 'outstanding') return false;
+      if (matchedNormPart && normalizePartCodeForMatch(p.partNumber) === matchedNormPart) return true;
+      if (
+        matchedNormDesc &&
+        !GENERIC_PART_DESCRIPTIONS.has(matchedNormDesc) &&
+        normalizePartCodeForMatch(p.description) === matchedNormDesc
+      ) {
+        return true;
+      }
+      return false;
+    }).length;
 
-    // Mandatory Quantity Confirmation when required quantity > 1:
-    // Do NOT mark received yet; pause scanner and require explicit quantity entry.
-    if (requiredQty > 1) {
+    // Mandatory Quantity Confirmation when required quantity > 1 OR when the same part appears multiple times on the docket
+    if (requiredQty > 1 || outstandingOccurrencesCount > 1) {
       const pendingConfirmation: PendingQuantityConfirmation = {
         part: matchingOutstandingPart,
         code: cleaned,
@@ -1775,7 +1858,10 @@ export function processScannedCode(
         result: {
           status: 'requires_quantity',
           part: matchingOutstandingPart,
-          message: `Enter received quantity for ${matchingOutstandingPart.partNumber} (Required: ${requiredQty})`,
+          message:
+            outstandingOccurrencesCount > 1
+              ? `Part appears on ${outstandingOccurrencesCount} open lines — confirm quantity scanned for ${matchingOutstandingPart.partNumber} (No. ${matchingOutstandingPart.itemNumber})`
+              : `Enter received quantity for ${matchingOutstandingPart.partNumber} (Required: ${requiredQty})`,
           code: cleaned,
           detectedType,
           pendingQuantityConfirmation: pendingConfirmation,
@@ -2634,16 +2720,7 @@ export function addPartToDelivery(
     .trim()
     .toUpperCase();
   if (!cleanPartNumber) {
-    throw new Error('Part Number is required when adding a part.');
-  }
-
-  const duplicatePart = delivery.parts.find(
-    (p) => String(p.partNumber || '').trim().toUpperCase() === cleanPartNumber
-  );
-  if (duplicatePart) {
-    throw new Error(
-      `Duplicate part number "${cleanPartNumber}" already exists in this delivery (No. ${duplicatePart.itemNumber}). Edit the existing part row instead of creating a duplicate.`
-    );
+    throw new Error('Client Part Code is required when adding a part.');
   }
 
   const rawQty = input.quantity === undefined || input.quantity === null ? 1 : Number(input.quantity);
@@ -2788,16 +2865,7 @@ export function editPartInDelivery(
       ? String(updates.partNumber).trim().toUpperCase()
       : existing.partNumber;
   if (!newPartNumber) {
-    throw new Error('Part Number cannot be empty.');
-  }
-
-  const duplicateRow = delivery.parts.find(
-    (p) => p.id !== partId && String(p.partNumber || '').trim().toUpperCase() === newPartNumber
-  );
-  if (duplicateRow) {
-    throw new Error(
-      `Duplicate part number "${newPartNumber}" already exists in this delivery (No. ${duplicateRow.itemNumber}).`
-    );
+    throw new Error('Client Part Code cannot be empty.');
   }
 
   const newItemNumber =
@@ -3089,22 +3157,17 @@ export function saveDeliveryPartsBatch(
   const actor = getActiveActorInfo();
   const newAuditEvents: ScanEvent[] = [];
 
-  // Validate all rows first (including duplicate part number check)
-  const seenBatchParts = new Set<string>();
+  // Validate all rows (repeated Client Part Codes with separate quantities are allowed just like on dockets)
   for (let i = 0; i < editedParts.length; i++) {
     const row = editedParts[i];
     const cleanPartNo = String(row.partNumber || '').trim().toUpperCase();
     if (!cleanPartNo) {
-      throw new Error(`Row ${i + 1}: Part Number is required.`);
+      throw new Error(`Row ${i + 1}: Client Part Code is required.`);
     }
     const q = Number(row.quantity ?? 1);
     if (!Number.isFinite(q) || q < 1 || q > 100000) {
       throw new Error(`Row ${i + 1} (${cleanPartNo}): Quantity must be at least 1.`);
     }
-    if (seenBatchParts.has(cleanPartNo)) {
-      throw new Error(`Duplicate part number "${cleanPartNo}" found in the parts list.`);
-    }
-    seenBatchParts.add(cleanPartNo);
   }
 
   const incomingIds = new Set(editedParts.map((p) => p.id).filter(Boolean) as string[]);

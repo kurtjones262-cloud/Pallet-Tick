@@ -52,92 +52,95 @@ export function detectDuplicateScan(
   const detectedNorm = normalizePartCode(detectedPartNumber);
   const parsedBarcode = parseBarcodeDocketNo(cleaned);
 
-  // 1. Identify which part on the delivery matches this scan
-  let candidatePart: DeliveryPart | null = null;
+  const GENERIC_DESC = new Set([
+    'LASER CUT PART',
+    'UNSPECIFIED PART',
+    'UNLISTED PART',
+    'PART',
+    'N/A',
+    'NONE',
+  ]);
+
+  // 1. Identify all parts on the delivery matching this scan (by Client Part Code, Part Description, or Docket No.)
+  let matchingParts: DeliveryPart[] = [];
 
   // 1a. If an explicit detected part number was passed (e.g. from OCR label)
   if (detectedNorm) {
-    candidatePart =
-      delivery.parts.find((p) => normalizePartCode(p.partNumber) === detectedNorm) || null;
-  }
-
-  // 1b. Exact part number match (e.g. QR code or direct part number)
-  if (!candidatePart && cleanNorm) {
-    candidatePart =
-      delivery.parts.find((p) => normalizePartCode(p.partNumber) === cleanNorm) || null;
-  }
-
-  // 1c. Structured QR payload match (e.g. contains part number token)
-  if (!candidatePart && cleanNorm) {
-    candidatePart =
-      delivery.parts.find((p) => {
-        const norm = normalizePartCode(p.partNumber);
-        return norm.length >= 3 && cleanNorm.includes(norm);
-      }) || null;
-  }
-
-  // 1d. Laser Central Barcode format "######-<No>" extracting sequential item line <No>
-  if (!candidatePart && parsedBarcode.hasDashFormat && parsedBarcode.numericNo !== null) {
-    candidatePart =
-      delivery.parts.find((p) => {
-        const numNo = getPartDocketNumericNo(p);
-        return numNo !== null && numNo === parsedBarcode.numericNo;
-      }) || null;
-  }
-
-  // 1e. Item number direct match (e.g. "ITM-003", "3", or "123456-03")
-  if (!candidatePart && cleanNorm) {
-    candidatePart =
-      delivery.parts.find((p) => {
-        const rawItm = normalizePartCode(p.itemNumber);
-        if (!rawItm) return false;
-        return (
-          rawItm === cleanNorm ||
-          rawItm.replace(/^ITM-0*/, '') === cleanNorm ||
-          rawItm.replace(/^NO\.?\s*0*/, '') === cleanNorm
-        );
-      }) || null;
-  }
-
-  // 1f. Numeric item line match
-  if (!candidatePart && parsedBarcode.numericNo !== null) {
-    candidatePart =
-      delivery.parts.find((p) => {
-        const numNo = getPartDocketNumericNo(p);
-        return numNo !== null && numNo === parsedBarcode.numericNo;
-      }) || null;
-  }
-
-  // 2. If a docket part was identified:
-  if (candidatePart) {
-    const candidateNorm = normalizePartCode(candidatePart.partNumber);
-
-    // Check A: Is this exact part record already received in this delivery?
-    const isThisPartReceived =
-      candidatePart.status === 'received' ||
-      (candidatePart.receivedQuantity !== undefined && candidatePart.receivedQuantity > 0) ||
-      Boolean(candidatePart.scannedAt);
-
-    // Check B: Has ANY part with this exact Part Number already been received in this delivery?
-    const isAnyWithSamePartNumberReceived = delivery.parts.some(
-      (p) =>
-        normalizePartCode(p.partNumber) === candidateNorm &&
-        (p.status === 'received' ||
-          (p.receivedQuantity !== undefined && p.receivedQuantity > 0) ||
-          Boolean(p.scannedAt))
+    matchingParts = delivery.parts.filter(
+      (p) => normalizePartCode(p.partNumber) === detectedNorm
     );
+  }
 
-    if (isThisPartReceived || isAnyWithSamePartNumberReceived) {
-      // Find the received part instance to pull accurate metadata (quantity, scannedAt, etc.)
-      const alreadyReceivedInstance =
-        (isThisPartReceived ? candidatePart : null) ||
-        delivery.parts.find(
-          (p) =>
-            normalizePartCode(p.partNumber) === candidateNorm &&
-            (p.status === 'received' || Boolean(p.scannedAt))
-        ) ||
-        candidatePart;
+  // 1b. Exact Client Part Code match
+  if (matchingParts.length === 0 && cleanNorm) {
+    matchingParts = delivery.parts.filter(
+      (p) => normalizePartCode(p.partNumber) === cleanNorm
+    );
+  }
 
+  // 1c. Exact Part Description match
+  if (matchingParts.length === 0 && cleanNorm && !GENERIC_DESC.has(cleanNorm)) {
+    matchingParts = delivery.parts.filter((p) => {
+      const descNorm = normalizePartCode(p.description);
+      return descNorm.length >= 2 && !GENERIC_DESC.has(descNorm) && descNorm === cleanNorm;
+    });
+  }
+
+  // 1d. Structured QR payload match (contains Client Part Code or Part Description token)
+  if (matchingParts.length === 0 && cleanNorm) {
+    matchingParts = delivery.parts.filter((p) => {
+      const pnNorm = normalizePartCode(p.partNumber);
+      if (pnNorm.length >= 3 && cleanNorm.includes(pnNorm)) return true;
+      const descNorm = normalizePartCode(p.description);
+      return descNorm.length >= 4 && !GENERIC_DESC.has(descNorm) && cleanNorm.includes(descNorm);
+    });
+  }
+
+  // 1e. Laser Central Barcode format "######-<No>" extracting sequential item line <No>
+  if (matchingParts.length === 0 && parsedBarcode.hasDashFormat && parsedBarcode.numericNo !== null) {
+    matchingParts = delivery.parts.filter((p) => {
+      const numNo = getPartDocketNumericNo(p);
+      return numNo !== null && numNo === parsedBarcode.numericNo;
+    });
+  }
+
+  // 1f. Item number direct match (e.g. "ITM-003", "3", or "123456-03")
+  if (matchingParts.length === 0 && cleanNorm) {
+    matchingParts = delivery.parts.filter((p) => {
+      const rawItm = normalizePartCode(p.itemNumber);
+      if (!rawItm) return false;
+      return (
+        rawItm === cleanNorm ||
+        rawItm.replace(/^ITM-0*/, '') === cleanNorm ||
+        rawItm.replace(/^NO\.?\s*0*/, '') === cleanNorm
+      );
+    });
+  }
+
+  // 1g. Numeric item line match
+  if (matchingParts.length === 0 && parsedBarcode.numericNo !== null) {
+    matchingParts = delivery.parts.filter((p) => {
+      const numNo = getPartDocketNumericNo(p);
+      return numNo !== null && numNo === parsedBarcode.numericNo;
+    });
+  }
+
+  // 2. Only flag as duplicate when EVERY matching docket row is already received/completed.
+  // If any matching row is still outstanding (including repeated occurrences of the same part with different quantities),
+  // allow scanning to proceed to that remaining occurrence.
+  if (matchingParts.length > 0) {
+    const isPartRowCompleted = (p: DeliveryPart): boolean => {
+      const req = Math.max(1, p.quantity ?? 1);
+      if (p.status === 'received') {
+        const rec = typeof p.receivedQuantity === 'number' ? p.receivedQuantity : req;
+        return rec >= req;
+      }
+      return false;
+    };
+
+    const hasRemainingOpenRow = matchingParts.some((p) => !isPartRowCompleted(p));
+    if (!hasRemainingOpenRow) {
+      const alreadyReceivedInstance = matchingParts[0];
       const matchingHistoryEvent = (delivery.scanHistory || []).find(
         (ev) =>
           ev.partId === alreadyReceivedInstance.id &&
@@ -149,7 +152,7 @@ export function detectDuplicateScan(
         isDuplicate: true,
         matchedPart: alreadyReceivedInstance,
         partNumber: alreadyReceivedInstance.partNumber,
-        description: alreadyReceivedInstance.description || candidatePart.description || '',
+        description: alreadyReceivedInstance.description || '',
         itemNumber: alreadyReceivedInstance.itemNumber,
         palletNumber: alreadyReceivedInstance.palletNumber,
         scannedAt: alreadyReceivedInstance.scannedAt,
@@ -158,7 +161,7 @@ export function detectDuplicateScan(
           matchingHistoryEvent?.employeeName ||
           undefined,
         receivedQuantity: alreadyReceivedInstance.receivedQuantity,
-        reason: isThisPartReceived ? 'part_already_received' : 'part_number_already_received',
+        reason: 'part_already_received',
       };
     }
   }

@@ -192,7 +192,7 @@ export const CreateBusinessModal: React.FC<CreateBusinessModalProps> = ({
               </div>
               <p className="text-[11px] text-[var(--pt-text-secondary,#A3A8BD)]">
                 Use <strong className="text-white font-mono">{createdWorkspace.user.employeeCode}</strong>{' '}
-                and your 4-digit passcode whenever you sign in to PartTrack.
+                and your 4-digit passcode whenever you sign in to PalletTick.
               </p>
             </div>
 
@@ -365,7 +365,7 @@ export const CreateBusinessModal: React.FC<CreateBusinessModalProps> = ({
                       Auto-assigned sequentially (EMP-001, EMP-002, ...)
                     </div>
                     <div className="text-[10px] text-[var(--pt-text-secondary,#A3A8BD)]">
-                      Globally unique across PartTrack and displayed immediately after creation.
+                      Globally unique across PalletTick and displayed immediately after creation.
                     </div>
                   </div>
                 </div>

@@ -128,7 +128,7 @@ export function App() {
   const [initError, setInitError] = useState<string | null>(null);
   const [showSplash, setShowSplash] = useState(true);
 
-  // Apply stored PartTrack colour theme + Dark/Light mode immediately and whenever the active user changes
+  // Apply stored PalletTick colour theme + Dark/Light mode immediately and whenever the active user changes
   useEffect(() => {
     const userKey = currentUser?.id || currentUser?.employeeCode || null;
     const themeId = getStoredTheme(userKey);
@@ -162,8 +162,8 @@ export function App() {
       setActiveDelivery(current);
       setIsAppReady(true);
     } catch (err: any) {
-      console.error('PartTrack startup initialisation error:', err);
-      setInitError(err?.message || 'Could not initialise PartTrack storage.');
+      console.error('PalletTick startup initialisation error:', err);
+      setInitError(err?.message || 'Could not initialise PalletTick storage.');
     }
   }, []);
 
@@ -304,17 +304,17 @@ export function App() {
       }
     };
 
-    window.addEventListener('parttrack_deliveries_updated', handleDeliveriesUpdate);
-    window.addEventListener('parttrack_active_delivery_changed', handleActiveChange);
-    window.addEventListener('parttrack_connection_required', handleConnectionRequired);
+    window.addEventListener('pallettick_deliveries_updated', handleDeliveriesUpdate);
+    window.addEventListener('pallettick_active_delivery_changed', handleActiveChange);
+    window.addEventListener('pallettick_connection_required', handleConnectionRequired);
     window.addEventListener('online', handleOnlineReconnect);
 
     return () => {
       unsubRealtimeEvent();
       unsubAuthRevoked();
-      window.removeEventListener('parttrack_deliveries_updated', handleDeliveriesUpdate);
-      window.removeEventListener('parttrack_active_delivery_changed', handleActiveChange);
-      window.removeEventListener('parttrack_connection_required', handleConnectionRequired);
+      window.removeEventListener('pallettick_deliveries_updated', handleDeliveriesUpdate);
+      window.removeEventListener('pallettick_active_delivery_changed', handleActiveChange);
+      window.removeEventListener('pallettick_connection_required', handleConnectionRequired);
       window.removeEventListener('online', handleOnlineReconnect);
     };
   }, [

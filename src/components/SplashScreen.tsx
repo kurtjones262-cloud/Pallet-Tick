@@ -10,10 +10,10 @@ interface SplashScreenProps {
 }
 
 /**
- * PartTrack Startup / Splash Screen
- * Uses the user-supplied PartTrack startup reference artwork (/parttrack-splash.jpg):
+ * PalletTick Startup / Splash Screen
+ * Uses the PalletTick startup reference artwork (/pallettick-splash.jpg):
  * - Dark industrial background with laser cutting machine, sparks, and purple illumination
- * - Central PartTrack 3-layer geometric logo & wordmark
+ * - Central PalletTick 3-layer geometric logo & wordmark
  * - Tagline: PARTS • DOCKETS • SHIPMENTS • VERIFICATION
  * - Proportional display without stretching across mobile & desktop screens
  * - No loading bar, no percentage indicator, no unnecessary loading text, no extra buttons
@@ -51,7 +51,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({
 
   return (
     <div
-      aria-label="PartTrack Startup"
+      aria-label="PalletTick Startup"
       className={`fixed inset-0 z-[9999] flex items-center justify-center bg-[#080B12] text-white select-none overflow-hidden transition-opacity duration-400 ease-out ${
         isFadingOut ? 'opacity-0 pointer-events-none' : 'opacity-100'
       }`}

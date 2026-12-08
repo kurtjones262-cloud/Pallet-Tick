@@ -12,8 +12,8 @@ export default defineConfig(() => {
       VitePWA({
         registerType: 'autoUpdate',
         includeAssets: [
-          'parttrack-icon.png',
-          'parttrack-horizontal-logo.png',
+          'pallettick-icon.png',
+          'pallettick-horizontal-logo.png',
           'favicon.ico',
           'favicon-32x32.png',
           'favicon-16x16.png',
@@ -25,10 +25,10 @@ export default defineConfig(() => {
         ],
         manifest: {
           id: '/',
-          name: 'PartTrack - Track every part. Every pallet. Every order.',
-          short_name: 'PartTrack',
+          name: 'PalletTick - Track every part. Every pallet. Every order.',
+          short_name: 'PalletTick',
           description:
-            'PartTrack — Track every part. Every pallet. Every order. Industrial parts receiving, delivery docket AI vision extraction, continuous QR & barcode scanner, and real-time multi-user pallet verification.',
+            'PalletTick — Track every part. Every pallet. Every order. Industrial parts receiving, delivery docket AI vision extraction, continuous QR & barcode scanner, and real-time multi-user pallet verification.',
           theme_color: '#0B111A',
           background_color: '#070A0F',
           display: 'standalone',
@@ -55,7 +55,7 @@ export default defineConfig(() => {
               purpose: 'maskable',
             },
             {
-              src: '/parttrack-icon.png',
+              src: '/pallettick-icon.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any',
@@ -69,7 +69,7 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
-          cacheId: 'parttrack-pwa-v7',
+          cacheId: 'pallettick-pwa-v8',
           cleanupOutdatedCaches: true,
           clientsClaim: true,
           skipWaiting: true,

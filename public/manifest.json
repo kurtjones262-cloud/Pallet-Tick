@@ -1,7 +1,7 @@
 {
-  "name": "PartTrack — PARTS • DOCKETS • SHIPMENTS • VERIFICATION",
-  "short_name": "PartTrack",
-  "description": "PartTrack — PARTS • DOCKETS • SHIPMENTS • VERIFICATION. Industrial parts receiving, AI delivery docket extraction, high-speed QR & barcode verification, and real-time multi-user warehouse collaboration.",
+  "name": "PalletTick — PARTS • DOCKETS • SHIPMENTS • VERIFICATION",
+  "short_name": "PalletTick",
+  "description": "PalletTick — PARTS • DOCKETS • SHIPMENTS • VERIFICATION. Industrial parts receiving, AI delivery docket extraction, high-speed QR & barcode verification, and real-time multi-user warehouse collaboration.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

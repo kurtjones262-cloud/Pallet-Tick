@@ -82,7 +82,7 @@ const dispatchedEvents: Array<{ type: string; detail: any }> = [];
   },
 };
 
-console.log('=== PartTrack Global Theme System Verification ===\n');
+console.log('=== PalletTick Global Theme System Verification ===\n');
 
 // 1. Verify all 4 themes exist with complete Dark and Light palettes
 assert(VALID_THEME_IDS.length === 4, 'Expected 4 valid theme IDs');

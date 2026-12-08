@@ -81,7 +81,7 @@ function logWorkerOcrEvent(level: 'info' | 'warn' | 'error', event: string, meta
     if (!SAFE_WORKER_LOG_KEYS.has(k) && /key|token|secret|image|base64|dataurl|text/i.test(k)) continue;
     safe[k] = typeof v === 'string' ? v.replace(/key=[A-Za-z0-9_\-]+/gi, 'key=[REDACTED]').slice(0, 500) : v;
   }
-  const msg = JSON.stringify({ timestamp: new Date().toISOString(), component: 'PartTrack-Worker-OCR', event, ...safe });
+  const msg = JSON.stringify({ timestamp: new Date().toISOString(), component: 'PalletTick-Worker-OCR', event, ...safe });
   if (level === 'error') console.error(msg);
   else if (level === 'warn') console.warn(msg);
   else console.log(msg);
@@ -300,7 +300,7 @@ export default {
       return new Response(
         JSON.stringify({
           status: 'ok',
-          app: 'PartTrack',
+          app: 'PalletTick',
           tagline: 'Track every part. Every pallet. Every order.',
           runtime: 'cloudflare-worker',
           geminiConfigured: Boolean(resolveWorkerApiKey(env)),

@@ -21,7 +21,7 @@ import {
   apiSwitchBusiness,
   getLastBusinessIdForEmployee,
 } from '../services/palletTrackApi';
-import { PartTrackLogo } from './PartTrackLogo';
+import { PalletTickLogo } from './PalletTickLogo';
 
 interface BusinessSelectorViewProps {
   currentUser: UserAccount;
@@ -164,7 +164,7 @@ export const BusinessSelectorView: React.FC<BusinessSelectorViewProps> = ({
     <div className="min-h-dvh w-full bg-[var(--pt-bg,#080B12)] text-white flex flex-col justify-between p-4 sm:p-6">
       {/* Top Bar */}
       <div className="w-full max-w-md mx-auto flex items-center justify-between pt-2">
-        <PartTrackLogo size="sm" showTagline />
+        <PalletTickLogo size="sm" showTagline />
         <button
           type="button"
           onClick={onLogout}

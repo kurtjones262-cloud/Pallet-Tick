@@ -54,7 +54,7 @@ function perPageGeminiFetch(perPagePayloads: Record<number, Record<string, unkno
 
 async function runTests() {
   console.log('==================================================================');
-  console.log('🧪 PARTTRACK — GCI-SPECIFIC OCR FIELD MAPPING & REGRESSION TESTS');
+  console.log('🧪 PALLETTICK — GCI-SPECIFIC OCR FIELD MAPPING & REGRESSION TESTS');
   console.log('==================================================================\n');
   let passed = 0;
 
@@ -357,7 +357,7 @@ async function runTests() {
     });
 
     const pagesRes = await pagesExtractDocketPost({
-      request: new Request('https://parttrack.pages.dev/api/extract-docket', {
+      request: new Request('https://pallettick.pages.dev/api/extract-docket', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1044,7 +1044,7 @@ async function runTests() {
     const workerThreeJson: any = await workerThreeRes.json();
 
     const pagesThreeRes = await pagesExtractDocketPost({
-      request: new Request('https://parttrack.pages.dev/api/extract-docket', {
+      request: new Request('https://pallettick.pages.dev/api/extract-docket', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ supplierHint: 'gci', pageSlices: threeDocketPayloads }),
@@ -1123,7 +1123,7 @@ async function runTests() {
     const isolatedWorkerJson: any = await isolatedWorkerRes.json();
 
     const isolatedPagesRes = await pagesExtractDocketPost({
-      request: new Request('https://parttrack.pages.dev/api/extract-docket', {
+      request: new Request('https://pallettick.pages.dev/api/extract-docket', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1186,7 +1186,7 @@ async function runTests() {
     });
 
     const contRes = await pagesExtractDocketPost({
-      request: new Request('https://parttrack.pages.dev/api/extract-docket', {
+      request: new Request('https://pallettick.pages.dev/api/extract-docket', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

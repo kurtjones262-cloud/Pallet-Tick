@@ -12,7 +12,7 @@ import {
   Edit3,
   Check,
 } from 'lucide-react';
-import { Delivery, UserRole } from '../types/delivery';
+import { Delivery, DocketGroup, UserRole } from '../types/delivery';
 import {
   getStoredDeliveries,
   clearAllDocketsAuthoritative,
@@ -23,6 +23,8 @@ import { deliveryMatchesSmartQuery, HighlightMatch } from '../utils/partSearch';
 
 interface OrdersViewProps {
   activeDelivery: Delivery | null;
+  groups?: DocketGroup[];
+  onOpenGroup?: (groupId: string) => void;
   onSelectDelivery: (delivery: Delivery) => void;
   onUpdateDelivery?: (updated: Delivery) => void;
   onDeleteDelivery?: (id: string) => void;
@@ -38,6 +40,8 @@ type OrderFilterTab = 'incomplete' | 'started' | 'finished' | 'all';
 
 export const OrdersView: React.FC<OrdersViewProps> = ({
   activeDelivery,
+  groups = [],
+  onOpenGroup,
   onSelectDelivery,
   onClearAllDockets,
   onOpenNewDelivery,
@@ -117,6 +121,16 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       return deliveryMatchesSmartQuery(del, searchQuery);
     });
   }, [deliveries, filterTab, searchQuery]);
+
+  const groupByDeliveryId = useMemo(() => {
+    const map = new Map<string, DocketGroup>();
+    groups.forEach((g) => {
+      (g.deliveryIds || []).forEach((id) => {
+        if (!map.has(id)) map.set(id, g);
+      });
+    });
+    return map;
+  }, [groups]);
 
   const handleOpenDocket = (del: Delivery) => {
     onSelectDelivery(del);
@@ -311,6 +325,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                   : 'bg-[#F59E0B]';
 
               const isEditing = editingDocketId === del.id;
+              const memberGroup = groupByDeliveryId.get(del.id);
 
               return (
                 <div
@@ -395,33 +410,48 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                         </div>
                       </div>
                     ) : (
-                      <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                        {del.name && (
-                          <span className="font-bold text-sm sm:text-base text-white truncate max-w-[220px] sm:max-w-[360px]">
-                            <HighlightMatch text={del.name} query={searchQuery} />
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                          {del.name && (
+                            <span className="font-bold text-sm sm:text-base text-white truncate max-w-[220px] sm:max-w-[360px]">
+                              <HighlightMatch text={del.name} query={searchQuery} />
+                            </span>
+                          )}
+                          <span
+                            className={
+                              del.name
+                                ? 'font-mono font-bold text-xs text-[var(--pt-text-secondary,#A3A8BD)] px-2 py-0.5 rounded bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)]'
+                                : 'font-mono font-extrabold text-sm sm:text-base text-white'
+                            }
+                          >
+                            Docket #<HighlightMatch text={del.docketNumber} query={searchQuery} />
                           </span>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleStartEditingName(del);
+                            }}
+                            className="p-1.5 rounded-lg text-[var(--pt-text-secondary,#A3A8BD)] hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+                            title={del.name ? 'Edit docket name' : 'Add docket name'}
+                            aria-label={del.name ? 'Edit docket name' : 'Add docket name'}
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                        {memberGroup && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onOpenGroup?.(memberGroup.id);
+                            }}
+                            className="mt-0.5 text-[11px] font-mono text-[var(--pt-primary-light,#C084FC)] hover:underline truncate max-w-full text-left cursor-pointer block"
+                            title={`Open Delivery "${memberGroup.name}"`}
+                          >
+                            Delivery: {memberGroup.name} · {memberGroup.deliveryIds.length} invoices
+                          </button>
                         )}
-                        <span
-                          className={
-                            del.name
-                              ? 'font-mono font-bold text-xs text-[var(--pt-text-secondary,#A3A8BD)] px-2 py-0.5 rounded bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)]'
-                              : 'font-mono font-extrabold text-sm sm:text-base text-white'
-                          }
-                        >
-                          Docket #<HighlightMatch text={del.docketNumber} query={searchQuery} />
-                        </span>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleStartEditingName(del);
-                          }}
-                          className="p-1.5 rounded-lg text-[var(--pt-text-secondary,#A3A8BD)] hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
-                          title={del.name ? 'Edit docket name' : 'Add docket name'}
-                          aria-label={del.name ? 'Edit docket name' : 'Add docket name'}
-                        >
-                          <Edit3 className="w-3.5 h-3.5" />
-                        </button>
                       </div>
                     )}
                   </div>

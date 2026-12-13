@@ -388,13 +388,33 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     };
   }, []);
 
-  // Active Supplier Rule State
+  // Active Supplier Rule State (uses group deliveries in group mode, or active docket)
   const activeSupplierRule = useMemo(() => {
+    if (scanScope?.mode === 'group' && groupDeliveries.length > 0) {
+      return getDeliverySupplierRule(groupDeliveries[0]);
+    }
     if (delivery) {
       return getDeliverySupplierRule(delivery);
     }
     return SUPPLIER_RULES[preferredRuleId] || SUPPLIER_RULES.laser_central;
-  }, [delivery, preferredRuleId]);
+  }, [scanScope?.mode, groupDeliveries, delivery, preferredRuleId]);
+
+  const groupProgress = useMemo(() => {
+    if (scanScope?.mode !== 'group') return null;
+    let totalParts = 0;
+    let receivedParts = 0;
+    for (const del of groupDeliveries) {
+      for (const p of del.parts || []) {
+        totalParts += 1;
+        if (p.status === 'received') receivedParts += 1;
+      }
+    }
+    return {
+      totalParts,
+      receivedParts,
+      invoiceCount: groupDeliveries.length,
+    };
+  }, [scanScope?.mode, groupDeliveries]);
 
   const activeSupplierRuleRef = useRef(activeSupplierRule);
   activeSupplierRuleRef.current = activeSupplierRule;
@@ -406,7 +426,12 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     (ruleId: SupplierRuleId) => {
       setPreferredRuleId(ruleId);
       setPreferredSupplierRuleId(ruleId);
-      if (delivery) {
+      if (scanScope?.mode === 'group' && groupDeliveries.length > 0) {
+        groupDeliveries.forEach((del) => {
+          const updated = setDeliverySupplierRule(del, ruleId);
+          onUpdateDelivery(updated);
+        });
+      } else if (delivery) {
         const updated = setDeliverySupplierRule(delivery, ruleId);
         onUpdateDelivery(updated);
       }
@@ -420,7 +445,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         }
       }, 30);
     },
-    [delivery, onUpdateDelivery]
+    [scanScope?.mode, groupDeliveries, delivery, onUpdateDelivery]
   );
 
   // References for continuous camera scanner instance & timers
@@ -1309,7 +1334,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
    * Listen for external pending quantity trigger (e.g. from test barcodes sheet)
    */
   useEffect(() => {
-    if (externalPendingQuantity && delivery) {
+    const targetDel = delivery || groupDeliveries[0];
+    if (externalPendingQuantity && targetDel) {
       const part = externalPendingQuantity.part;
       const scanData: ActiveScanData = {
         scanMethod: externalPendingQuantity.detectedType === 'ocr_label' ? 'ocr_label' : 'barcode',
@@ -1318,15 +1344,16 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         detectedDescription: part.description,
         detectedQuantity: Math.max(1, part.quantity ?? 1),
         matchedPart: part,
-        docketNumber: delivery.docketNumber,
-        customerOrSupplier: delivery.supplier || '',
+        docketNumber: targetDel.docketNumber,
+        customerOrSupplier: targetDel.supplier || '',
+        targetDeliveryId: targetDel.id,
         isUnlisted: false,
       };
       activeScanConfirmationRef.current = scanData;
       setActiveScanConfirmation(scanData);
       onClearExternalPendingQuantity?.();
     }
-  }, [externalPendingQuantity, delivery, onClearExternalPendingQuantity]);
+  }, [externalPendingQuantity, delivery, groupDeliveries, onClearExternalPendingQuantity]);
 
   /**
    * Helper to update live decode diagnostics in state and window
@@ -2941,10 +2968,11 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
             </div>
 
             {scanScope?.mode === 'group' && group ? (
-              <span className="px-2.5 py-0.5 rounded-lg bg-[#15182A]/90 border border-[var(--pt-primary,#A020F0)]/50 text-[var(--pt-primary-light,#C084FC)] font-mono text-[11px] font-bold truncate max-w-[180px] sm:max-w-[280px] inline-flex items-center gap-1.5">
+              <span className="px-2.5 py-0.5 rounded-lg bg-[#15182A]/90 border border-[var(--pt-primary,#A020F0)]/50 text-[var(--pt-primary-light,#C084FC)] font-mono text-[11px] font-bold truncate max-w-[190px] sm:max-w-[320px] inline-flex items-center gap-1.5">
                 <FolderKanban className="w-3.5 h-3.5 shrink-0" />
                 <span className="truncate">
-                  Group: {group.name} ({groupDeliveries.length})
+                  {group.name} · {groupDeliveries.length} inv
+                  {groupProgress ? ` (${groupProgress.receivedParts}/${groupProgress.totalParts})` : ''}
                 </span>
               </span>
             ) : delivery ? (

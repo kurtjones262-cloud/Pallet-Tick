@@ -355,7 +355,7 @@ export const DocketGroupsView: React.FC<DocketGroupsViewProps> = ({
                     title="Scan barcodes or QR codes across all member dockets in this group"
                   >
                     <QrCode className="w-4 h-4 stroke-[2.4]" />
-                    <span>SCAN GROUP</span>
+                    <span>SCAN WHOLE DELIVERY</span>
                   </button>
 
                   <button
@@ -700,7 +700,7 @@ export const DocketGroupsView: React.FC<DocketGroupsViewProps> = ({
                             className="h-8 px-3 rounded-lg pt-btn-primary disabled:opacity-40 font-mono font-bold text-[11px] uppercase inline-flex items-center gap-1.5 cursor-pointer"
                           >
                             <QrCode className="w-3.5 h-3.5" />
-                            <span>SCAN GROUP</span>
+                            <span>SCAN DELIVERY</span>
                           </button>
                           <button
                             type="button"

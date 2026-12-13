@@ -38,12 +38,12 @@ import {
   PENDING_DOCKET_QUEUE_UPDATED_EVENT,
 } from '../utils/offlineDocketQueue';
 import { isPdfFile, extractPagesFromPdfFile } from '../utils/pdfImport';
-import { DocketOcrReviewModal } from './DocketOcrReviewModal';
+import { DocketOcrReviewModal, DeliveryCreatedOptions } from './DocketOcrReviewModal';
 import { apiNotifyDocketProcessing } from '../services/palletTrackApi';
 
 interface NewDeliveryModalProps {
   onClose: () => void;
-  onDeliveryCreated: (delivery: Delivery | Delivery[]) => void;
+  onDeliveryCreated: (delivery: Delivery | Delivery[], options?: DeliveryCreatedOptions) => void;
 }
 
 export type UploadOrigin = 'camera' | 'gallery' | 'files';
@@ -501,9 +501,9 @@ export const NewDeliveryModal: React.FC<NewDeliveryModalProps> = ({
             setReviewSupplierRule(undefined);
             setReviewAttachedPages(null);
           }}
-          onDeliveryCreated={(newDels) => {
+          onDeliveryCreated={(newDels, options) => {
             refreshPendingUploads();
-            onDeliveryCreated(newDels);
+            onDeliveryCreated(newDels, options);
             onClose();
           }}
         />

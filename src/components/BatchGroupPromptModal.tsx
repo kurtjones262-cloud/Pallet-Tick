@@ -133,7 +133,7 @@ export const BatchGroupPromptModal: React.FC<BatchGroupPromptModalProps> = ({
                 id="batch-group-prompt-title"
                 className="text-base font-bold text-white leading-snug mt-0.5"
               >
-                Group These {deliveries.length} Uploaded Dockets?
+                Group These {deliveries.length} Invoices as 1 Delivery?
               </h2>
             </div>
           </div>
@@ -155,9 +155,9 @@ export const BatchGroupPromptModal: React.FC<BatchGroupPromptModalProps> = ({
           <div className="p-3.5 rounded-xl bg-[#078BFF]/10 border border-[#078BFF]/35 flex items-start gap-2.5">
             <Info className="w-4 h-4 text-[#078BFF] shrink-0 mt-0.5" />
             <div className="text-xs leading-relaxed text-[var(--pt-text-secondary,#A3A8BD)] space-y-1">
-              <div className="font-semibold text-white">How grouping works:</div>
+              <div className="font-semibold text-white">How 1-Delivery grouping works:</div>
               <p>
-                When grouped, the <strong className="text-white">scanning window recognizes any part from any docket in this group</strong> in one continuous session. Each docket still <strong className="text-white">stays completely separate</strong> for individual completion progress and PDF reports.
+                When grouped as 1 delivery, the <strong className="text-white">scanner recognizes parts across all invoices in the delivery</strong> in one continuous session. Each invoice still <strong className="text-white">stays separate</strong> for individual completion progress and PDF reports.
               </p>
             </div>
           </div>
@@ -166,7 +166,7 @@ export const BatchGroupPromptModal: React.FC<BatchGroupPromptModalProps> = ({
           <div className="space-y-1.5">
             <div className="text-[10px] font-mono font-semibold uppercase tracking-wider text-[var(--pt-text-secondary,#A3A8BD)] flex items-center gap-1.5">
               <Layers className="w-3.5 h-3.5 text-[var(--pt-primary-light,#C084FC)]" />
-              <span>Dockets Included ({deliveries.length})</span>
+              <span>Invoices Included ({deliveries.length})</span>
             </div>
             <div className="max-h-40 overflow-y-auto rounded-xl bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] divide-y divide-[var(--pt-border,#29243D)]">
               {deliveries.map((del) => (
@@ -197,7 +197,7 @@ export const BatchGroupPromptModal: React.FC<BatchGroupPromptModalProps> = ({
               htmlFor="batch-group-name-input"
               className="block text-[10px] font-mono font-semibold uppercase tracking-wider text-[var(--pt-text-secondary,#A3A8BD)] mb-1.5"
             >
-              Group Name
+              Delivery Name
             </label>
             <input
               id="batch-group-name-input"
@@ -208,7 +208,7 @@ export const BatchGroupPromptModal: React.FC<BatchGroupPromptModalProps> = ({
                 setGroupName(e.target.value);
                 setErrorMessage(null);
               }}
-              placeholder="e.g. Morning Steel Delivery Batch"
+              placeholder="e.g. Morning Steel Delivery"
               disabled={isSubmitting}
               className="w-full h-10 px-3 rounded-xl bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] focus:border-[var(--pt-primary,#A020F0)] text-white text-sm font-semibold outline-none transition-colors"
             />
@@ -235,7 +235,7 @@ export const BatchGroupPromptModal: React.FC<BatchGroupPromptModalProps> = ({
             ) : (
               <ScanLine className="w-4 h-4 stroke-[2.5]" />
             )}
-            <span>Group Dockets &amp; Start Scanning</span>
+            <span>Group as 1 Delivery &amp; Scan</span>
           </button>
 
           <div className="grid grid-cols-2 gap-2">

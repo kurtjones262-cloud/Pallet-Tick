@@ -22,10 +22,12 @@ import {
   UserCheck,
   X,
   ArrowUpRight,
+  FolderKanban,
 } from 'lucide-react';
 import {
   Delivery,
   DeliveryPart,
+  DocketGroup,
   PendingQuantityConfirmation,
   UserRole,
 } from '../types/delivery';
@@ -50,12 +52,16 @@ import { DocketPhotosModal } from './DocketPhotosModal';
 interface ChecklistViewProps {
   delivery: Delivery | null;
   allDeliveries?: Delivery[];
+  deliveryGroups?: DocketGroup[];
+  onOpenGroup?: (groupId: string) => void;
   onSelectDelivery?: (delivery: Delivery) => void;
   onUpdateDelivery: (updated: Delivery) => void;
   initialPalletFilter?: string;
   onClearPalletFilter?: () => void;
   onRequestPartQuantityConfirm?: (pending: PendingQuantityConfirmation) => void;
-  onStartScanning?: () => void;
+  onStartScanning?: (
+    scopeOverride?: { mode: 'group'; groupId: string } | { mode: 'delivery'; deliveryId: string }
+  ) => void;
   onBackToOrders?: () => void;
   onNavigateToOrders?: () => void;
   onDeleteDelivery?: (id: string) => void;
@@ -70,6 +76,8 @@ type OrderDetailsTab = 'parts' | 'pallets' | 'details' | 'activity';
 export const ChecklistView: React.FC<ChecklistViewProps> = ({
   delivery,
   allDeliveries = [],
+  deliveryGroups = [],
+  onOpenGroup,
   onSelectDelivery,
   onUpdateDelivery,
   initialPalletFilter = 'all',
@@ -81,6 +89,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   onDeleteDelivery,
   userRole,
 }) => {
+  const primaryGroup = deliveryGroups.length > 0 ? deliveryGroups[0] : null;
   const canManageDeletion =
     userRole === 'super_admin' ||
     userRole === 'business_owner' ||
@@ -519,17 +528,39 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
               </div>
             </div>
 
-            {/* Primary Order Actions: SCAN PARTS + Add Part + Bulk Edit + Export */}
+            {/* Primary Order Actions: SCAN WHOLE DELIVERY / SCAN PARTS + Add Part + Bulk Edit + Export */}
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               {onStartScanning && (
-                <button
-                  type="button"
-                  onClick={onStartScanning}
-                  className="h-10 px-4 rounded-xl pt-btn-primary font-mono font-extrabold text-xs uppercase tracking-wider inline-flex items-center gap-2 cursor-pointer transition-all"
-                >
-                  <QrCode className="w-4 h-4 stroke-[2.4]" />
-                  <span>SCAN PARTS</span>
-                </button>
+                primaryGroup ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => onStartScanning({ mode: 'group', groupId: primaryGroup.id })}
+                      className="h-10 px-4 rounded-xl pt-btn-primary font-mono font-extrabold text-xs uppercase tracking-wider inline-flex items-center gap-2 cursor-pointer transition-all"
+                      title={`Scan across all ${primaryGroup.deliveryIds.length} invoices in "${primaryGroup.name}"`}
+                    >
+                      <QrCode className="w-4 h-4 stroke-[2.4]" />
+                      <span>SCAN WHOLE DELIVERY</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onStartScanning({ mode: 'delivery', deliveryId: delivery.id })}
+                      className="h-10 px-3 rounded-xl bg-[var(--pt-bg-secondary,#101321)] hover:bg-white/10 border border-[var(--pt-border,#29243D)] text-[var(--pt-text-secondary,#A3A8BD)] hover:text-white font-mono font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                      title={`Scan parts only for Docket #${delivery.docketNumber}`}
+                    >
+                      <span>This Docket Only</span>
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => onStartScanning()}
+                    className="h-10 px-4 rounded-xl pt-btn-primary font-mono font-extrabold text-xs uppercase tracking-wider inline-flex items-center gap-2 cursor-pointer transition-all"
+                  >
+                    <QrCode className="w-4 h-4 stroke-[2.4]" />
+                    <span>SCAN PARTS</span>
+                  </button>
+                )
               )}
 
               <button
@@ -573,6 +604,31 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
               )}
             </div>
           </div>
+
+          {primaryGroup && (
+            <div className="px-3.5 py-2.5 rounded-xl bg-[var(--pt-bg,#080B12)] border border-[var(--pt-border,#29243D)] flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 text-[var(--pt-text-secondary,#A3A8BD)] min-w-0">
+                <FolderKanban className="w-4 h-4 text-[var(--pt-primary-light,#C084FC)] shrink-0" />
+                <span className="truncate">
+                  Grouped in Delivery:{' '}
+                  <strong className="text-white">{primaryGroup.name}</strong>{' '}
+                  <span className="font-mono text-[11px] text-[var(--pt-text-muted,#737B94)]">
+                    · {primaryGroup.deliveryIds.length} invoices scanned together
+                  </span>
+                </span>
+              </div>
+              {onOpenGroup && (
+                <button
+                  type="button"
+                  onClick={() => onOpenGroup(primaryGroup.id)}
+                  className="text-[11px] font-mono font-bold text-[var(--pt-primary-light,#C084FC)] hover:underline inline-flex items-center gap-1 cursor-pointer shrink-0"
+                >
+                  <span>View Full Delivery</span>
+                  <ArrowUpRight className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          )}
 
           {delivery.needsReview && (
             <div className="p-3 rounded-xl bg-[#F59E0B]/15 border border-[#F59E0B]/40 flex flex-col sm:flex-row sm:items-center justify-between gap-2">

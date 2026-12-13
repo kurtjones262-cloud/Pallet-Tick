@@ -19,8 +19,16 @@ import {
   LayoutList,
   Table2,
   ArrowLeft,
+  FolderKanban,
+  QrCode,
 } from 'lucide-react';
-import { Delivery, DeliveryPart, DocketAttachment, SupplierRuleId } from '../types/delivery';
+import {
+  Delivery,
+  DeliveryPart,
+  DocketAttachment,
+  DocketGroup,
+  SupplierRuleId,
+} from '../types/delivery';
 import {
   DEFAULT_PRIMARY_VISION_MODEL,
   ExtractedDocketResult,
@@ -36,7 +44,7 @@ import {
   saveDocketImages,
   SUPPLIER_RULES,
 } from '../utils/storage';
-import { getStoredUser } from '../services/palletTrackApi';
+import { apiCreateGroup, getStoredUser } from '../services/palletTrackApi';
 import {
   performSmartDocketExtraction,
   PageTextHint,
@@ -51,13 +59,19 @@ interface AttachedPage {
   textHint?: PageTextHint;
 }
 
+export interface DeliveryCreatedOptions {
+  createdGroup?: DocketGroup | null;
+  startScanning?: boolean;
+  optedOutOfGroup?: boolean;
+}
+
 interface DocketOcrReviewModalProps {
   extractedData: ExtractedDocketResult;
   initialSupplierRule?: SupplierRuleId;
   attachedPages?: AttachedPage[];
   pendingQueueId?: string;
   onClose: () => void;
-  onDeliveryCreated: (delivery: Delivery | Delivery[]) => void;
+  onDeliveryCreated: (delivery: Delivery | Delivery[], options?: DeliveryCreatedOptions) => void;
 }
 
 interface DocketReviewDraft {
@@ -80,6 +94,32 @@ interface DocketReviewDraft {
   fallbackUsed?: boolean;
   extractionEngineLabel?: string;
   items: ExtractedDocketItem[];
+}
+
+function buildSuggestedDeliveryGroupName(drafts: DocketReviewDraft[]): string {
+  if (drafts.length === 0) return 'Grouped Delivery';
+  const uniqueSuppliers = Array.from(
+    new Set(drafts.map((d) => (d.supplier || '').trim()).filter(Boolean))
+  );
+  const docketNums = drafts
+    .map((d) => (d.docketNumber || '').trim().toUpperCase())
+    .filter(Boolean);
+
+  if (uniqueSuppliers.length === 1) {
+    const previewNums = docketNums.slice(0, 2).join(', ');
+    const extra = docketNums.length > 2 ? ` +${docketNums.length - 2}` : '';
+    return previewNums
+      ? `${uniqueSuppliers[0]} Delivery (${previewNums}${extra})`
+      : `${uniqueSuppliers[0]} Delivery (${drafts.length} Invoices)`;
+  }
+
+  if (docketNums.length > 0) {
+    const preview = docketNums.slice(0, 3).join(', ');
+    const extra = docketNums.length > 3 ? ` +${docketNums.length - 3} more` : '';
+    return `Delivery (${preview}${extra})`;
+  }
+
+  return `Delivery (${drafts.length} Invoices)`;
 }
 
 function buildInitialDrafts(
@@ -180,6 +220,21 @@ export const DocketOcrReviewModal: React.FC<DocketOcrReviewModalProps> = ({
   const [activePhotoIdx, setActivePhotoIdx] = useState(0);
   const [isSaving, setIsSaving] = useState(false);
   const isSavingRef = useRef(false);
+
+  // Automatic 1-Delivery Grouping when multiple invoices are uploaded together
+  const [groupIntoOneDelivery, setGroupIntoOneDelivery] = useState<boolean>(true);
+  const [hasEditedDeliveryGroupName, setHasEditedDeliveryGroupName] = useState<boolean>(false);
+  const [deliveryGroupName, setDeliveryGroupName] = useState<string>(() =>
+    buildSuggestedDeliveryGroupName(
+      buildInitialDrafts(extractedData, initialSupplierRule, attachedPages.length)
+    )
+  );
+
+  useEffect(() => {
+    if (!hasEditedDeliveryGroupName && drafts.length > 1) {
+      setDeliveryGroupName(buildSuggestedDeliveryGroupName(drafts));
+    }
+  }, [drafts, hasEditedDeliveryGroupName]);
 
   // Dedicated Full-Viewport Compiled Parts List Preview Window State
   const [showFullListPreview, setShowFullListPreview] = useState(false);
@@ -591,9 +646,14 @@ export const DocketOcrReviewModal: React.FC<DocketOcrReviewModalProps> = ({
   const isDuplicateExisting = existingStoredDockets.has(activeDocketKey);
   const isDuplicateInBatch = duplicateInBatchSet.has(activeDocketKey);
 
-  const handleConfirmImport = async () => {
+  const handleConfirmImport = async (startScanning = false) => {
     if (isSaving || isSavingRef.current) return;
     setRetryOcrError(null);
+
+    if (drafts.length > 1 && groupIntoOneDelivery && !deliveryGroupName.trim()) {
+      setRetryOcrError('Please enter a Delivery Name to group these invoices together.');
+      return;
+    }
 
     // Validate all separated dockets before committing any
     const seenBatchDockets = new Set<string>();
@@ -737,8 +797,29 @@ export const DocketOcrReviewModal: React.FC<DocketOcrReviewModalProps> = ({
           await removePendingDocketUpload(pendingQueueId).catch(() => {});
         }
         setActiveDeliveryId(createdDeliveries[0].id);
+
+        let createdGroup: DocketGroup | null = null;
+        if (createdDeliveries.length > 1 && groupIntoOneDelivery) {
+          const cleanGroupName =
+            deliveryGroupName.trim() || buildSuggestedDeliveryGroupName(drafts);
+          try {
+            createdGroup = await apiCreateGroup({
+              name: cleanGroupName,
+              deliveryIds: createdDeliveries.map((d) => d.id),
+            });
+          } catch {
+            // Fall back cleanly if offline/transient network error — dockets are safely saved
+            createdGroup = null;
+          }
+        }
+
         onDeliveryCreated(
-          createdDeliveries.length === 1 ? createdDeliveries[0] : createdDeliveries
+          createdDeliveries.length === 1 ? createdDeliveries[0] : createdDeliveries,
+          {
+            createdGroup,
+            startScanning: Boolean(startScanning && createdGroup),
+            optedOutOfGroup: createdDeliveries.length > 1 && !groupIntoOneDelivery,
+          }
         );
       }
       onClose();
@@ -801,7 +882,9 @@ export const DocketOcrReviewModal: React.FC<DocketOcrReviewModalProps> = ({
             </div>
             <p className="text-[11px] text-zinc-500 mt-0.5">
               {drafts.length > 1
-                ? 'Each distinct docket number saves as its own record for completion and PDF reports. After saving, you can optionally group them for combined scanning.'
+                ? groupIntoOneDelivery
+                  ? `All ${drafts.length} invoices will group into 1 delivery so scanning works across the whole delivery, while each invoice keeps its own docket # & PDF.`
+                  : 'Grouping is off — each invoice will save as an independent docket.'
                 : 'Each distinct docket number creates an independent delivery docket record. Review parts and metadata before saving.'}
             </p>
           </div>
@@ -915,6 +998,56 @@ export const DocketOcrReviewModal: React.FC<DocketOcrReviewModalProps> = ({
                 <span>Drop Tab</span>
               </button>
             </div>
+          </div>
+        )}
+
+        {/* Automatic 1-Delivery Grouping Bar when multiple invoices are detected */}
+        {drafts.length > 1 && (
+          <div className="px-4 py-2.5 bg-emerald-50/70 border-b border-emerald-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shrink-0">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <input
+                id="group-into-one-delivery-toggle"
+                type="checkbox"
+                checked={groupIntoOneDelivery}
+                onChange={(e) => setGroupIntoOneDelivery(e.target.checked)}
+                className="mt-0.5 w-4 h-4 accent-[#059669] rounded cursor-pointer shrink-0"
+              />
+              <label
+                htmlFor="group-into-one-delivery-toggle"
+                className="text-xs text-[#18181B] cursor-pointer leading-snug"
+              >
+                <span className="font-bold inline-flex items-center gap-1.5">
+                  <FolderKanban className="w-3.5 h-3.5 text-[#059669] shrink-0" />
+                  <span>Group all {drafts.length} invoices as 1 Delivery</span>
+                </span>
+                <span className="block text-[11px] text-zinc-600 mt-0.5">
+                  Scanner recognizes parts across all {drafts.length} invoices together, while each invoice keeps its own docket # and PDF.
+                </span>
+              </label>
+            </div>
+
+            {groupIntoOneDelivery && (
+              <div className="flex items-center gap-2 sm:w-80 shrink-0">
+                <label
+                  htmlFor="review-delivery-group-name"
+                  className="text-[10px] font-mono uppercase text-zinc-600 font-semibold whitespace-nowrap shrink-0"
+                >
+                  Delivery Name
+                </label>
+                <input
+                  id="review-delivery-group-name"
+                  type="text"
+                  maxLength={120}
+                  value={deliveryGroupName}
+                  onChange={(e) => {
+                    setHasEditedDeliveryGroupName(true);
+                    setDeliveryGroupName(e.target.value);
+                  }}
+                  placeholder="e.g. Morning Delivery Batch"
+                  className="w-full h-8 px-2.5 text-xs font-semibold bg-white border border-emerald-300 focus:border-[#059669] rounded-[4px] text-[#18181B] outline-none"
+                />
+              </div>
+            )}
           </div>
         )}
 
@@ -1492,11 +1625,12 @@ export const DocketOcrReviewModal: React.FC<DocketOcrReviewModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="px-4 py-3 bg-white border-t border-[#E4E3DE] flex items-center justify-between gap-3 shrink-0">
+        <div className="px-4 py-3 bg-white border-t border-[#E4E3DE] flex flex-wrap items-center justify-between gap-3 shrink-0">
           <div className="text-xs text-zinc-500 font-mono">
             {drafts.length > 1 ? (
               <span>
-                Saving <strong className="text-[#18181B]">{drafts.length}</strong> independent dockets · Active tab:{' '}
+                {groupIntoOneDelivery ? '1 Delivery · ' : ''}
+                <strong className="text-[#18181B]">{drafts.length}</strong> invoices · Active tab:{' '}
                 <strong className="text-[#059669]">{items.length}</strong> rows
               </span>
             ) : (
@@ -1507,7 +1641,7 @@ export const DocketOcrReviewModal: React.FC<DocketOcrReviewModalProps> = ({
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <button
               onClick={onClose}
               disabled={isSaving}
@@ -1515,20 +1649,57 @@ export const DocketOcrReviewModal: React.FC<DocketOcrReviewModalProps> = ({
             >
               Cancel
             </button>
-            <button
-              onClick={handleConfirmImport}
-              disabled={isSaving || items.length === 0 || isDuplicateExisting || isDuplicateInBatch}
-              className="h-9 px-4 rounded-[4px] bg-[#059669] hover:bg-[#047857] disabled:opacity-50 text-white font-semibold text-xs flex items-center gap-1.5 cursor-pointer transition-colors shadow-xs"
-            >
-              <Check className="w-3.5 h-3.5 stroke-[2.5]" />
-              <span>
-                {isSaving
-                  ? 'Saving...'
-                  : drafts.length > 1
-                  ? `Save All ${drafts.length} Dockets`
-                  : `Save & Open Docket (${expandQuantities ? totalExpandedParts : items.length} Parts)`}
-              </span>
-            </button>
+
+            {drafts.length > 1 && groupIntoOneDelivery ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => handleConfirmImport(false)}
+                  disabled={
+                    isSaving ||
+                    items.length === 0 ||
+                    isDuplicateExisting ||
+                    isDuplicateInBatch ||
+                    !deliveryGroupName.trim()
+                  }
+                  className="h-9 px-3.5 rounded-[4px] border border-[#18181B] bg-white hover:bg-zinc-50 disabled:opacity-50 text-[#18181B] font-semibold text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+                  <span>{isSaving ? 'Saving...' : 'Save Delivery'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleConfirmImport(true)}
+                  disabled={
+                    isSaving ||
+                    items.length === 0 ||
+                    isDuplicateExisting ||
+                    isDuplicateInBatch ||
+                    !deliveryGroupName.trim()
+                  }
+                  className="h-9 px-4 rounded-[4px] bg-[#059669] hover:bg-[#047857] disabled:opacity-50 text-white font-semibold text-xs flex items-center gap-1.5 cursor-pointer transition-colors shadow-xs"
+                >
+                  <QrCode className="w-3.5 h-3.5 stroke-[2.2]" />
+                  <span>{isSaving ? 'Saving...' : 'Save & Scan Whole Delivery'}</span>
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => handleConfirmImport(false)}
+                disabled={isSaving || items.length === 0 || isDuplicateExisting || isDuplicateInBatch}
+                className="h-9 px-4 rounded-[4px] bg-[#059669] hover:bg-[#047857] disabled:opacity-50 text-white font-semibold text-xs flex items-center gap-1.5 cursor-pointer transition-colors shadow-xs"
+              >
+                <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+                <span>
+                  {isSaving
+                    ? 'Saving...'
+                    : drafts.length > 1
+                    ? `Save All ${drafts.length} Dockets`
+                    : `Save & Open Docket (${expandQuantities ? totalExpandedParts : items.length} Parts)`}
+                </span>
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -2114,7 +2285,7 @@ export const DocketOcrReviewModal: React.FC<DocketOcrReviewModalProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={handleConfirmImport}
+                  onClick={() => handleConfirmImport(false)}
                   disabled={isSaving || items.length === 0 || isDuplicateExisting || isDuplicateInBatch}
                   className="h-9 px-4 rounded-[4px] bg-[#059669] hover:bg-[#047857] disabled:opacity-50 text-white font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer shadow-xs"
                 >
@@ -2122,6 +2293,8 @@ export const DocketOcrReviewModal: React.FC<DocketOcrReviewModalProps> = ({
                   <span>
                     {isSaving
                       ? 'Saving...'
+                      : drafts.length > 1 && groupIntoOneDelivery
+                      ? `Save Delivery (${drafts.length} Invoices)`
                       : drafts.length > 1
                       ? `Save All ${drafts.length} Dockets`
                       : `Save & Open Docket (${expandQuantities ? totalExpandedParts : items.length} Parts)`}

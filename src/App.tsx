@@ -73,8 +73,8 @@ import {
 } from './config/theme';
 
 export type ScanScopeContext =
-  | { mode: 'delivery'; deliveryId: string }
-  | { mode: 'group'; groupId: string }
+  | { mode: 'delivery'; deliveryId: string; returnTab?: 'checklist' | 'orders' }
+  | { mode: 'group'; groupId: string; returnTab?: 'groups' | 'checklist' | 'orders' }
   | null;
 
 export function App() {
@@ -369,6 +369,16 @@ export function App() {
       setActiveTab('scanner');
     },
     [activeDelivery]
+  );
+
+  const getGroupsForDelivery = useCallback(
+    (deliveryId?: string | null) => {
+      if (!deliveryId) return [];
+      return groups.filter(
+        (g) => Array.isArray(g.deliveryIds) && g.deliveryIds.includes(deliveryId)
+      );
+    },
+    [groups]
   );
 
   const applyActiveBusinessWorkspace = useCallback(
@@ -739,6 +749,11 @@ export function App() {
         {activeTab === 'orders' && (
           <OrdersView
             activeDelivery={activeDelivery}
+            groups={groups}
+            onOpenGroup={(groupId) => {
+              setSelectedGroupId(groupId);
+              setActiveTab('groups');
+            }}
             onSelectDelivery={(del) => {
               setActiveDeliveryId(del.id);
               setActiveDelivery(del);
@@ -766,8 +781,21 @@ export function App() {
             }}
             onStartScanning={(del) => {
               const target = del || activeDelivery;
-              if (target) {
-                openScopedScanner({ mode: 'delivery', deliveryId: target.id });
+              if (!target) return;
+              const matchingGroups = getGroupsForDelivery(target.id);
+              if (matchingGroups.length > 0) {
+                setSelectedGroupId(matchingGroups[0].id);
+                openScopedScanner({
+                  mode: 'group',
+                  groupId: matchingGroups[0].id,
+                  returnTab: 'orders',
+                });
+              } else {
+                openScopedScanner({
+                  mode: 'delivery',
+                  deliveryId: target.id,
+                  returnTab: 'orders',
+                });
               }
             }}
             onOpenNewDelivery={() => setIsNewDeliveryOpen(true)}
@@ -789,7 +817,7 @@ export function App() {
               setActiveTab('checklist');
             }}
             onScanGroup={(groupId) => {
-              openScopedScanner({ mode: 'group', groupId });
+              openScopedScanner({ mode: 'group', groupId, returnTab: 'groups' });
             }}
             userRole={currentUser?.role}
           />
@@ -842,7 +870,8 @@ export function App() {
             onClearExternalPendingQuantity={() => setExternalPendingQuantity(null)}
             onScanConfirmationChange={setIsConfirmingScan}
             onClose={() => {
-              const returnTab = scanContext.mode === 'group' ? 'groups' : 'checklist';
+              const fallbackTab = scanContext.mode === 'group' ? 'groups' : 'checklist';
+              const returnTab = scanContext.returnTab || fallbackTab;
               setScanContext(null);
               setActiveTab(returnTab);
             }}
@@ -853,6 +882,11 @@ export function App() {
           <ChecklistView
             delivery={activeDelivery}
             allDeliveries={deliveries}
+            deliveryGroups={getGroupsForDelivery(activeDelivery?.id)}
+            onOpenGroup={(groupId) => {
+              setSelectedGroupId(groupId);
+              setActiveTab('groups');
+            }}
             onSelectDelivery={(del) => {
               setActiveDeliveryId(del.id);
               setActiveDelivery(del);
@@ -863,9 +897,40 @@ export function App() {
             onOpenUnexpectedModal={() => setIsUnexpectedOpen(true)}
             initialPalletFilter={checklistPalletFilter}
             onOpenNewDelivery={() => setIsNewDeliveryOpen(true)}
-            onStartScanning={() => {
+            onStartScanning={(scopeOverride) => {
+              if (scopeOverride?.mode === 'group') {
+                setSelectedGroupId(scopeOverride.groupId);
+                openScopedScanner({
+                  mode: 'group',
+                  groupId: scopeOverride.groupId,
+                  returnTab: 'checklist',
+                });
+                return;
+              }
+              if (scopeOverride?.mode === 'delivery') {
+                openScopedScanner({
+                  mode: 'delivery',
+                  deliveryId: scopeOverride.deliveryId,
+                  returnTab: 'checklist',
+                });
+                return;
+              }
               if (activeDelivery) {
-                openScopedScanner({ mode: 'delivery', deliveryId: activeDelivery.id });
+                const matchingGroups = getGroupsForDelivery(activeDelivery.id);
+                if (matchingGroups.length > 0) {
+                  setSelectedGroupId(matchingGroups[0].id);
+                  openScopedScanner({
+                    mode: 'group',
+                    groupId: matchingGroups[0].id,
+                    returnTab: 'checklist',
+                  });
+                } else {
+                  openScopedScanner({
+                    mode: 'delivery',
+                    deliveryId: activeDelivery.id,
+                    returnTab: 'checklist',
+                  });
+                }
               }
             }}
             onDeleteDelivery={() => {
@@ -883,17 +948,33 @@ export function App() {
       {isNewDeliveryOpen && (
         <NewDeliveryModal
           onClose={() => setIsNewDeliveryOpen(false)}
-          onDeliveryCreated={(created) => {
+          onDeliveryCreated={(created, options) => {
             const createdList = Array.isArray(created) ? created : [created];
             reloadDelivery();
+            if (createdList.length > 0) {
+              setActiveDeliveryId(createdList[0].id);
+              setActiveDelivery(createdList[0]);
+            }
+
+            if (options?.createdGroup) {
+              const grp = options.createdGroup;
+              setGroups((prev) => [grp, ...prev.filter((g) => g.id !== grp.id)]);
+              setSelectedGroupId(grp.id);
+              refreshGroups().catch(() => {});
+              if (options.startScanning) {
+                openScopedScanner({ mode: 'group', groupId: grp.id, returnTab: 'groups' });
+              } else {
+                setActiveTab('groups');
+              }
+              return;
+            }
+
             if (createdList.length > 1) {
-              setActiveDeliveryId(createdList[0].id);
-              setActiveDelivery(createdList[0]);
               setActiveTab('orders');
-              setBatchGroupPromptDeliveries(createdList);
+              if (!options?.optedOutOfGroup) {
+                setBatchGroupPromptDeliveries(createdList);
+              }
             } else if (createdList[0]) {
-              setActiveDeliveryId(createdList[0].id);
-              setActiveDelivery(createdList[0]);
               setChecklistPalletFilter('all');
               setActiveTab('checklist');
             }

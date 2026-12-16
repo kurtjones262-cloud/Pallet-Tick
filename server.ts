@@ -444,6 +444,12 @@ async function startServer() {
             lastSeq,
             localDb
           );
+          await realtimeBroker.syncClientCatchup(
+            connectionId,
+            localDb,
+            lastSeq,
+            initialDeliveryId
+          );
 
           ws.on('message', (data) => {
             const text = typeof data === 'string' ? data : data.toString('utf-8');

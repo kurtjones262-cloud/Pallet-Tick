@@ -7,6 +7,7 @@ import {
   resolveGciPageHeaderFields,
 } from '../server/docketOcr';
 import { SupplierRuleId } from '../types/delivery';
+import { sanitizeStoredPartText } from './partMatching';
 
 export interface RawOcrWord {
   text: string;
@@ -445,23 +446,37 @@ function buildDocketFromSegmentPages(
   for (const { parsed } of segPages) {
     totalUnparsedCandidates += parsed.unparsedCandidateCount || 0;
     for (const it of parsed.items) {
-      const resolvedItemNo = it.itemNumber || String(itemCounter);
-      const revVal = it.revision || it.rev || undefined;
+      const cleanPartNo = sanitizeStoredPartText(it.partNumber).toUpperCase() || it.partNumber;
+      const resolvedItemNo = sanitizeStoredPartText(it.itemNumber) || String(itemCounter);
+      const cleanDesc = sanitizeStoredPartText(it.description) || `Part ${cleanPartNo}`;
+      const rawRev = it.revision || it.rev || undefined;
+      const revVal = rawRev ? sanitizeStoredPartText(rawRev) || undefined : undefined;
       combinedItems.push({
         ...it,
+        partNumber: cleanPartNo,
         itemNumber: resolvedItemNo,
+        description: cleanDesc,
         revision: revVal,
         rev: revVal,
-        originalOcrValues: it.originalOcrValues || {
-          partNumber: it.partNumber,
-          itemNumber: resolvedItemNo,
-          description: it.description,
-          revision: revVal,
-          rev: revVal,
-          quantity: Math.max(1, it.quantity || 1),
-          material: it.material,
-          thickness: it.thickness,
-        },
+        originalOcrValues: it.originalOcrValues
+          ? {
+              ...it.originalOcrValues,
+              partNumber: sanitizeStoredPartText(it.originalOcrValues.partNumber).toUpperCase() || cleanPartNo,
+              itemNumber: sanitizeStoredPartText(it.originalOcrValues.itemNumber) || resolvedItemNo,
+              description: sanitizeStoredPartText(it.originalOcrValues.description) || cleanDesc,
+              revision: revVal,
+              rev: revVal,
+            }
+          : {
+              partNumber: cleanPartNo,
+              itemNumber: resolvedItemNo,
+              description: cleanDesc,
+              revision: revVal,
+              rev: revVal,
+              quantity: Math.max(1, it.quantity || 1),
+              material: it.material,
+              thickness: it.thickness,
+            },
       });
       itemCounter++;
     }
@@ -1884,6 +1899,20 @@ function extractTableItemsWithLayout(
     }
   }
 
+  for (const it of items) {
+    it.partNumber = sanitizeStoredPartText(it.partNumber).toUpperCase();
+    if (it.itemNumber) {
+      it.itemNumber = sanitizeStoredPartText(it.itemNumber);
+    }
+    if (it.revision) {
+      it.revision = sanitizeStoredPartText(it.revision) || undefined;
+    }
+    if (it.rev) {
+      it.rev = sanitizeStoredPartText(it.rev) || undefined;
+    }
+    it.description = sanitizeStoredPartText(it.description);
+  }
+
   // Post-process items on the page:
   // 1. Sibling prefix inheritance: restore missing leading alpha characters when parts match sibling patterns (e.g. "160799104" -> "J160799104")
   const letterPrefixParts = items
@@ -1891,7 +1920,10 @@ function extractTableItemsWithLayout(
     .filter((pn) => /^[A-Z]{1,4}\d+$/.test(pn));
 
   for (const it of items) {
-    it.partNumber = normalizeSingleIndustrialPartCandidate(it.partNumber) || it.partNumber;
+    it.partNumber =
+      sanitizeStoredPartText(
+        normalizeSingleIndustrialPartCandidate(it.partNumber) || it.partNumber
+      ).toUpperCase();
     if (/^\d{6,12}$/.test(it.partNumber)) {
       for (const prefPart of letterPrefixParts) {
         const letterPref = prefPart.match(/^([A-Z]{1,4})/)?.[1] || '';
@@ -1911,7 +1943,7 @@ function extractTableItemsWithLayout(
     }
 
     // 2. Clean description noise and OCR artifacts
-    let d = it.description;
+    let d = sanitizeStoredPartText(it.description);
     d = d.replace(/™/g, '**');
     d = d.replace(/^\[?3(\d{8,10})\b/i, 'J$1');
     d = d.replace(/^[\s"'“”‘’″′*+~.|_]+/, '');

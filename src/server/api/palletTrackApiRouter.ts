@@ -1,6 +1,6 @@
 import type { D1Database } from '../db/types.ts';
 import { PalletTrackDbService, type AuthenticatedUser } from './palletTrackDbService.ts';
-import { realtimeBroker } from '../realtime/realtimeHub.ts';
+import { realtimeBroker, type PublishEventOptions } from '../realtime/realtimeHub.ts';
 
 const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
@@ -114,11 +114,16 @@ function resolveErrorStatus(err: any, fallback = 400): { status: number; code: s
 export async function handlePalletTrackApiRequest(
   request: Request,
   db: D1Database,
-  env?: { INITIAL_SETUP_SECRET?: string; [key: string]: unknown }
+  env?: { INITIAL_SETUP_SECRET?: string; [key: string]: unknown },
+  realtimeOptions?: PublishEventOptions
 ): Promise<Response | null> {
   const url = new URL(request.url);
   const path = url.pathname;
   const method = request.method;
+
+  const publishRealtime = (
+    input: Parameters<typeof realtimeBroker.publishEvent>[1]
+  ) => realtimeBroker.publishEvent(db, input, realtimeOptions);
 
   if (method === 'OPTIONS') {
     return new Response(null, {
@@ -820,7 +825,7 @@ export async function handlePalletTrackApiRequest(
       const { user: currentUser, businessId } = auth;
 
       const body: any = await request.json().catch(() => ({}));
-      const rtEvent = await realtimeBroker.publishEvent(db, {
+      const rtEvent = await publishRealtime({
         businessId,
         type: 'delivery:processing',
         userId: currentUser.id,
@@ -893,7 +898,7 @@ export async function handlePalletTrackApiRequest(
         try {
           const created = await service.createDelivery(body, businessId);
           if (created) {
-            const rtEvent = await realtimeBroker.publishEvent(db, {
+            const rtEvent = await publishRealtime({
               businessId,
               type: 'delivery:created',
               deliveryId: created.id,
@@ -943,7 +948,7 @@ export async function handlePalletTrackApiRequest(
       }
 
       const cleared = await service.clearAllDeliveries(businessId);
-      const rtEvent = await realtimeBroker.publishEvent(db, {
+      const rtEvent = await publishRealtime({
         businessId,
         type: 'deliveries:cleared',
         userId: currentUser.id,
@@ -1024,7 +1029,7 @@ export async function handlePalletTrackApiRequest(
                 ? 'delivery:reopened'
                 : 'delivery:updated';
 
-            const rtEvent = await realtimeBroker.publishEvent(db, {
+            const rtEvent = await publishRealtime({
               businessId,
               type: eventType,
               deliveryId: updated.id,
@@ -1071,7 +1076,7 @@ export async function handlePalletTrackApiRequest(
           if (!deleted || !deleted.deleted) {
             return errorResponse(`Delivery not found: ${deliveryId}`, 404, 'NOT_FOUND');
           }
-          const rtEvent = await realtimeBroker.publishEvent(db, {
+          const rtEvent = await publishRealtime({
             businessId,
             type: 'delivery:deleted',
             deliveryId,
@@ -1116,7 +1121,7 @@ export async function handlePalletTrackApiRequest(
               },
               businessId
             );
-            const rtEvent = await realtimeBroker.publishEvent(db, {
+            const rtEvent = await publishRealtime({
               businessId,
               type: 'part:added',
               deliveryId,
@@ -1155,7 +1160,7 @@ export async function handlePalletTrackApiRequest(
               },
               businessId
             );
-            const rtEvent = await realtimeBroker.publishEvent(db, {
+            const rtEvent = await publishRealtime({
               businessId,
               type: 'parts:batch_saved',
               deliveryId,
@@ -1207,7 +1212,7 @@ export async function handlePalletTrackApiRequest(
             businessId
           );
           if (result.duplicate) {
-            await realtimeBroker.publishEvent(db, {
+            await publishRealtime({
               businessId,
               type: 'part:duplicate_rejected',
               deliveryId,
@@ -1239,7 +1244,7 @@ export async function handlePalletTrackApiRequest(
               ? 'quantity:updated'
               : 'part:scanned';
 
-            const rtEvent = await realtimeBroker.publishEvent(db, {
+            const rtEvent = await publishRealtime({
               businessId,
               type: eventType,
               deliveryId,
@@ -1286,7 +1291,7 @@ export async function handlePalletTrackApiRequest(
               },
               businessId
             );
-            const rtEvent = await realtimeBroker.publishEvent(db, {
+            const rtEvent = await publishRealtime({
               businessId,
               type: 'part:edited',
               deliveryId,
@@ -1322,7 +1327,7 @@ export async function handlePalletTrackApiRequest(
               { supervisorApproved: Boolean(body?.supervisorApproved) },
               businessId
             );
-            const rtEvent = await realtimeBroker.publishEvent(db, {
+            const rtEvent = await publishRealtime({
               businessId,
               type: 'part:deleted',
               deliveryId,
@@ -1413,7 +1418,7 @@ export async function handlePalletTrackApiRequest(
           },
           businessId
         );
-        const rtEvent = await realtimeBroker.publishEvent(db, {
+        const rtEvent = await publishRealtime({
           businessId,
           type: 'group:created',
           userId: currentUser.id,
@@ -1463,7 +1468,7 @@ export async function handlePalletTrackApiRequest(
               businessId,
               currentUser.id
             );
-            const rtEvent = await realtimeBroker.publishEvent(db, {
+            const rtEvent = await publishRealtime({
               businessId,
               type: 'group:updated',
               userId: currentUser.id,
@@ -1483,7 +1488,7 @@ export async function handlePalletTrackApiRequest(
           if (!deleted.deleted) {
             return errorResponse(`Docket group not found: ${groupId}`, 404, 'NOT_FOUND');
           }
-          const rtEvent = await realtimeBroker.publishEvent(db, {
+          const rtEvent = await publishRealtime({
             businessId,
             type: 'group:deleted',
             userId: currentUser.id,
@@ -1514,7 +1519,7 @@ export async function handlePalletTrackApiRequest(
           for (const dId of idsToAdd) {
             updatedGroup = await service.addDeliveryToGroup(groupId, String(dId), businessId, currentUser.id);
           }
-          const rtEvent = await realtimeBroker.publishEvent(db, {
+          const rtEvent = await publishRealtime({
             businessId,
             type: 'group:updated',
             userId: currentUser.id,
@@ -1533,7 +1538,7 @@ export async function handlePalletTrackApiRequest(
         const deliveryIdToRemove = decodeURIComponent(removeMemberMatch[1]);
         try {
           const updatedGroup = await service.removeDeliveryFromGroup(groupId, deliveryIdToRemove, businessId);
-          const rtEvent = await realtimeBroker.publishEvent(db, {
+          const rtEvent = await publishRealtime({
             businessId,
             type: 'group:updated',
             userId: currentUser.id,
@@ -1607,7 +1612,7 @@ export async function handlePalletTrackApiRequest(
           }
 
           if (result.duplicate) {
-            await realtimeBroker.publishEvent(db, {
+            await publishRealtime({
               businessId,
               type: 'part:duplicate_rejected',
               deliveryId: result.deliveryId,
@@ -1634,7 +1639,7 @@ export async function handlePalletTrackApiRequest(
                 ? 'quantity:updated'
                 : 'part:scanned';
 
-            const rtEvent = await realtimeBroker.publishEvent(db, {
+            const rtEvent = await publishRealtime({
               businessId,
               type: eventType,
               deliveryId: result.deliveryId,

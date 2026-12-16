@@ -14,10 +14,10 @@ import {
 } from './src/server/api/palletTrackApiRouter.ts';
 import { PalletTrackDbService } from './src/server/api/palletTrackDbService.ts';
 import {
-  realtimeBroker,
   PalletTrackRealtimeBroker,
   HEARTBEAT_INTERVAL_MS,
   RealtimeEvent,
+  type PublishEventOptions,
 } from './src/server/realtime/realtimeHub.ts';
 
 import {
@@ -314,7 +314,7 @@ export default {
       );
     }
 
-    // Handle WebSocket Upgrade on /api/realtime/ws (via Durable Object or Worker WebSocketPair)
+    // Handle WebSocket Upgrade on /api/realtime/ws (via Durable Object REALTIME_HUB)
     if (url.pathname === '/api/realtime/ws') {
       const upgradeHeader = request.headers.get('Upgrade') || request.headers.get('upgrade');
       if (!upgradeHeader || upgradeHeader.toLowerCase() !== 'websocket') {
@@ -357,7 +357,10 @@ export default {
 
       const businessId = user.activeBusinessId;
 
-      // If Cloudflare Durable Object REALTIME_HUB is bound, partition room coordination strictly per business
+      // Only accept WebSocket connections inside Durable Object REALTIME_HUB where
+      // sockets belong to a single persistent actor context. Storing WebSocketPair
+      // across stateless Worker fetch() requests throws
+      // "Cannot perform I/O on behalf of a different request."
       if (env.REALTIME_HUB && typeof env.REALTIME_HUB.idFromName === 'function') {
         const doId = env.REALTIME_HUB.idFromName(`pallettrack-hub:${businessId}`);
         const stub = env.REALTIME_HUB.get(doId);
@@ -368,40 +371,17 @@ export default {
         return stub.fetch(new Request(request.url, { headers: forwardedHeaders }));
       }
 
-      // Standard Cloudflare Worker WebSocketPair handling
-      const WebSocketPairCtor = (globalThis as any).WebSocketPair;
-      if (typeof WebSocketPairCtor === 'function') {
-        const pair = new WebSocketPairCtor();
-        const clientWs = pair[0];
-        const serverWs = pair[1];
-        serverWs.accept();
-
-        const initialDeliveryId = url.searchParams.get('deliveryId') || null;
-        const lastSeq = Math.max(0, Number(url.searchParams.get('lastSeq')) || 0);
-        await realtimeBroker.getLatestSequenceNumber(env.DB, businessId);
-        const connId = realtimeBroker.registerClient(
-          serverWs,
-          user,
-          token,
-          businessId,
-          initialDeliveryId,
-          lastSeq,
-          env.DB
-        );
-
-        serverWs.addEventListener('message', (evt: any) => {
-          const text = typeof evt.data === 'string' ? evt.data : String(evt.data || '');
-          realtimeBroker.handleClientMessage(connId, text, env.DB).catch(() => {});
-        });
-        serverWs.addEventListener('close', () => {
-          realtimeBroker.unregisterClient(connId);
-        });
-        serverWs.addEventListener('error', () => {
-          realtimeBroker.unregisterClient(connId);
-        });
-
-        return new Response(null, { status: 101, webSocket: clientWs } as any);
-      }
+      return new Response(
+        JSON.stringify({
+          error:
+            'Realtime WebSocket push requires REALTIME_HUB Durable Object binding; client uses HTTP polling via /api/realtime/events.',
+          code: 'WEBSOCKET_REQUIRES_DO',
+        }),
+        {
+          status: 503,
+          headers: { 'Content-Type': 'application/json', ...CORS_HEADERS },
+        }
+      );
     }
 
     // Handle PalletTrack Centralised Database, Real-Time & Authentication API routes
@@ -428,26 +408,29 @@ export default {
         );
       }
 
-      if (env.REALTIME_HUB && typeof env.REALTIME_HUB.idFromName === 'function') {
-        realtimeBroker.setDurableObjectForwarder(async (event: RealtimeEvent) => {
-          try {
-            if (!event.businessId) return;
-            const doId = env.REALTIME_HUB!.idFromName(`pallettrack-hub:${event.businessId}`);
-            const stub = env.REALTIME_HUB!.get(doId);
-            await stub.fetch(
-              new Request('https://internal.pallettrack/broadcast', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(event),
-              })
-            );
-          } catch {
-            // Ignore DO forwarding notice
-          }
-        });
-      }
+      const realtimeOptions: PublishEventOptions | undefined =
+        env.REALTIME_HUB && typeof env.REALTIME_HUB.idFromName === 'function'
+          ? {
+              forwardEvent: async (event: RealtimeEvent) => {
+                try {
+                  if (!event.businessId) return;
+                  const doId = env.REALTIME_HUB!.idFromName(`pallettrack-hub:${event.businessId}`);
+                  const stub = env.REALTIME_HUB!.get(doId);
+                  await stub.fetch(
+                    new Request('https://internal.pallettrack/broadcast', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify(event),
+                    })
+                  );
+                } catch {
+                  // Ignore DO forwarding notice
+                }
+              },
+            }
+          : undefined;
 
-      const apiResponse = await handlePalletTrackApiRequest(request, env.DB, env);
+      const apiResponse = await handlePalletTrackApiRequest(request, env.DB, env, realtimeOptions);
       if (apiResponse) return apiResponse;
     }
 
@@ -760,6 +743,9 @@ export class PalletTrackRealtimeHub {
         lastSeq,
         this.env.DB
       );
+      if (this.env.DB) {
+        await this.broker.syncClientCatchup(connId, this.env.DB, lastSeq, initialDeliveryId);
+      }
       await this.scheduleHeartbeatAlarmIfNeeded();
 
       serverWs.addEventListener('message', (evt: any) => {

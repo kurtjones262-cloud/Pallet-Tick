@@ -20,6 +20,14 @@ import {
 } from 'lucide-react';
 import { Delivery, DeliveryPart } from '../types/delivery';
 import { getPartVerificationState } from '../utils/storage';
+import {
+  normalizePartCodeForMatch,
+  doesPartNumberMatchPayload,
+  doesDescriptionMatchPayload,
+  doesItemNumberMatchInput,
+  matchPartsListCanonical,
+  GENERIC_PART_DESCRIPTIONS,
+} from '../utils/partMatching';
 
 export type ScanMethodType = 'barcode' | 'qr_code' | 'ocr_label' | 'external_hid' | 'manual';
 
@@ -96,94 +104,64 @@ export const ScanConfirmationModal: React.FC<ScanConfirmationModalProps> = ({
   // Live match detection against delivery parts based on Client Part Code, Part Description, or Docket No.,
   // always preserving the selected/matched occurrence ID when multiple docket lines share the same part.
   const resolvedMatchedPart = useMemo(() => {
-    if (!delivery || !delivery.parts || !partNumber.trim()) return null;
-    const normCode = (s?: string) =>
-      String(s || '')
-        .trim()
-        .toUpperCase()
-        .replace(/[–—−]/g, '-')
-        .replace(/\s*-\s*/g, '-')
-        .replace(/\s+/g, ' ');
-    const cleanNorm = normCode(partNumber);
+    if (!delivery || !delivery.parts) return null;
     const isCompletedRow = (p: DeliveryPart) => {
       const req = Math.max(1, p.quantity ?? 1);
       const rec = p.status === 'received' ? (p.receivedQuantity ?? req) : 0;
       return p.status === 'received' && rec >= req;
     };
-    const rowMatchesInput = (p: DeliveryPart) => {
-      if (normCode(p.partNumber) === cleanNorm) return true;
-      const itmClean = (p.itemNumber || '').trim().toUpperCase();
-      if (itmClean && (itmClean === cleanNorm || itmClean.replace(/^ITM-0*/, '') === cleanNorm)) {
-        return true;
-      }
-      const descNorm = normCode(p.description);
-      return (
-        descNorm.length >= 2 &&
-        descNorm !== 'LASER CUT PART' &&
-        descNorm !== 'UNSPECIFIED PART' &&
-        descNorm === cleanNorm
-      );
-    };
+
+    const effectiveInput = partNumber.trim() || scan.rawCode.trim();
+    if (!effectiveInput) return null;
 
     if (selectedPartId) {
       const preserved = delivery.parts.find((p) => p.id === selectedPartId);
-      if (preserved && rowMatchesInput(preserved)) {
+      if (
+        preserved &&
+        (doesPartNumberMatchPayload(preserved, effectiveInput) ||
+          doesItemNumberMatchInput(preserved, effectiveInput) ||
+          doesDescriptionMatchPayload(preserved, effectiveInput) ||
+          (scan.rawCode &&
+            matchPartsListCanonical([preserved], scan.rawCode).length > 0 &&
+            normalizePartCodeForMatch(partNumber) ===
+              normalizePartCodeForMatch(preserved.partNumber)))
+      ) {
         return preserved;
       }
     }
 
-    // Prefer open/uncompleted rows first when resolving across repeated docket rows
-    const exactPartMatches = delivery.parts.filter((p) => normCode(p.partNumber) === cleanNorm);
-    if (exactPartMatches.length > 0) {
-      return exactPartMatches.find((p) => !isCompletedRow(p)) || exactPartMatches[0];
-    }
-
-    const itemMatches = delivery.parts.filter((p) => {
-      const itmClean = (p.itemNumber || '').trim().toUpperCase();
-      return itmClean && (itmClean === cleanNorm || itmClean.replace(/^ITM-0*/, '') === cleanNorm);
-    });
-    if (itemMatches.length > 0) {
-      return itemMatches.find((p) => !isCompletedRow(p)) || itemMatches[0];
-    }
-
-    const descMatches = delivery.parts.filter((p) => {
-      const descNorm = normCode(p.description);
+    const canonicalHits = matchPartsListCanonical(delivery.parts, effectiveInput);
+    if (canonicalHits.length > 0) {
       return (
-        descNorm.length >= 2 &&
-        descNorm !== 'LASER CUT PART' &&
-        descNorm !== 'UNSPECIFIED PART' &&
-        descNorm === cleanNorm
+        canonicalHits.find((m) => !isCompletedRow(m.part))?.part ||
+        canonicalHits[0].part
       );
-    });
-    if (descMatches.length > 0) {
-      return descMatches.find((p) => !isCompletedRow(p)) || descMatches[0];
+    }
+
+    if (scan.rawCode && scan.rawCode.trim() !== effectiveInput) {
+      const rawHits = matchPartsListCanonical(delivery.parts, scan.rawCode);
+      if (rawHits.length > 0) {
+        return (
+          rawHits.find((m) => !isCompletedRow(m.part))?.part ||
+          rawHits[0].part
+        );
+      }
     }
 
     return null;
-  }, [delivery, partNumber, selectedPartId]);
+  }, [delivery, partNumber, selectedPartId, scan.rawCode]);
 
   // Detect any OTHER docket rows for the same part (repeated parts with different quantities on the docket)
   const otherOccurrences = useMemo(() => {
     if (!resolvedMatchedPart || !delivery || !delivery.parts) return [];
-    const normCode = (s?: string) =>
-      String(s || '')
-        .trim()
-        .toUpperCase()
-        .replace(/[–—−]/g, '-')
-        .replace(/\s*-\s*/g, '-')
-        .replace(/\s+/g, ' ');
-    const targetPn = normCode(resolvedMatchedPart.partNumber);
-    const targetDesc = normCode(resolvedMatchedPart.description);
-    const isGenericDesc =
-      !targetDesc ||
-      targetDesc === 'LASER CUT PART' ||
-      targetDesc === 'UNSPECIFIED PART' ||
-      targetDesc === 'UNLISTED PART';
+    const targetPn = normalizePartCodeForMatch(resolvedMatchedPart.partNumber);
+    const targetDesc = normalizePartCodeForMatch(resolvedMatchedPart.description);
+    const isGenericDesc = !targetDesc || GENERIC_PART_DESCRIPTIONS.has(targetDesc);
 
     return delivery.parts.filter((p) => {
       if (p.id === resolvedMatchedPart.id) return false;
-      if (targetPn && normCode(p.partNumber) === targetPn) return true;
-      if (!isGenericDesc && normCode(p.description) === targetDesc) return true;
+      if (targetPn && normalizePartCodeForMatch(p.partNumber) === targetPn) return true;
+      if (!isGenericDesc && normalizePartCodeForMatch(p.description) === targetDesc) return true;
       return false;
     });
   }, [delivery, resolvedMatchedPart]);

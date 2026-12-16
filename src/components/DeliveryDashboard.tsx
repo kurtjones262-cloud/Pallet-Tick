@@ -10,9 +10,15 @@ import {
   Building2,
   ChevronDown,
   Check,
+  FolderKanban,
+  ArrowUpRight,
 } from 'lucide-react';
-import { Delivery, UserAccount } from '../types/delivery';
+import { Delivery, DocketGroup, UserAccount } from '../types/delivery';
 import { getStoredDeliveries, reconnectAndSyncWithCentralDb } from '../utils/storage';
+import {
+  buildDeliveryLookupMap,
+  computeDocketGroupProgress,
+} from '../utils/groupProgress';
 import { PalletTickGeometricIcon } from './PalletTickLogo';
 import { BusinessAdminMenu } from './BusinessAdminMenu';
 import { realtimeClient, RealtimeClientState } from '../services/realtimeSync';
@@ -38,8 +44,10 @@ import {
 
 interface DeliveryDashboardProps {
   deliveries?: Delivery[];
+  groups?: DocketGroup[];
   onNavigateToOrders?: () => void;
   onNavigateToGroups?: () => void;
+  onOpenGroup?: (groupId: string) => void;
   onNavigateToReports?: () => void;
   onOpenSettings?: () => void;
   onOpenUserManagement?: (initialTab?: 'employees' | 'invites') => void;
@@ -80,6 +88,9 @@ const TONE_TEXT_CLASS: Record<StatusTone, string> = {
 
 export const DeliveryDashboard: React.FC<DeliveryDashboardProps> = ({
   deliveries: propDeliveries,
+  groups = [],
+  onNavigateToGroups,
+  onOpenGroup,
   onOpenSettings,
   onOpenUserManagement,
   onOpenBusinessDetails,
@@ -266,6 +277,12 @@ export const DeliveryDashboard: React.FC<DeliveryDashboardProps> = ({
     () => computeDashboardOverviewStats(allDeliveries),
     [allDeliveries]
   );
+
+  const groupProgressList = useMemo(() => {
+    if (!groups.length) return [];
+    const map = buildDeliveryLookupMap(allDeliveries);
+    return groups.map((group) => computeDocketGroupProgress(group, map));
+  }, [groups, allDeliveries]);
 
   // Scanning Time Analytics across Latest, Today, Week (Mon–Sun), and Month (local timezone)
   const scanningSummary = useMemo(
@@ -589,6 +606,91 @@ export const DeliveryDashboard: React.FC<DeliveryDashboardProps> = ({
             </div>
           </div>
         </section>
+
+        {/* 2B. GROUP SCAN PROGRESS */}
+        {groupProgressList.length > 0 && (
+          <section aria-labelledby="dashboard-group-progress-heading" className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <h2
+                id="dashboard-group-progress-heading"
+                className="text-xs font-medium tracking-wide text-[#9CA3AF]"
+              >
+                Group scan progress
+              </h2>
+              {onNavigateToGroups && (
+                <button
+                  type="button"
+                  onClick={onNavigateToGroups}
+                  className="text-xs font-medium text-[#00D979] hover:text-[#34D399] inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap shrink-0"
+                >
+                  <span>All groups</span>
+                  <ArrowUpRight className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:gap-3">
+              {groupProgressList.map((gp) => {
+                const isComplete = gp.totalParts > 0 && gp.pct === 100;
+                const handleGroupClick = () => {
+                  if (onOpenGroup) {
+                    onOpenGroup(gp.group.id);
+                  } else {
+                    onNavigateToGroups?.();
+                  }
+                };
+                return (
+                  <button
+                    key={gp.group.id}
+                    type="button"
+                    onClick={handleGroupClick}
+                    className="w-full text-left p-3.5 sm:p-4 rounded-xl bg-[#15191E] hover:bg-[#191F26] border border-white/[0.06] hover:border-white/[0.14] transition-colors cursor-pointer space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2.5">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <FolderKanban
+                          className={`w-4 h-4 shrink-0 ${
+                            isComplete ? 'text-[#00D979]' : 'text-[#9CA3AF]'
+                          }`}
+                        />
+                        <span className="text-sm font-semibold text-[#F9FAFB] truncate">
+                          {gp.group.name}
+                        </span>
+                      </div>
+                      <span
+                        className={`text-sm font-bold tabular-nums shrink-0 ${
+                          isComplete ? 'text-[#00D979]' : 'text-[#F9FAFB]'
+                        }`}
+                      >
+                        {gp.pct}%
+                      </span>
+                    </div>
+
+                    <div className="w-full h-1.5 rounded-full bg-[#0D1014] overflow-hidden">
+                      <div
+                        className="h-full rounded-full transition-all duration-300"
+                        style={{
+                          width: `${gp.pct}%`,
+                          backgroundColor: isComplete ? '#00D979' : '#34D399',
+                        }}
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 text-xs text-[#9CA3AF] tabular-nums">
+                      <span>
+                        {gp.receivedParts} / {gp.totalParts} parts scanned
+                      </span>
+                      <span className="shrink-0">
+                        {gp.completedDockets}/{gp.docketCount}{' '}
+                        {gp.docketCount === 1 ? 'docket' : 'dockets'} complete
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        )}
 
         {/* Desktop 2-column pairing for Scanning Time + System Status */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">

@@ -16,9 +16,10 @@ import {
   AlertTriangle,
   Search,
   Unlink,
+  Loader2,
 } from 'lucide-react';
 import { Delivery, DocketGroup, UserRole } from '../types/delivery';
-import { getPartVerificationState } from '../utils/storage';
+import { getPartVerificationState, renameDeliveryAuthoritative } from '../utils/storage';
 import {
   apiCreateGroup,
   apiUpdateGroup,
@@ -65,6 +66,9 @@ export const DocketGroupsView: React.FC<DocketGroupsViewProps> = ({
   const [addSearch, setAddSearch] = useState('');
   const [groupSearch, setGroupSearch] = useState('');
   const [confirmDeleteGroup, setConfirmDeleteGroup] = useState<DocketGroup | null>(null);
+  const [editingDocketId, setEditingDocketId] = useState<string | null>(null);
+  const [editingDocketName, setEditingDocketName] = useState('');
+  const [isSavingDocketName, setIsSavingDocketName] = useState(false);
 
   const deliveryMap = useMemo(() => {
     const map = new Map<string, Delivery>();
@@ -191,6 +195,25 @@ export const DocketGroupsView: React.FC<DocketGroupsViewProps> = ({
       setErrorBanner(err?.message || 'Failed to rename docket group');
     } finally {
       setIsSubmitting(false);
+    }
+  };
+
+  const handleSaveDocketName = async (del: Delivery) => {
+    if (isSavingDocketName) return;
+    const cleanName = editingDocketName.trim().slice(0, 120);
+    if ((del.name || '') === cleanName) {
+      setEditingDocketId(null);
+      return;
+    }
+    setErrorBanner(null);
+    setIsSavingDocketName(true);
+    try {
+      await renameDeliveryAuthoritative(del.id, cleanName || null);
+      setEditingDocketId(null);
+    } catch (err: any) {
+      setErrorBanner(err?.message || 'Failed to save invoice name.');
+    } finally {
+      setIsSavingDocketName(false);
     }
   };
 
@@ -460,27 +483,89 @@ export const DocketGroupsView: React.FC<DocketGroupsViewProps> = ({
                             )}
                           </div>
 
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              {del.name && (
-                                <span className="font-bold text-sm text-white truncate max-w-[220px]">
-                                  {del.name}
+                          <div className="min-w-0 flex-1">
+                            {editingDocketId === del.id ? (
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <input
+                                  type="text"
+                                  autoFocus
+                                  maxLength={120}
+                                  disabled={isSavingDocketName}
+                                  value={editingDocketName}
+                                  onChange={(e) => setEditingDocketName(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      handleSaveDocketName(del);
+                                    } else if (e.key === 'Escape' && !isSavingDocketName) {
+                                      e.preventDefault();
+                                      setEditingDocketId(null);
+                                    }
+                                  }}
+                                  placeholder="Invoice name (blank to clear)"
+                                  aria-label="Invoice name"
+                                  className="h-8 px-2.5 rounded-lg bg-[var(--pt-bg,#080B12)] border border-[var(--pt-primary,#A020F0)] text-xs font-bold text-white outline-none min-w-[160px] flex-1 max-w-xs"
+                                />
+                                <span className="font-mono font-bold text-xs text-[var(--pt-text-secondary,#A3A8BD)] px-1.5 py-0.5 rounded bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)] shrink-0">
+                                  Docket #{del.docketNumber}
                                 </span>
-                              )}
-                              <span
-                                className={
-                                  del.name
-                                    ? 'font-mono font-bold text-xs text-[var(--pt-text-secondary,#A3A8BD)] px-1.5 py-0.5 rounded bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)]'
-                                    : 'font-mono font-extrabold text-sm text-white'
-                                }
-                              >
-                                Docket #{del.docketNumber}
-                              </span>
-                              <span className="text-xs font-bold text-[var(--pt-primary-light,#C084FC)] truncate">
-                                {del.supplier}
-                              </span>
-                            </div>
-                            <div className="text-[11px] font-mono text-[var(--pt-text-secondary,#A3A8BD)] mt-0.5">
+                                <button
+                                  type="button"
+                                  disabled={isSavingDocketName}
+                                  onClick={() => handleSaveDocketName(del)}
+                                  className="h-8 px-2.5 rounded-lg bg-[#00D979] hover:bg-[#00c56d] text-black font-mono font-bold text-xs inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                >
+                                  {isSavingDocketName ? (
+                                    <Loader2 className="w-3 h-3 animate-spin" />
+                                  ) : (
+                                    <Check className="w-3 h-3" />
+                                  )}
+                                  <span>{isSavingDocketName ? 'Saving' : 'Save'}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isSavingDocketName}
+                                  onClick={() => setEditingDocketId(null)}
+                                  className="h-8 px-2 rounded-lg bg-[var(--pt-bg-secondary,#101321)] hover:bg-white/10 border border-[var(--pt-border,#29243D)] text-[var(--pt-text-secondary,#A3A8BD)] hover:text-white text-xs font-mono font-bold cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="flex items-center gap-2 flex-wrap">
+                                {del.name && (
+                                  <span className="font-bold text-sm text-white truncate max-w-[220px]">
+                                    {del.name}
+                                  </span>
+                                )}
+                                <span
+                                  className={
+                                    del.name
+                                      ? 'font-mono font-bold text-xs text-[var(--pt-text-secondary,#A3A8BD)] px-1.5 py-0.5 rounded bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)]'
+                                      : 'font-mono font-extrabold text-sm text-white'
+                                  }
+                                >
+                                  Docket #{del.docketNumber}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setErrorBanner(null);
+                                    setEditingDocketId(del.id);
+                                    setEditingDocketName(del.name || '');
+                                  }}
+                                  className="p-1 rounded-md text-[var(--pt-text-secondary,#A3A8BD)] hover:text-white hover:bg-white/10 cursor-pointer transition-colors"
+                                  title={del.name ? 'Edit invoice name' : 'Name this invoice'}
+                                  aria-label={del.name ? 'Edit invoice name' : 'Name this invoice'}
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                </button>
+                                <span className="text-xs font-bold text-[var(--pt-primary-light,#C084FC)] truncate">
+                                  {del.supplier}
+                                </span>
+                              </div>
+                            )}
+                            <div className="text-[11px] font-mono text-[var(--pt-text-secondary,#A3A8BD)] mt-0.5 tabular-nums">
                               {del.deliveryDate} · {received} / {total} parts ({pct}%)
                             </div>
                           </div>

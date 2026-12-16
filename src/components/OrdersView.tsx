@@ -11,6 +11,7 @@ import {
   Loader2,
   Edit3,
   Check,
+  FolderKanban,
 } from 'lucide-react';
 import { Delivery, DocketGroup, UserRole } from '../types/delivery';
 import {
@@ -18,6 +19,11 @@ import {
   clearAllDocketsAuthoritative,
   renameDeliveryAuthoritative,
 } from '../utils/storage';
+import {
+  buildDeliveryLookupMap,
+  computeDocketGroupProgress,
+  DocketGroupProgress,
+} from '../utils/groupProgress';
 import { exportDeliveryPdf } from '../utils/pdfExport';
 import { deliveryMatchesSmartQuery, HighlightMatch } from '../utils/partSearch';
 
@@ -122,15 +128,26 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     });
   }, [deliveries, filterTab, searchQuery]);
 
-  const groupByDeliveryId = useMemo(() => {
-    const map = new Map<string, DocketGroup>();
+  const groupProgressById = useMemo(() => {
+    const delMap = buildDeliveryLookupMap(deliveries);
+    const map = new Map<string, DocketGroupProgress>();
     groups.forEach((g) => {
+      map.set(g.id, computeDocketGroupProgress(g, delMap));
+    });
+    return map;
+  }, [groups, deliveries]);
+
+  const groupByDeliveryId = useMemo(() => {
+    const map = new Map<string, DocketGroupProgress>();
+    groups.forEach((g) => {
+      const progress = groupProgressById.get(g.id);
+      if (!progress) return;
       (g.deliveryIds || []).forEach((id) => {
-        if (!map.has(id)) map.set(id, g);
+        if (!map.has(id)) map.set(id, progress);
       });
     });
     return map;
-  }, [groups]);
+  }, [groups, groupProgressById]);
 
   const handleOpenDocket = (del: Delivery) => {
     onSelectDelivery(del);
@@ -309,6 +326,74 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
         </div>
 
         {/* =========================================================================
+         * 2B. GROUP SCAN PROGRESS SUMMARY
+         * ========================================================================= */}
+        {groups.length > 0 && (
+          <div className="space-y-2">
+            <div className="flex items-center justify-between px-1">
+              <span className="text-[11px] font-mono font-bold uppercase tracking-wider text-[var(--pt-text-secondary,#A3A8BD)]">
+                Group Scan Progress ({groups.length})
+              </span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {groups.map((grp) => {
+                const gp = groupProgressById.get(grp.id);
+                if (!gp) return null;
+                const isDone = gp.totalParts > 0 && gp.pct === 100;
+                return (
+                  <button
+                    key={grp.id}
+                    type="button"
+                    onClick={() => onOpenGroup?.(grp.id)}
+                    className="w-full text-left p-3.5 rounded-xl bg-[var(--pt-card,#15182A)] hover:bg-[var(--pt-bg-secondary,#101321)] border border-[var(--pt-border,#29243D)] hover:border-[var(--pt-primary,#A020F0)] transition-colors cursor-pointer space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <FolderKanban
+                          className={`w-4 h-4 shrink-0 ${
+                            isDone ? 'text-[#00D979]' : 'text-[var(--pt-primary-light,#C084FC)]'
+                          }`}
+                        />
+                        <span className="text-xs sm:text-sm font-bold text-white truncate">
+                          {grp.name}
+                        </span>
+                      </div>
+                      <span
+                        className={`text-xs sm:text-sm font-mono font-extrabold tabular-nums shrink-0 ${
+                          isDone ? 'text-[#00D979]' : 'text-white'
+                        }`}
+                      >
+                        {gp.pct}%
+                      </span>
+                    </div>
+
+                    <div className="w-full h-1.5 rounded-full bg-[var(--pt-bg,#080B12)] overflow-hidden">
+                      <div
+                        className="h-full rounded-full transition-all duration-300"
+                        style={{
+                          width: `${gp.pct}%`,
+                          backgroundColor: isDone ? '#00D979' : 'var(--pt-primary, #A020F0)',
+                        }}
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-[var(--pt-text-secondary,#A3A8BD)] tabular-nums">
+                      <span>
+                        {gp.receivedParts} / {gp.totalParts} parts scanned
+                      </span>
+                      <span className="shrink-0">
+                        {gp.completedDockets}/{gp.docketCount}{' '}
+                        {gp.docketCount === 1 ? 'invoice' : 'invoices'}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* =========================================================================
          * 3. MINIMALIST DOCKETS LIST (Docket Name/Number + Print + Open)
          * ========================================================================= */}
         {filteredOrders.length > 0 ? (
@@ -444,12 +529,12 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              onOpenGroup?.(memberGroup.id);
+                              onOpenGroup?.(memberGroup.group.id);
                             }}
-                            className="mt-0.5 text-[11px] font-mono text-[var(--pt-primary-light,#C084FC)] hover:underline truncate max-w-full text-left cursor-pointer block"
-                            title={`Open Delivery "${memberGroup.name}"`}
+                            className="mt-0.5 text-[11px] font-mono text-[var(--pt-primary-light,#C084FC)] hover:underline truncate max-w-full text-left cursor-pointer block tabular-nums"
+                            title={`Open Delivery "${memberGroup.group.name}"`}
                           >
-                            Delivery: {memberGroup.name} · {memberGroup.deliveryIds.length} invoices
+                            Group: {memberGroup.group.name} · {memberGroup.receivedParts}/{memberGroup.totalParts} parts ({memberGroup.pct}%) · {memberGroup.docketCount} {memberGroup.docketCount === 1 ? 'invoice' : 'invoices'}
                           </button>
                         )}
                       </div>

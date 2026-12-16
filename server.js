@@ -3098,17 +3098,322 @@ function isIgnoredNonPartQrPayload(rawPayload) {
   return IGNORED_NON_PART_QR_PAYLOAD_SET.has(trimmed);
 }
 
+// src/utils/partMatching.ts
+var GENERIC_PART_DESCRIPTIONS = /* @__PURE__ */ new Set([
+  "LASER CUT PART",
+  "UNSPECIFIED PART",
+  "UNLISTED PART",
+  "PART",
+  "N/A",
+  "NA",
+  "NONE",
+  "-"
+]);
+var INVISIBLE_FORMAT_CHARS_RE = /[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\uFFF9-\uFFFB]/g;
+var UNICODE_DASHES_RE = /[\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]/g;
+var UNICODE_SPACES_RE = /[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/g;
+var AIM_SYMBOLOGY_PREFIX_RE = /^\](?:[CdeEfGIpQqRSXZ][0-9A-Za-z])/;
+var UNAMBIGUOUS_LABEL_PREFIX_RE = /^(?:CLIENT\s+PART\s+(?:CODE|NO\.?|NUMBER)|PART\s*(?:NUMBER|NO\.?|CODE|#)|DRAWING\s*(?:NO\.?|NUMBER)|DWG\s*(?:NO\.?|NUMBER)|ITEM\s*(?:CODE|NUMBER|NO\.?)|P\s*\/\s*N|PN|P\.N\.|CODE)\s*(?:[:=#]\s*|\s+)(?=[A-Z0-9])/i;
+var EXPLICIT_PART_COLON_PREFIX_RE = /^PART\s*[:=#]\s*(?=[A-Z0-9])/i;
+function sanitizeStoredPartText(raw) {
+  if (!raw) return "";
+  return String(raw).normalize("NFKC").replace(INVISIBLE_FORMAT_CHARS_RE, "").replace(UNICODE_SPACES_RE, " ").replace(UNICODE_DASHES_RE, "-").replace(/[\x00-\x1F\x7F]+/g, " ").replace(/\s+/g, " ").trim();
+}
+function sanitizeScannedPayload(raw) {
+  if (!raw) return "";
+  let text = String(raw).normalize("NFKC").replace(INVISIBLE_FORMAT_CHARS_RE, "").replace(/\r\n?/g, "\n").replace(/[\x00-\x09\x0B\x0C\x0E-\x1F\x7F]+/g, " ").replace(UNICODE_SPACES_RE, " ").replace(UNICODE_DASHES_RE, "-").trim();
+  if (AIM_SYMBOLOGY_PREFIX_RE.test(text)) {
+    const stripped = text.replace(AIM_SYMBOLOGY_PREFIX_RE, "").trim();
+    if (stripped.length > 0) {
+      text = stripped;
+    }
+  }
+  text = text.replace(/^\*+|\*+$/g, "").trim();
+  return text;
+}
+function normalizePartCodeForMatch(raw) {
+  const cleaned = sanitizeScannedPayload(raw);
+  if (!cleaned) return "";
+  return cleaned.toUpperCase().replace(/\s*-\s*/g, "-").replace(/\s*\/\s*/g, "/").replace(/\s*_\s*/g, "_").replace(/\s+/g, " ").trim();
+}
+function stripUnambiguousPartLabelPrefix(normUpper) {
+  let current = normUpper.trim();
+  for (let i = 0; i < 2; i++) {
+    let next = current;
+    if (UNAMBIGUOUS_LABEL_PREFIX_RE.test(next)) {
+      next = next.replace(UNAMBIGUOUS_LABEL_PREFIX_RE, "").trim();
+    } else if (EXPLICIT_PART_COLON_PREFIX_RE.test(next)) {
+      next = next.replace(EXPLICIT_PART_COLON_PREFIX_RE, "").trim();
+    }
+    if (next === current || !next) break;
+    current = next;
+  }
+  return current;
+}
+function extractCandidateTokensFromPayload(rawInput) {
+  const cleaned = sanitizeScannedPayload(rawInput);
+  if (!cleaned) return [];
+  const candidates = [];
+  const seen = /* @__PURE__ */ new Set();
+  const addCandidate = (val) => {
+    const norm = normalizePartCodeForMatch(val);
+    if (!norm) return;
+    if (!seen.has(norm)) {
+      seen.add(norm);
+      candidates.push(norm);
+    }
+    const labelStripped = stripUnambiguousPartLabelPrefix(norm);
+    if (labelStripped && !seen.has(labelStripped)) {
+      seen.add(labelStripped);
+      candidates.push(labelStripped);
+    }
+  };
+  addCandidate(cleaned);
+  if (cleaned.startsWith("{") && cleaned.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(cleaned);
+      if (parsed && typeof parsed === "object") {
+        const walk = (obj) => {
+          if (typeof obj === "string" || typeof obj === "number") {
+            addCandidate(String(obj));
+          } else if (Array.isArray(obj)) {
+            obj.forEach(walk);
+          } else if (obj && typeof obj === "object") {
+            Object.values(obj).forEach(walk);
+          }
+        };
+        walk(parsed);
+      }
+    } catch {
+    }
+  }
+  const segments = cleaned.split(/[\n\r;|,]+/);
+  if (segments.length > 1) {
+    for (const seg of segments) {
+      const trimmed = seg.trim();
+      if (!trimmed) continue;
+      addCandidate(trimmed);
+      const kvMatch = trimmed.match(/^([A-Za-z0-9_.\s/#-]{1,32})\s*[:=]\s*(.+)$/);
+      if (kvMatch && kvMatch[2]) {
+        addCandidate(kvMatch[2]);
+      }
+    }
+  } else {
+    const kvMatch = cleaned.match(/^([A-Za-z0-9_.\s/#-]{1,32})\s*[:=]\s*(.+)$/);
+    if (kvMatch && kvMatch[2]) {
+      addCandidate(kvMatch[2]);
+    }
+  }
+  return candidates;
+}
+function matchesSeparatorAgnostic(normTarget, normCand) {
+  const strippedTarget = normTarget.replace(/[^A-Z0-9]/g, "");
+  const strippedCand = normCand.replace(/[^A-Z0-9]/g, "");
+  if (!strippedTarget || !strippedCand) return false;
+  if (strippedTarget !== strippedCand) return false;
+  if (strippedTarget.length >= 4) return true;
+  return strippedTarget.length >= 2 && /[A-Z]/.test(strippedTarget);
+}
+function containsAsToken(haystackNorm, needleNorm) {
+  if (!needleNorm || needleNorm.length < 3 || !haystackNorm.includes(needleNorm)) {
+    return false;
+  }
+  const escaped = needleNorm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const tokenRegex = new RegExp(`(?:^|[^A-Z0-9-])${escaped}(?:$|[^A-Z0-9-])`, "i");
+  return tokenRegex.test(haystackNorm);
+}
+function doesPartNumberMatchPayload(part, rawInput) {
+  const partNumNorm = normalizePartCodeForMatch(part.partNumber);
+  if (!partNumNorm) return false;
+  const revNorm = normalizePartCodeForMatch(part.revision || "");
+  const partVariants = [partNumNorm];
+  if (revNorm) {
+    partVariants.push(
+      `${partNumNorm}-${revNorm}`,
+      `${partNumNorm} ${revNorm}`,
+      `${partNumNorm} REV ${revNorm}`,
+      `${partNumNorm}/${revNorm}`,
+      `${partNumNorm}${revNorm}`
+    );
+  }
+  const candidates = extractCandidateTokensFromPayload(rawInput);
+  if (candidates.length === 0) return false;
+  for (const cand of candidates) {
+    for (const variant of partVariants) {
+      if (cand === variant) return true;
+      if (matchesSeparatorAgnostic(variant, cand)) return true;
+    }
+  }
+  const fullNorm = normalizePartCodeForMatch(rawInput);
+  if (containsAsToken(fullNorm, partNumNorm)) return true;
+  return false;
+}
+function doesDescriptionMatchPayload(part, rawInput) {
+  const descNorm = normalizePartCodeForMatch(part.description || "");
+  if (!descNorm || descNorm.length < 2) return false;
+  if (GENERIC_PART_DESCRIPTIONS.has(descNorm)) return false;
+  const candidates = extractCandidateTokensFromPayload(rawInput);
+  if (candidates.length === 0) return false;
+  for (const cand of candidates) {
+    if (descNorm === cand) return true;
+    if (matchesSeparatorAgnostic(descNorm, cand)) return true;
+  }
+  const fullNorm = normalizePartCodeForMatch(rawInput);
+  if (descNorm.length >= 4 && containsAsToken(fullNorm, descNorm)) {
+    return true;
+  }
+  return false;
+}
+function parseBarcodeDocketNo(rawCode) {
+  const trimmed = normalizePartCodeForMatch(rawCode);
+  if (!trimmed) {
+    return { hasDashFormat: false, prefix: "", rawAfterDash: "", numericNo: null };
+  }
+  const explicitPrefixMatch = trimmed.match(
+    /^(NO\.?|ITM|ITEM|LINE|POS|BC|BAR)\s*[-:]\s*0*(\d+)(?:\s*[-/]\s*\d+)?$/i
+  );
+  if (explicitPrefixMatch) {
+    const prefix = explicitPrefixMatch[1].trim();
+    const afterDashDigits = explicitPrefixMatch[2];
+    const numericNo = parseInt(afterDashDigits, 10);
+    return {
+      hasDashFormat: true,
+      prefix,
+      rawAfterDash: afterDashDigits,
+      numericNo: Number.isNaN(numericNo) ? null : numericNo
+    };
+  }
+  const lastDashMatch = trimmed.match(/^([A-Z0-9._/\-\s]+?)\s*-\s*0*(\d{1,4})$/);
+  if (lastDashMatch) {
+    const prefix = lastDashMatch[1].trim();
+    const afterDashDigits = lastDashMatch[2];
+    const numericNo = parseInt(afterDashDigits, 10);
+    const digitCountInPrefix = (prefix.match(/\d/g) || []).length;
+    if (digitCountInPrefix >= 2 && !Number.isNaN(numericNo) && numericNo > 0) {
+      return {
+        hasDashFormat: true,
+        prefix,
+        rawAfterDash: afterDashDigits,
+        numericNo
+      };
+    }
+  }
+  const embeddedMatch = trimmed.match(/(\d{3,12})\s*-\s*0*(\d{1,4})\b/);
+  if (embeddedMatch) {
+    const prefix = embeddedMatch[1];
+    const afterDashDigits = embeddedMatch[2];
+    const numericNo = parseInt(afterDashDigits, 10);
+    return {
+      hasDashFormat: true,
+      prefix,
+      rawAfterDash: afterDashDigits,
+      numericNo: Number.isNaN(numericNo) ? null : numericNo
+    };
+  }
+  if (/^\d{1,4}$/.test(trimmed)) {
+    const numericNo = parseInt(trimmed, 10);
+    return {
+      hasDashFormat: false,
+      prefix: "",
+      rawAfterDash: trimmed,
+      numericNo: Number.isNaN(numericNo) ? null : numericNo
+    };
+  }
+  return {
+    hasDashFormat: false,
+    prefix: "",
+    rawAfterDash: "",
+    numericNo: null
+  };
+}
+function getPartDocketNumericNo(part) {
+  const rawItem = normalizePartCodeForMatch(part.itemNumber || "");
+  const isExpandedPiece = /\(Piece\s+\d+\s+of\s+\d+\)/i.test(part.description || "");
+  if (rawItem) {
+    if (/^\d+$/.test(rawItem)) {
+      const n = parseInt(rawItem, 10);
+      if (!Number.isNaN(n) && n < 8e3) return n;
+    }
+    const prefixMatch = rawItem.match(
+      /^(?:ITM|ITEM|LINE|POS|NO\.?|#)\s*[-:]?\s*0*(\d+)(?:-\d+)?$/i
+    );
+    if (prefixMatch) {
+      const n = parseInt(prefixMatch[1], 10);
+      if (!Number.isNaN(n) && n < 8e3) return n;
+    }
+    if (isExpandedPiece) {
+      const pieceMatch = rawItem.match(/^0*(\d+)-\d+$/);
+      if (pieceMatch) {
+        const n = parseInt(pieceMatch[1], 10);
+        if (!Number.isNaN(n)) return n;
+      }
+    }
+    const parsedFromItem = parseBarcodeDocketNo(rawItem);
+    if (parsedFromItem && parsedFromItem.numericNo !== null) {
+      return parsedFromItem.numericNo;
+    }
+  }
+  return typeof part.docketLineIndex === "number" && part.docketLineIndex > 0 ? part.docketLineIndex : null;
+}
+function doesItemNumberMatchInput(part, rawInput) {
+  const normInput = normalizePartCodeForMatch(rawInput);
+  if (!normInput) return false;
+  const partIdNorm = normalizePartCodeForMatch(part.id || "");
+  if (partIdNorm && partIdNorm === normInput) return true;
+  const itemNorm = normalizePartCodeForMatch(part.itemNumber || "");
+  if (!itemNorm) return false;
+  if (itemNorm === normInput) return true;
+  const strippedItem = itemNorm.replace(/^(?:ITM|ITEM|LINE|NO\.?)\s*[-:]?\s*0*/i, "").trim();
+  const strippedInput = normInput.replace(/^(?:ITM|ITEM|LINE|NO\.?)\s*[-:]?\s*0*/i, "").trim();
+  if (strippedItem && strippedInput && strippedItem === strippedInput) {
+    return true;
+  }
+  if (/^\d+$/.test(itemNorm) && /^\d+$/.test(normInput)) {
+    return parseInt(itemNorm, 10) === parseInt(normInput, 10);
+  }
+  return false;
+}
+function matchPartsListCanonical(parts, rawCode) {
+  const cleaned = sanitizeScannedPayload(rawCode);
+  if (!cleaned || parts.length === 0) return [];
+  const parsedBarcode = parseBarcodeDocketNo(cleaned);
+  const exactMatches = [];
+  const docketNoMatches = [];
+  for (const part of parts) {
+    if (doesPartNumberMatchPayload(part, cleaned)) {
+      exactMatches.push({ part, matchMode: "exact-part" });
+      continue;
+    }
+    if (doesItemNumberMatchInput(part, cleaned)) {
+      exactMatches.push({ part, matchMode: "exact-item" });
+      continue;
+    }
+    if (doesDescriptionMatchPayload(part, cleaned)) {
+      exactMatches.push({ part, matchMode: "exact-description" });
+      continue;
+    }
+    if (parsedBarcode.numericNo !== null) {
+      const partDocketNo = getPartDocketNumericNo(part);
+      if (partDocketNo !== null && partDocketNo === parsedBarcode.numericNo) {
+        docketNoMatches.push({ part, matchMode: "docket-no" });
+      }
+    }
+  }
+  return exactMatches.length > 0 ? exactMatches : docketNoMatches;
+}
+
 // src/server/api/palletTrackDbService.ts
 var PalletTrackDbService = class _PalletTrackDbService {
+  constructor(db, options) {
+    this.schemaInitPromise = null;
+    this.db = db;
+    this.defaultSuperAdminPin = options?.defaultSuperAdminPin;
+  }
   static {
     this.DEFAULT_BUSINESS_ID = "biz_default";
   }
   static {
     this.DEFAULT_BUSINESS_NAME = "Default Workshop";
-  }
-  constructor(db, options) {
-    this.db = db;
-    this.defaultSuperAdminPin = options?.defaultSuperAdminPin;
   }
   requireBusinessId(businessId) {
     const clean = (businessId || "").trim();
@@ -3447,11 +3752,15 @@ var PalletTrackDbService = class _PalletTrackDbService {
       const recQty = Math.max(0, Math.round(Number(p.receivedQuantity ?? 0)));
       const status = p.status === "received" || recQty > 0 ? "received" : "outstanding";
       const verStatus = status === "received" ? recQty === reqQty ? "verified" : "quantity_mismatch" : "unscanned";
+      const cleanPartNo = sanitizeStoredPartText(p.partNumber).toUpperCase();
+      const cleanItemNo = sanitizeStoredPartText(p.itemNumber) || String(lineIndex);
+      const cleanDesc = sanitizeStoredPartText(p.description) || `Part ${cleanPartNo}`;
+      const cleanRev = p.revision ? sanitizeStoredPartText(p.revision) || null : null;
       const originalOcrObj = p.originalOcrValues || {
-        partNumber: p.partNumber.trim().toUpperCase(),
-        itemNumber: p.itemNumber.trim(),
-        description: p.description.trim(),
-        revision: p.revision ? String(p.revision).trim() : void 0,
+        partNumber: cleanPartNo,
+        itemNumber: cleanItemNo,
+        description: cleanDesc,
+        revision: cleanRev || void 0,
         quantity: reqQty
       };
       stmts.push(
@@ -3468,11 +3777,11 @@ var PalletTrackDbService = class _PalletTrackDbService {
           partId,
           bizId,
           id,
-          p.partNumber.trim().toUpperCase(),
-          p.itemNumber.trim(),
+          cleanPartNo,
+          cleanItemNo,
           lineIndex,
-          p.description.trim(),
-          p.revision ? String(p.revision).trim() : null,
+          cleanDesc,
+          cleanRev,
           reqQty,
           recQty,
           verStatus,
@@ -3624,7 +3933,7 @@ var PalletTrackDbService = class _PalletTrackDbService {
     if (!delivery) {
       throw new Error(`Delivery not found: ${deliveryId}`);
     }
-    const partNumber = String(input.partNumber || "").trim().toUpperCase();
+    const partNumber = sanitizeStoredPartText(input.partNumber).toUpperCase();
     if (!partNumber) {
       throw new Error("Part Number is required when adding a part.");
     }
@@ -3649,10 +3958,10 @@ var PalletTrackDbService = class _PalletTrackDbService {
       return Number.isNaN(parsed) ? max : Math.max(max, parsed);
     }, 0);
     const nextIndex = maxLineIndex + 1;
-    const explicitItemNumber = String(input.itemNumber || "").trim();
+    const explicitItemNumber = sanitizeStoredPartText(input.itemNumber);
     const itemNumber = explicitItemNumber || String(Math.max(nextIndex, maxItemNum + 1));
-    const description = String(input.description || "").trim() || `Part ${partNumber}`;
-    const revision = input.revision ? String(input.revision).trim() : null;
+    const description = sanitizeStoredPartText(input.description) || `Part ${partNumber}`;
+    const revision = input.revision ? sanitizeStoredPartText(input.revision) || null : null;
     const palletNumber = input.palletNumber !== void 0 && input.palletNumber !== null && String(input.palletNumber).trim() !== "" ? String(input.palletNumber).trim() : null;
     if (!input.allowDuplicatePartNumber) {
       const duplicatePart = existingList.find(
@@ -3755,16 +4064,16 @@ var PalletTrackDbService = class _PalletTrackDbService {
         "Forbidden: Supervisor or Administrator approval is required to edit a part that has already been scanned."
       );
     }
-    const newPartNumber = updates.partNumber !== void 0 ? String(updates.partNumber).trim().toUpperCase() : existing.part_number;
+    const newPartNumber = updates.partNumber !== void 0 ? sanitizeStoredPartText(updates.partNumber).toUpperCase() : existing.part_number;
     if (!newPartNumber) {
       throw new Error("Part Number cannot be empty.");
     }
     if (newPartNumber.length > 120) {
       throw new Error("Part Number cannot exceed 120 characters.");
     }
-    const newItemNumber = updates.itemNumber !== void 0 ? String(updates.itemNumber).trim() || existing.item_number : existing.item_number;
-    const newDescription = updates.description !== void 0 ? String(updates.description).trim() : existing.description;
-    const newRevision = updates.revision !== void 0 ? updates.revision ? String(updates.revision).trim() : null : existing.revision || null;
+    const newItemNumber = updates.itemNumber !== void 0 ? sanitizeStoredPartText(updates.itemNumber) || existing.item_number : existing.item_number;
+    const newDescription = updates.description !== void 0 ? sanitizeStoredPartText(updates.description) : existing.description;
+    const newRevision = updates.revision !== void 0 ? updates.revision ? sanitizeStoredPartText(updates.revision) || null : null : existing.revision || null;
     const effectivePalletForDup = updates.palletNumber !== void 0 ? updates.palletNumber !== null && String(updates.palletNumber).trim() !== "" ? String(updates.palletNumber).trim() : null : existing.pallet_number || null;
     if (!updates.allowDuplicatePartNumber && (newPartNumber !== existing.part_number || (newRevision || "") !== (existing.revision || "") || (effectivePalletForDup || "") !== (existing.pallet_number || ""))) {
       const otherRowsRes = await this.db.prepare(
@@ -3998,7 +4307,7 @@ var PalletTrackDbService = class _PalletTrackDbService {
     const validatedBatchItems = [];
     for (let i = 0; i < partsInput.length; i++) {
       const p = partsInput[i];
-      const cleanPartNo = String(p?.partNumber || "").trim().toUpperCase();
+      const cleanPartNo = sanitizeStoredPartText(p?.partNumber).toUpperCase();
       if (!cleanPartNo) {
         throw new Error(`Row ${i + 1}: All parts must have a non-empty Part Number.`);
       }
@@ -4011,13 +4320,13 @@ var PalletTrackDbService = class _PalletTrackDbService {
           `Row ${i + 1}: Invalid quantity for part ${cleanPartNo}: must be between 1 and 100,000.`
         );
       }
-      const normRev = p.revision ? String(p.revision).trim() : null;
-      const normPallet = p.palletNumber !== void 0 && p.palletNumber !== null && String(p.palletNumber).trim() !== "" ? String(p.palletNumber).trim() : null;
+      const normRev = p.revision ? sanitizeStoredPartText(p.revision) || null : null;
+      const normPallet = p.palletNumber !== void 0 && p.palletNumber !== null && String(p.palletNumber).trim() !== "" ? sanitizeStoredPartText(String(p.palletNumber)) || null : null;
       if (!p.allowDuplicatePartNumber) {
         const conflict = validatedBatchItems.find(
           (prev) => this.isSamePartConflict(prev, {
             partNumber: cleanPartNo,
-            explicitItemNumber: p.itemNumber ? String(p.itemNumber).trim() : null,
+            explicitItemNumber: p.itemNumber ? sanitizeStoredPartText(p.itemNumber) : null,
             revision: normRev,
             palletNumber: normPallet
           })
@@ -4030,7 +4339,7 @@ var PalletTrackDbService = class _PalletTrackDbService {
       }
       validatedBatchItems.push({
         partNumber: cleanPartNo,
-        itemNumber: p.itemNumber ? String(p.itemNumber).trim() : null,
+        itemNumber: p.itemNumber ? sanitizeStoredPartText(p.itemNumber) : null,
         revision: normRev,
         palletNumber: normPallet
       });
@@ -4071,10 +4380,10 @@ var PalletTrackDbService = class _PalletTrackDbService {
       const item = partsInput[idx];
       const existing = item.id ? existingById.get(item.id) : void 0;
       if (existing) {
-        const cleanPartNo = String(item.partNumber).trim().toUpperCase();
-        const cleanItemNo = String(item.itemNumber ?? existing.item_number).trim() || existing.item_number;
-        const cleanDesc = String(item.description ?? existing.description).trim();
-        const cleanRev = item.revision ? String(item.revision).trim() : null;
+        const cleanPartNo = sanitizeStoredPartText(item.partNumber).toUpperCase();
+        const cleanItemNo = sanitizeStoredPartText(item.itemNumber ?? existing.item_number) || existing.item_number;
+        const cleanDesc = sanitizeStoredPartText(item.description ?? existing.description);
+        const cleanRev = item.revision ? sanitizeStoredPartText(item.revision) || null : null;
         const cleanQty = Math.max(1, Math.round(Number(item.quantity ?? existing.required_quantity)));
         const cleanPallet = item.palletNumber !== void 0 && item.palletNumber !== null && String(item.palletNumber).trim() !== "" ? String(item.palletNumber).trim() : null;
         const cleanMat = item.material ? String(item.material).trim() : null;
@@ -4162,10 +4471,10 @@ var PalletTrackDbService = class _PalletTrackDbService {
           );
         }
       } else {
-        const cleanPartNo = String(item.partNumber).trim().toUpperCase();
-        const cleanItemNo = String(item.itemNumber || idx + 1).trim();
-        const cleanDesc = String(item.description || "").trim() || `Part ${cleanPartNo}`;
-        const cleanRev = item.revision ? String(item.revision).trim() : null;
+        const cleanPartNo = sanitizeStoredPartText(item.partNumber).toUpperCase();
+        const cleanItemNo = sanitizeStoredPartText(item.itemNumber) || String(idx + 1);
+        const cleanDesc = sanitizeStoredPartText(item.description) || `Part ${cleanPartNo}`;
+        const cleanRev = item.revision ? sanitizeStoredPartText(item.revision) || null : null;
         const cleanQty = Math.max(1, Math.round(Number(item.quantity ?? 1)));
         const partId = item.id || `part_${deliveryId}_manual_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
         const scanId = `ev_${Date.now()}_add_${idx}_${Math.random().toString(36).slice(2, 6)}`;
@@ -4234,36 +4543,15 @@ var PalletTrackDbService = class _PalletTrackDbService {
       delivery: updatedDelivery
     };
   }
-  static {
-    this.partReceiveLocks = /* @__PURE__ */ new Map();
-  }
   /**
    * Update received quantity for a specific part with atomic scan logging,
-   * idempotency key deduplication, per-part concurrency serialization, and
-   * strict SQL-level race-condition protection.
+   * idempotency key deduplication, and SQL Compare-And-Swap concurrency protection.
+   * Deliberately avoids module-level Promise locks so requests remain strictly isolated
+   * in Cloudflare Workers.
    */
   async updatePartReceivedQuantity(deliveryId, partId, input, businessId) {
     const bizId = this.requireBusinessId(businessId);
-    const lockKey = `${bizId}:${deliveryId}:${partId}`;
-    const prevLock = _PalletTrackDbService.partReceiveLocks.get(lockKey) || Promise.resolve();
-    let releaseLock;
-    const currentLock = new Promise((resolve) => {
-      releaseLock = resolve;
-    });
-    _PalletTrackDbService.partReceiveLocks.set(
-      lockKey,
-      prevLock.then(() => currentLock).catch(() => currentLock)
-    );
-    await prevLock.catch(() => {
-    });
-    try {
-      return await this.executeUpdatePartReceivedQuantityAtomic(deliveryId, partId, input, bizId);
-    } finally {
-      releaseLock();
-      if (_PalletTrackDbService.partReceiveLocks.get(lockKey) === currentLock) {
-        _PalletTrackDbService.partReceiveLocks.delete(lockKey);
-      }
-    }
+    return await this.executeUpdatePartReceivedQuantityAtomic(deliveryId, partId, input, bizId);
   }
   /**
    * Delete a delivery and its associated parts, scan events, M1 sync rows, and docket group links atomically
@@ -4696,9 +4984,6 @@ var PalletTrackDbService = class _PalletTrackDbService {
     ]);
     return { deleted: true, id: groupId, name: existing.name };
   }
-  normalizePartMatchCode(raw) {
-    return String(raw || "").trim().toUpperCase().replace(/^P(?:ART)?\s*[:#-]?\s*/i, "").trim();
-  }
   /**
    * Scan a part code against a manually curated Docket Group.
    * Strictly tenant-scoped to `businessId`.
@@ -4716,7 +5001,7 @@ var PalletTrackDbService = class _PalletTrackDbService {
         message: `Group "${group.name}" has no dockets assigned.`
       };
     }
-    const cleanCode = String(input.code || "").trim();
+    const cleanCode = sanitizeScannedPayload(input.code);
     if (!cleanCode) {
       throw new Error("Scanned code is required.");
     }
@@ -4773,48 +5058,25 @@ var PalletTrackDbService = class _PalletTrackDbService {
       `SELECT * FROM delivery_parts WHERE business_id = ? AND delivery_id IN (${placeholders}) ORDER BY docket_line_index ASC`
     ).bind(bizId, ...group.deliveryIds).all();
     const delById = new Map((deliveriesRes.results || []).map((d) => [d.id, d]));
-    const normUpper = cleanCode.toUpperCase();
-    const normCode = this.normalizePartMatchCode(cleanCode);
-    const barcodeIdxMatch = cleanCode.match(/^\d{4,10}-(\d{1,5})$/);
-    const docketNoSuffix = barcodeIdxMatch ? String(parseInt(barcodeIdxMatch[1], 10)) : null;
-    const genericDescriptions = /* @__PURE__ */ new Set([
-      "LASER CUT PART",
-      "UNSPECIFIED PART",
-      "UNLISTED PART",
-      "PART",
-      "N/A",
-      "NONE"
-    ]);
-    const candidates = [];
-    for (const part of partsRes.results || []) {
-      const del = delById.get(part.delivery_id);
-      if (!del) continue;
-      const pNorm = this.normalizePartMatchCode(part.part_number);
-      const pRawUpper = String(part.part_number || "").trim().toUpperCase();
-      const descRawUpper = String(part.description || "").trim().toUpperCase().replace(/\s+/g, " ");
-      const descNorm = this.normalizePartMatchCode(part.description || "");
-      const itemNorm = String(part.item_number || "").trim();
-      let matchedMode = null;
-      if (pRawUpper === normUpper || normCode && pNorm === normCode) {
-        matchedMode = "exact-part";
-      } else if (docketNoSuffix && itemNorm === docketNoSuffix) {
-        matchedMode = "docket-no";
-      } else if (itemNorm === cleanCode) {
-        matchedMode = "exact-item";
-      } else if (descRawUpper && !genericDescriptions.has(descRawUpper) && (descRawUpper === normUpper || normCode.length >= 4 && descNorm === normCode)) {
-        matchedMode = "exact-description";
-      }
-      if (matchedMode) {
-        candidates.push({
-          deliveryId: del.id,
-          docketNumber: del.docket_number,
-          deliveryName: del.name || void 0,
-          supplier: del.supplier,
-          part,
-          matchedMode
-        });
-      }
-    }
+    const canonicalInputs = (partsRes.results || []).filter((part) => delById.has(part.delivery_id)).map((part) => ({
+      id: part.id,
+      partNumber: part.part_number,
+      itemNumber: part.item_number,
+      docketLineIndex: part.docket_line_index,
+      description: part.description,
+      revision: part.revision,
+      row: part,
+      del: delById.get(part.delivery_id)
+    }));
+    const matchedCanonical = matchPartsListCanonical(canonicalInputs, cleanCode);
+    const candidates = matchedCanonical.map(({ part: item, matchMode }) => ({
+      deliveryId: item.del.id,
+      docketNumber: item.del.docket_number,
+      deliveryName: item.del.name || void 0,
+      supplier: item.del.supplier,
+      part: item.row,
+      matchedMode: matchMode
+    }));
     if (candidates.length === 0) {
       return {
         status: "not_found",
@@ -5001,20 +5263,15 @@ var PalletTrackDbService = class _PalletTrackDbService {
     // ==========================================
     this.verifiedDbs = /* @__PURE__ */ new WeakSet();
   }
-  static {
-    this.inFlightSchemaInit = /* @__PURE__ */ new WeakMap();
-  }
   async ensureSchemaReady() {
     if (_PalletTrackDbService.verifiedDbs.has(this.db)) return;
-    const existingPromise = _PalletTrackDbService.inFlightSchemaInit.get(this.db);
-    if (existingPromise) {
-      return existingPromise;
+    if (this.schemaInitPromise) {
+      return this.schemaInitPromise;
     }
-    const initPromise = this.runSchemaBootstrap().finally(() => {
-      _PalletTrackDbService.inFlightSchemaInit.delete(this.db);
+    this.schemaInitPromise = this.runSchemaBootstrap().finally(() => {
+      this.schemaInitPromise = null;
     });
-    _PalletTrackDbService.inFlightSchemaInit.set(this.db, initPromise);
-    return initPromise;
+    return this.schemaInitPromise;
   }
   async probeSchemaColumns() {
     try {
@@ -8011,9 +8268,6 @@ var PalletTrackRealtimeBroker = class {
     this.heartbeatTimer = null;
     this.disableIntervalTimer = Boolean(options?.disableIntervalTimer);
   }
-  setDurableObjectForwarder(fn) {
-    this.durableObjectForwarder = fn;
-  }
   getConnectedClientCount(businessId) {
     if (!businessId) return this.clients.size;
     let count = 0;
@@ -8075,7 +8329,13 @@ var PalletTrackRealtimeBroker = class {
       set.add(deliveryId);
     };
     for (const [connId, client] of this.clients.entries()) {
-      if (client.socket.readyState !== WS_OPEN || nowMs - client.lastPongMs > STALE_CONNECTION_TIMEOUT_MS) {
+      let isOpen = false;
+      try {
+        isOpen = client.socket.readyState === WS_OPEN;
+      } catch {
+        isOpen = false;
+      }
+      if (!isOpen || nowMs - client.lastPongMs > STALE_CONNECTION_TIMEOUT_MS) {
         markAffected(client.businessId, client.activeDeliveryId);
         try {
           client.socket.close(4e3, "Heartbeat timeout");
@@ -8147,42 +8407,47 @@ var PalletTrackRealtimeBroker = class {
       presence: this.getPresenceSummary(cleanBizId, initialDeliveryId || null),
       timestamp: nowIso
     });
-    if (db) {
-      this.lastDb = db;
-      this.getLatestSequenceNumber(db, cleanBizId).then(async (latestDbSeq) => {
-        if (typeof lastSeq === "number" && lastSeq > 0 && latestDbSeq > lastSeq) {
-          const missedEvents = await this.getEventsSince(
-            db,
-            cleanBizId,
-            lastSeq,
-            initialDeliveryId || void 0
-          );
-          if (missedEvents.length > 0) {
-            this.safeSend(socket, {
-              type: "sync_catchup",
-              businessId: cleanBizId,
-              sinceSeq: lastSeq,
-              latestSeq: latestDbSeq,
-              presence: this.getPresenceSummary(cleanBizId, initialDeliveryId || null),
-              events: missedEvents,
-              timestamp: (/* @__PURE__ */ new Date()).toISOString()
-            });
-          }
-        } else if (latestDbSeq > 0) {
-          this.safeSend(socket, {
-            type: "pong",
-            timestamp: (/* @__PURE__ */ new Date()).toISOString(),
-            latestSeq: latestDbSeq
-          });
-        }
-      }).catch(() => {
-      });
-    }
     this.broadcastPresenceUpdate(cleanBizId, initialDeliveryId || null);
     if (initialDeliveryId) {
       this.broadcastPresenceUpdate(cleanBizId, null);
     }
+    void lastSeq;
+    void db;
     return connectionId;
+  }
+  async syncClientCatchup(connectionId, db, lastSeq, initialDeliveryId) {
+    const client = this.clients.get(connectionId);
+    if (!client) return;
+    const cleanBizId = client.businessId;
+    try {
+      const latestDbSeq = await this.getLatestSequenceNumber(db, cleanBizId);
+      if (typeof lastSeq === "number" && lastSeq > 0 && latestDbSeq > lastSeq) {
+        const missedEvents = await this.getEventsSince(
+          db,
+          cleanBizId,
+          lastSeq,
+          initialDeliveryId || void 0
+        );
+        if (missedEvents.length > 0) {
+          this.safeSend(client.socket, {
+            type: "sync_catchup",
+            businessId: cleanBizId,
+            sinceSeq: lastSeq,
+            latestSeq: latestDbSeq,
+            presence: this.getPresenceSummary(cleanBizId, initialDeliveryId || null),
+            events: missedEvents,
+            timestamp: (/* @__PURE__ */ new Date()).toISOString()
+          });
+        }
+      } else if (latestDbSeq > 0) {
+        this.safeSend(client.socket, {
+          type: "pong",
+          timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+          latestSeq: latestDbSeq
+        });
+      }
+    } catch {
+    }
   }
   unregisterClient(connectionId) {
     const existing = this.clients.get(connectionId);
@@ -8366,7 +8631,6 @@ var PalletTrackRealtimeBroker = class {
       }
       case "sync_request": {
         if (!db) break;
-        this.lastDb = db;
         const sinceSeq = Math.max(0, Number(msg.sinceSeq) || 0);
         const deliveryId = typeof msg.deliveryId === "string" && msg.deliveryId.trim() ? msg.deliveryId.trim() : void 0;
         const missedEvents = await this.getEventsSince(db, bizId, sinceSeq, deliveryId);
@@ -8389,9 +8653,18 @@ var PalletTrackRealtimeBroker = class {
    */
   getPresenceSummary(businessId, deliveryId = null) {
     const allDevices = [];
-    for (const client of this.clients.values()) {
+    for (const [connId, client] of this.clients.entries()) {
       if (client.businessId !== businessId) continue;
-      if (client.socket.readyState !== WS_OPEN) continue;
+      let isOpen = false;
+      try {
+        isOpen = client.socket.readyState === WS_OPEN;
+      } catch {
+        isOpen = false;
+      }
+      if (!isOpen) {
+        this.clients.delete(connId);
+        continue;
+      }
       allDevices.push({
         connectionId: client.connectionId,
         businessId: client.businessId,
@@ -8437,9 +8710,18 @@ var PalletTrackRealtimeBroker = class {
    */
   broadcastPresenceUpdate(businessId, deliveryId = null) {
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-    for (const client of this.clients.values()) {
+    for (const [connId, client] of this.clients.entries()) {
       if (client.businessId !== businessId) continue;
-      if (client.socket.readyState !== WS_OPEN) continue;
+      let isOpen = false;
+      try {
+        isOpen = client.socket.readyState === WS_OPEN;
+      } catch {
+        isOpen = false;
+      }
+      if (!isOpen) {
+        this.clients.delete(connId);
+        continue;
+      }
       if (deliveryId !== null && client.activeDeliveryId !== deliveryId) {
         continue;
       }
@@ -8463,7 +8745,7 @@ var PalletTrackRealtimeBroker = class {
    * Persist an authoritative business-scoped event to `realtime_events` and broadcast
    * strictly to connected clients in the same `businessId`.
    */
-  async publishEvent(db, input) {
+  async publishEvent(db, input, publishOptions) {
     const bizId = (input.businessId || "").trim();
     if (!bizId) {
       throw new Error("businessId is required to publish a realtime event.");
@@ -8502,8 +8784,10 @@ var PalletTrackRealtimeBroker = class {
       }
       this.bumpBusinessSeq(bizId, seq);
       if (seq % 200 === 0 && seq > 2e3) {
-        db.prepare("DELETE FROM realtime_events WHERE seq < ?").bind(seq - 2e3).run().catch(() => {
-        });
+        try {
+          await db.prepare("DELETE FROM realtime_events WHERE seq < ?").bind(seq - 2e3).run();
+        } catch {
+        }
       }
     } catch (err) {
       console.warn("Realtime event persistence fallback notice:", err);
@@ -8547,9 +8831,11 @@ var PalletTrackRealtimeBroker = class {
       payload: input.payload || {}
     };
     this.broadcastEvent(event);
-    if (this.durableObjectForwarder) {
-      this.durableObjectForwarder(event).catch(() => {
-      });
+    if (publishOptions?.forwardEvent) {
+      try {
+        await publishOptions.forwardEvent(event);
+      } catch {
+      }
     }
     return event;
   }
@@ -8567,7 +8853,13 @@ var PalletTrackRealtimeBroker = class {
     const isRoomScopedOnly = event.type === "worker:scanning_activity" || event.type === "part:duplicate_rejected";
     for (const [connId, client] of this.clients.entries()) {
       if (client.businessId !== bizId) continue;
-      if (client.socket.readyState !== WS_OPEN) {
+      let isOpen = false;
+      try {
+        isOpen = client.socket.readyState === WS_OPEN;
+      } catch {
+        isOpen = false;
+      }
+      if (!isOpen) {
         this.clients.delete(connId);
         continue;
       }
@@ -8590,7 +8882,13 @@ var PalletTrackRealtimeBroker = class {
     const packet = JSON.stringify(message);
     for (const [connId, client] of this.clients.entries()) {
       if (client.businessId !== businessId) continue;
-      if (client.socket.readyState !== WS_OPEN) {
+      let isOpen = false;
+      try {
+        isOpen = client.socket.readyState === WS_OPEN;
+      } catch {
+        isOpen = false;
+      }
+      if (!isOpen) {
         this.clients.delete(connId);
         continue;
       }
@@ -8607,8 +8905,8 @@ var PalletTrackRealtimeBroker = class {
     }
   }
   safeSend(socket, payload) {
-    if (socket.readyState !== WS_OPEN) return;
     try {
+      if (socket.readyState !== WS_OPEN) return;
       socket.send(JSON.stringify(payload));
     } catch {
     }
@@ -8667,16 +8965,14 @@ var PalletTrackRealtimeBroker = class {
     }
   }
   async syncFromDatabase(db, businessId) {
-    const activeDb = db || this.lastDb;
-    if (!activeDb) return [];
-    this.lastDb = activeDb;
+    if (!db) return [];
     const targetBusinesses = businessId ? [businessId] : Array.from(new Set(Array.from(this.clients.values()).map((c) => c.businessId)));
     const allMissed = [];
     for (const bizId of targetBusinesses) {
       const prevSeq = this.getBusinessSeq(bizId);
-      const dbMax = await this.getLatestSequenceNumber(activeDb, bizId);
+      const dbMax = await this.getLatestSequenceNumber(db, bizId);
       if (dbMax > prevSeq) {
-        const missed = await this.getEventsSince(activeDb, bizId, prevSeq);
+        const missed = await this.getEventsSince(db, bizId, prevSeq);
         for (const ev of missed) {
           this.broadcastEvent(ev);
         }
@@ -8686,7 +8982,6 @@ var PalletTrackRealtimeBroker = class {
     return allMissed;
   }
   async getLatestSequenceNumber(db, businessId) {
-    this.lastDb = db;
     const bizId = (businessId || "").trim();
     try {
       const row = bizId ? await db.prepare("SELECT MAX(seq) as max_seq FROM realtime_events WHERE business_id = ?").bind(bizId).first() : await db.prepare("SELECT MAX(seq) as max_seq FROM realtime_events").first();
@@ -8813,10 +9108,11 @@ function resolveErrorStatus(err, fallback = 400) {
   if (msg.toLowerCase().includes("not found")) return { status: 404, code: "NOT_FOUND" };
   return { status: fallback, code: err?.code || "BAD_REQUEST" };
 }
-async function handlePalletTrackApiRequest(request, db, env) {
+async function handlePalletTrackApiRequest(request, db, env, realtimeOptions) {
   const url = new URL(request.url);
   const path3 = url.pathname;
   const method = request.method;
+  const publishRealtime = (input) => realtimeBroker.publishEvent(db, input, realtimeOptions);
   if (method === "OPTIONS") {
     return new Response(null, {
       status: 204,
@@ -9384,7 +9680,7 @@ async function handlePalletTrackApiRequest(request, db, env) {
       if (auth instanceof Response) return auth;
       const { user: currentUser, businessId } = auth;
       const body = await request.json().catch(() => ({}));
-      const rtEvent = await realtimeBroker.publishEvent(db, {
+      const rtEvent = await publishRealtime({
         businessId,
         type: "delivery:processing",
         userId: currentUser.id,
@@ -9444,7 +9740,7 @@ async function handlePalletTrackApiRequest(request, db, env) {
         try {
           const created = await service.createDelivery(body, businessId);
           if (created) {
-            const rtEvent = await realtimeBroker.publishEvent(db, {
+            const rtEvent = await publishRealtime({
               businessId,
               type: "delivery:created",
               deliveryId: created.id,
@@ -9490,7 +9786,7 @@ async function handlePalletTrackApiRequest(request, db, env) {
         );
       }
       const cleared = await service.clearAllDeliveries(businessId);
-      const rtEvent = await realtimeBroker.publishEvent(db, {
+      const rtEvent = await publishRealtime({
         businessId,
         type: "deliveries:cleared",
         userId: currentUser.id,
@@ -9554,7 +9850,7 @@ async function handlePalletTrackApiRequest(request, db, env) {
             const prevStatus = prevDelivery?.status || prevDelivery?.deliveryStatus;
             const nextStatus = updated.status || updated.deliveryStatus;
             const eventType = prevDelivery && prevStatus !== "completed" && nextStatus === "completed" ? "delivery:completed" : prevDelivery && prevStatus === "completed" && nextStatus === "receiving" ? "delivery:reopened" : "delivery:updated";
-            const rtEvent = await realtimeBroker.publishEvent(db, {
+            const rtEvent = await publishRealtime({
               businessId,
               type: eventType,
               deliveryId: updated.id,
@@ -9593,7 +9889,7 @@ async function handlePalletTrackApiRequest(request, db, env) {
           if (!deleted || !deleted.deleted) {
             return errorResponse(`Delivery not found: ${deliveryId}`, 404, "NOT_FOUND");
           }
-          const rtEvent = await realtimeBroker.publishEvent(db, {
+          const rtEvent = await publishRealtime({
             businessId,
             type: "delivery:deleted",
             deliveryId,
@@ -9636,7 +9932,7 @@ async function handlePalletTrackApiRequest(request, db, env) {
               },
               businessId
             );
-            const rtEvent = await realtimeBroker.publishEvent(db, {
+            const rtEvent = await publishRealtime({
               businessId,
               type: "part:added",
               deliveryId,
@@ -9674,7 +9970,7 @@ async function handlePalletTrackApiRequest(request, db, env) {
               },
               businessId
             );
-            const rtEvent = await realtimeBroker.publishEvent(db, {
+            const rtEvent = await publishRealtime({
               businessId,
               type: "parts:batch_saved",
               deliveryId,
@@ -9721,7 +10017,7 @@ async function handlePalletTrackApiRequest(request, db, env) {
             businessId
           );
           if (result.duplicate) {
-            await realtimeBroker.publishEvent(db, {
+            await publishRealtime({
               businessId,
               type: "part:duplicate_rejected",
               deliveryId,
@@ -9743,7 +10039,7 @@ async function handlePalletTrackApiRequest(request, db, env) {
             const isUndo = result.part?.status === "outstanding" || Number(result.part?.receivedQuantity) === 0;
             const isPartialQtyUpdate = !isUndo && result.part?.verificationStatus === "quantity_mismatch" && Number(result.part?.receivedQuantity) < Number(result.part?.quantity);
             const eventType = isUndo ? "part:scan_reversed" : body.scannedVia === "manual" || isPartialQtyUpdate ? "quantity:updated" : "part:scanned";
-            const rtEvent = await realtimeBroker.publishEvent(db, {
+            const rtEvent = await publishRealtime({
               businessId,
               type: eventType,
               deliveryId,
@@ -9787,7 +10083,7 @@ async function handlePalletTrackApiRequest(request, db, env) {
               },
               businessId
             );
-            const rtEvent = await realtimeBroker.publishEvent(db, {
+            const rtEvent = await publishRealtime({
               businessId,
               type: "part:edited",
               deliveryId,
@@ -9822,7 +10118,7 @@ async function handlePalletTrackApiRequest(request, db, env) {
               { supervisorApproved: Boolean(body?.supervisorApproved) },
               businessId
             );
-            const rtEvent = await realtimeBroker.publishEvent(db, {
+            const rtEvent = await publishRealtime({
               businessId,
               type: "part:deleted",
               deliveryId,
@@ -9902,7 +10198,7 @@ async function handlePalletTrackApiRequest(request, db, env) {
           },
           businessId
         );
-        const rtEvent = await realtimeBroker.publishEvent(db, {
+        const rtEvent = await publishRealtime({
           businessId,
           type: "group:created",
           userId: currentUser.id,
@@ -9948,7 +10244,7 @@ async function handlePalletTrackApiRequest(request, db, env) {
               businessId,
               currentUser.id
             );
-            const rtEvent = await realtimeBroker.publishEvent(db, {
+            const rtEvent = await publishRealtime({
               businessId,
               type: "group:updated",
               userId: currentUser.id,
@@ -9967,7 +10263,7 @@ async function handlePalletTrackApiRequest(request, db, env) {
           if (!deleted.deleted) {
             return errorResponse(`Docket group not found: ${groupId}`, 404, "NOT_FOUND");
           }
-          const rtEvent = await realtimeBroker.publishEvent(db, {
+          const rtEvent = await publishRealtime({
             businessId,
             type: "group:deleted",
             userId: currentUser.id,
@@ -9993,7 +10289,7 @@ async function handlePalletTrackApiRequest(request, db, env) {
           for (const dId of idsToAdd) {
             updatedGroup = await service.addDeliveryToGroup(groupId, String(dId), businessId, currentUser.id);
           }
-          const rtEvent = await realtimeBroker.publishEvent(db, {
+          const rtEvent = await publishRealtime({
             businessId,
             type: "group:updated",
             userId: currentUser.id,
@@ -10011,7 +10307,7 @@ async function handlePalletTrackApiRequest(request, db, env) {
         const deliveryIdToRemove = decodeURIComponent(removeMemberMatch[1]);
         try {
           const updatedGroup = await service.removeDeliveryFromGroup(groupId, deliveryIdToRemove, businessId);
-          const rtEvent = await realtimeBroker.publishEvent(db, {
+          const rtEvent = await publishRealtime({
             businessId,
             type: "group:updated",
             userId: currentUser.id,
@@ -10077,7 +10373,7 @@ async function handlePalletTrackApiRequest(request, db, env) {
             );
           }
           if (result.duplicate) {
-            await realtimeBroker.publishEvent(db, {
+            await publishRealtime({
               businessId,
               type: "part:duplicate_rejected",
               deliveryId: result.deliveryId,
@@ -10097,7 +10393,7 @@ async function handlePalletTrackApiRequest(request, db, env) {
           }
           if (!result.idempotentReplay && result.part && result.deliveryId) {
             const eventType = body.scannedVia === "manual" || result.part.verificationStatus === "quantity_mismatch" && Number(result.part.receivedQuantity) < Number(result.part.quantity) ? "quantity:updated" : "part:scanned";
-            const rtEvent = await realtimeBroker.publishEvent(db, {
+            const rtEvent = await publishRealtime({
               businessId,
               type: eventType,
               deliveryId: result.deliveryId,
@@ -10480,6 +10776,12 @@ async function startServer() {
             initialDeliveryId,
             lastSeq,
             localDb
+          );
+          await realtimeBroker.syncClientCatchup(
+            connectionId,
+            localDb,
+            lastSeq,
+            initialDeliveryId
           );
           ws.on("message", (data) => {
             const text = typeof data === "string" ? data : data.toString("utf-8");

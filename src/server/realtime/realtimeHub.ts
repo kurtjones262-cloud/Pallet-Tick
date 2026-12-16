@@ -92,6 +92,10 @@ export interface RealtimeBrokerOptions {
   disableIntervalTimer?: boolean;
 }
 
+export interface PublishEventOptions {
+  forwardEvent?: (event: RealtimeEvent) => Promise<void>;
+}
+
 const WS_OPEN = 1;
 export const HEARTBEAT_INTERVAL_MS = 15_000;
 export const STALE_CONNECTION_TIMEOUT_MS = 45_000;
@@ -102,15 +106,9 @@ export class PalletTrackRealtimeBroker {
   private latestSeq = 0;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private readonly disableIntervalTimer: boolean;
-  private durableObjectForwarder?: (event: RealtimeEvent) => Promise<void>;
-  private lastDb?: D1Database;
 
   constructor(options?: RealtimeBrokerOptions) {
     this.disableIntervalTimer = Boolean(options?.disableIntervalTimer);
-  }
-
-  public setDurableObjectForwarder(fn: (event: RealtimeEvent) => Promise<void>) {
-    this.durableObjectForwarder = fn;
   }
 
   public getConnectedClientCount(businessId?: string): number {
@@ -184,10 +182,13 @@ export class PalletTrackRealtimeBroker {
     };
 
     for (const [connId, client] of this.clients.entries()) {
-      if (
-        client.socket.readyState !== WS_OPEN ||
-        nowMs - client.lastPongMs > STALE_CONNECTION_TIMEOUT_MS
-      ) {
+      let isOpen = false;
+      try {
+        isOpen = client.socket.readyState === WS_OPEN;
+      } catch {
+        isOpen = false;
+      }
+      if (!isOpen || nowMs - client.lastPongMs > STALE_CONNECTION_TIMEOUT_MS) {
         markAffected(client.businessId, client.activeDeliveryId);
         try {
           client.socket.close(4000, 'Heartbeat timeout');
@@ -278,45 +279,57 @@ export class PalletTrackRealtimeBroker {
       timestamp: nowIso,
     });
 
-    if (db) {
-      this.lastDb = db;
-      this.getLatestSequenceNumber(db, cleanBizId)
-        .then(async (latestDbSeq) => {
-          if (typeof lastSeq === 'number' && lastSeq > 0 && latestDbSeq > lastSeq) {
-            const missedEvents = await this.getEventsSince(
-              db,
-              cleanBizId,
-              lastSeq,
-              initialDeliveryId || undefined
-            );
-            if (missedEvents.length > 0) {
-              this.safeSend(socket, {
-                type: 'sync_catchup',
-                businessId: cleanBizId,
-                sinceSeq: lastSeq,
-                latestSeq: latestDbSeq,
-                presence: this.getPresenceSummary(cleanBizId, initialDeliveryId || null),
-                events: missedEvents,
-                timestamp: new Date().toISOString(),
-              });
-            }
-          } else if (latestDbSeq > 0) {
-            this.safeSend(socket, {
-              type: 'pong',
-              timestamp: new Date().toISOString(),
-              latestSeq: latestDbSeq,
-            });
-          }
-        })
-        .catch(() => {});
-    }
-
     this.broadcastPresenceUpdate(cleanBizId, initialDeliveryId || null);
     if (initialDeliveryId) {
       this.broadcastPresenceUpdate(cleanBizId, null);
     }
 
+    // Legacy parameter unused synchronously; callers needing D1 catch-up should await syncClientCatchup()
+    void lastSeq;
+    void db;
+
     return connectionId;
+  }
+
+  public async syncClientCatchup(
+    connectionId: string,
+    db: D1Database,
+    lastSeq?: number,
+    initialDeliveryId?: string | null
+  ): Promise<void> {
+    const client = this.clients.get(connectionId);
+    if (!client) return;
+    const cleanBizId = client.businessId;
+    try {
+      const latestDbSeq = await this.getLatestSequenceNumber(db, cleanBizId);
+      if (typeof lastSeq === 'number' && lastSeq > 0 && latestDbSeq > lastSeq) {
+        const missedEvents = await this.getEventsSince(
+          db,
+          cleanBizId,
+          lastSeq,
+          initialDeliveryId || undefined
+        );
+        if (missedEvents.length > 0) {
+          this.safeSend(client.socket, {
+            type: 'sync_catchup',
+            businessId: cleanBizId,
+            sinceSeq: lastSeq,
+            latestSeq: latestDbSeq,
+            presence: this.getPresenceSummary(cleanBizId, initialDeliveryId || null),
+            events: missedEvents,
+            timestamp: new Date().toISOString(),
+          });
+        }
+      } else if (latestDbSeq > 0) {
+        this.safeSend(client.socket, {
+          type: 'pong',
+          timestamp: new Date().toISOString(),
+          latestSeq: latestDbSeq,
+        });
+      }
+    } catch {
+      // Ignore catchup error on closed or transient connection
+    }
   }
 
   public unregisterClient(connectionId: string) {
@@ -547,7 +560,6 @@ export class PalletTrackRealtimeBroker {
 
       case 'sync_request': {
         if (!db) break;
-        this.lastDb = db;
         const sinceSeq = Math.max(0, Number(msg.sinceSeq) || 0);
         const deliveryId =
           typeof msg.deliveryId === 'string' && msg.deliveryId.trim()
@@ -577,9 +589,18 @@ export class PalletTrackRealtimeBroker {
     deliveryId: string | null = null
   ): DeliveryPresenceSummary {
     const allDevices: WorkerPresence[] = [];
-    for (const client of this.clients.values()) {
+    for (const [connId, client] of this.clients.entries()) {
       if (client.businessId !== businessId) continue;
-      if (client.socket.readyState !== WS_OPEN) continue;
+      let isOpen = false;
+      try {
+        isOpen = client.socket.readyState === WS_OPEN;
+      } catch {
+        isOpen = false;
+      }
+      if (!isOpen) {
+        this.clients.delete(connId);
+        continue;
+      }
       allDevices.push({
         connectionId: client.connectionId,
         businessId: client.businessId,
@@ -636,9 +657,18 @@ export class PalletTrackRealtimeBroker {
   public broadcastPresenceUpdate(businessId: string, deliveryId: string | null = null) {
     const nowIso = new Date().toISOString();
 
-    for (const client of this.clients.values()) {
+    for (const [connId, client] of this.clients.entries()) {
       if (client.businessId !== businessId) continue;
-      if (client.socket.readyState !== WS_OPEN) continue;
+      let isOpen = false;
+      try {
+        isOpen = client.socket.readyState === WS_OPEN;
+      } catch {
+        isOpen = false;
+      }
+      if (!isOpen) {
+        this.clients.delete(connId);
+        continue;
+      }
       if (deliveryId !== null && client.activeDeliveryId !== deliveryId) {
         continue;
       }
@@ -675,7 +705,8 @@ export class PalletTrackRealtimeBroker {
       employeeRole?: string;
       deliveryVersion?: number;
       payload: Record<string, any>;
-    }
+    },
+    publishOptions?: PublishEventOptions
   ): Promise<RealtimeEvent> {
     const bizId = (input.businessId || '').trim();
     if (!bizId) {
@@ -727,10 +758,13 @@ export class PalletTrackRealtimeBroker {
       this.bumpBusinessSeq(bizId, seq);
 
       if (seq % 200 === 0 && seq > 2000) {
-        db.prepare('DELETE FROM realtime_events WHERE seq < ?')
-          .bind(seq - 2000)
-          .run()
-          .catch(() => {});
+        try {
+          await db.prepare('DELETE FROM realtime_events WHERE seq < ?')
+            .bind(seq - 2000)
+            .run();
+        } catch {
+          // Ignore retention cleanup error
+        }
       }
     } catch (err) {
       console.warn('Realtime event persistence fallback notice:', err);
@@ -779,8 +813,12 @@ export class PalletTrackRealtimeBroker {
 
     this.broadcastEvent(event);
 
-    if (this.durableObjectForwarder) {
-      this.durableObjectForwarder(event).catch(() => {});
+    if (publishOptions?.forwardEvent) {
+      try {
+        await publishOptions.forwardEvent(event);
+      } catch {
+        // Ignore DO forwarding notice
+      }
     }
 
     return event;
@@ -806,7 +844,13 @@ export class PalletTrackRealtimeBroker {
     for (const [connId, client] of this.clients.entries()) {
       if (client.businessId !== bizId) continue;
 
-      if (client.socket.readyState !== WS_OPEN) {
+      let isOpen = false;
+      try {
+        isOpen = client.socket.readyState === WS_OPEN;
+      } catch {
+        isOpen = false;
+      }
+      if (!isOpen) {
         this.clients.delete(connId);
         continue;
       }
@@ -840,7 +884,13 @@ export class PalletTrackRealtimeBroker {
     const packet = JSON.stringify(message);
     for (const [connId, client] of this.clients.entries()) {
       if (client.businessId !== businessId) continue;
-      if (client.socket.readyState !== WS_OPEN) {
+      let isOpen = false;
+      try {
+        isOpen = client.socket.readyState === WS_OPEN;
+      } catch {
+        isOpen = false;
+      }
+      if (!isOpen) {
         this.clients.delete(connId);
         continue;
       }
@@ -858,11 +908,11 @@ export class PalletTrackRealtimeBroker {
   }
 
   private safeSend(socket: RealtimeSocketLike, payload: Record<string, any>) {
-    if (socket.readyState !== WS_OPEN) return;
     try {
+      if (socket.readyState !== WS_OPEN) return;
       socket.send(JSON.stringify(payload));
     } catch {
-      // Ignore transient socket error
+      // Ignore transient or cross-context socket error
     }
   }
 
@@ -940,9 +990,7 @@ export class PalletTrackRealtimeBroker {
     db?: D1Database,
     businessId?: string
   ): Promise<RealtimeEvent[]> {
-    const activeDb = db || this.lastDb;
-    if (!activeDb) return [];
-    this.lastDb = activeDb;
+    if (!db) return [];
 
     const targetBusinesses = businessId
       ? [businessId]
@@ -951,9 +999,9 @@ export class PalletTrackRealtimeBroker {
     const allMissed: RealtimeEvent[] = [];
     for (const bizId of targetBusinesses) {
       const prevSeq = this.getBusinessSeq(bizId);
-      const dbMax = await this.getLatestSequenceNumber(activeDb, bizId);
+      const dbMax = await this.getLatestSequenceNumber(db, bizId);
       if (dbMax > prevSeq) {
-        const missed = await this.getEventsSince(activeDb, bizId, prevSeq);
+        const missed = await this.getEventsSince(db, bizId, prevSeq);
         for (const ev of missed) {
           this.broadcastEvent(ev);
         }
@@ -967,7 +1015,6 @@ export class PalletTrackRealtimeBroker {
     db: D1Database,
     businessId?: string
   ): Promise<number> {
-    this.lastDb = db;
     const bizId = (businessId || '').trim();
     try {
       const row = bizId

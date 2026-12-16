@@ -38,6 +38,19 @@ import {
 } from '../services/palletTrackApi';
 import { realtimeClient, ClientRealtimeEvent } from '../services/realtimeSync';
 import { isIgnoredNonPartQrPayload } from './ignoredQrCodes';
+import {
+  sanitizeStoredPartText,
+  sanitizeScannedPayload,
+  normalizePartCodeForMatch,
+  doesPartNumberMatchPayload,
+  doesDescriptionMatchPayload as doesDescriptionMatchCanonical,
+  parseBarcodeDocketNo as parseBarcodeDocketNoCanonical,
+  getPartDocketNumericNo as getPartDocketNumericNoCanonical,
+  matchSinglePartCanonical,
+  matchPartsListCanonical,
+  GENERIC_PART_DESCRIPTIONS,
+  type PartMatchMode,
+} from './partMatching';
 
 
 const DELIVERIES_KEY = 'pallettick_deliveries_v2';
@@ -568,13 +581,25 @@ function normalizeDeliveryDocketNumbers(delivery: Delivery): Delivery {
     }
 
     const numericNo = parseInt(cleanNoStr, 10) || currentDocketRowNo || idx + 1;
+    const cleanPartNo = sanitizeStoredPartText(part.partNumber).toUpperCase();
+    const cleanDesc = sanitizeStoredPartText(part.description);
+    const cleanRev = part.revision ? sanitizeStoredPartText(part.revision) : part.revision;
 
-    if (part.itemNumber === cleanNoStr && part.docketLineIndex === numericNo) {
+    if (
+      part.itemNumber === cleanNoStr &&
+      part.docketLineIndex === numericNo &&
+      part.partNumber === cleanPartNo &&
+      part.description === cleanDesc &&
+      part.revision === cleanRev
+    ) {
       return part;
     }
 
     return {
       ...part,
+      partNumber: cleanPartNo || part.partNumber,
+      description: cleanDesc || part.description,
+      revision: cleanRev,
       itemNumber: cleanNoStr,
       docketLineIndex: numericNo,
     };
@@ -1348,80 +1373,7 @@ export function parseBarcodeDocketNo(rawCode: string): {
   rawAfterDash: string;
   numericNo: number | null;
 } {
-  // Strip whitespace and any Code-39 leading/trailing '*' characters
-  const trimmed = rawCode
-    .trim()
-    .replace(/^\*+|\*+$/g, '')
-    .trim()
-    .toUpperCase();
-
-  // 1. Legacy explicit item prefix format: "ITM-003-1", "ITM-003", "ITEM-3", "NO-03", "LINE-3"
-  const explicitPrefixMatch = trimmed.match(
-    /^(NO\.?|ITM|ITEM|LINE|POS|BC|BAR)\s*[-–—:]\s*0*(\d+)(?:\s*[-/]\s*\d+)?$/i
-  );
-  if (explicitPrefixMatch) {
-    const prefix = explicitPrefixMatch[1].trim();
-    const afterDashDigits = explicitPrefixMatch[2];
-    const numericNo = parseInt(afterDashDigits, 10);
-    return {
-      hasDashFormat: true,
-      prefix,
-      rawAfterDash: afterDashDigits,
-      numericNo: Number.isNaN(numericNo) ? null : numericNo,
-    };
-  }
-
-  // 2. Primary Laser Central long barcode pattern: "<OrderNumber>-<SequentialItemNo>"
-  // Supports e.g. "482910-1", "482910-03", "12345678-14", "LC-482910-3", "SO-123456-005"
-  // Extracts the trailing sequential item number after the last "-" while ignoring the order number prefix.
-  const lastDashMatch = trimmed.match(/^([A-Z0-9._/\-\s]+?)\s*[-–—]\s*0*(\d{1,4})$/);
-  if (lastDashMatch) {
-    const prefix = lastDashMatch[1].trim();
-    const afterDashDigits = lastDashMatch[2];
-    const numericNo = parseInt(afterDashDigits, 10);
-    const digitCountInPrefix = (prefix.match(/\d/g) || []).length;
-    // Order number prefix in Laser Central barcodes contains digits (e.g. "482910", "12345", "LC-482910")
-    if (digitCountInPrefix >= 2 && !Number.isNaN(numericNo) && numericNo > 0) {
-      return {
-        hasDashFormat: true,
-        prefix,
-        rawAfterDash: afterDashDigits,
-        numericNo,
-      };
-    }
-  }
-
-  // 3. Fallback if barcode contains "######-<No>" embedded inside a longer string
-  const embeddedMatch = trimmed.match(/(\d{3,12})\s*[-–—]\s*0*(\d{1,4})\b/);
-  if (embeddedMatch) {
-    const prefix = embeddedMatch[1];
-    const afterDashDigits = embeddedMatch[2];
-    const numericNo = parseInt(afterDashDigits, 10);
-    return {
-      hasDashFormat: true,
-      prefix,
-      rawAfterDash: afterDashDigits,
-      numericNo: Number.isNaN(numericNo) ? null : numericNo,
-    };
-  }
-
-  // 4. Also support entering/scanning a pure docket "No" directly (e.g. "1", "01", "12")
-  if (/^\d{1,4}$/.test(trimmed)) {
-    const numericNo = parseInt(trimmed, 10);
-    return {
-      hasDashFormat: false,
-      prefix: '',
-      rawAfterDash: trimmed,
-      numericNo: Number.isNaN(numericNo) ? null : numericNo,
-    };
-  }
-
-  return {
-    hasDashFormat: false,
-    prefix: '',
-    rawAfterDash: '',
-    numericNo: null,
-  };
+  return parseBarcodeDocketNoCanonical(rawCode);
 }
 
 /**
@@ -1429,197 +1381,39 @@ export function parseBarcodeDocketNo(rawCode: string): {
  * E.g. itemNumber "1", "01", "No. 1", "ITM-001", "ITM-001-1", "123456-01" -> 1
  */
 export function getPartDocketNumericNo(part: DeliveryPart): number | null {
-  const rawItem = String(part.itemNumber ?? '').trim().toUpperCase();
-  const isExpandedPiece = /\(Piece\s+\d+\s+of\s+\d+\)/i.test(part.description || '');
-
-  if (rawItem) {
-    // 1. Pure digits: "1", "01", "12"
-    if (/^\d+$/.test(rawItem)) {
-      const n = parseInt(rawItem, 10);
-      if (!Number.isNaN(n) && n < 8000) return n;
-    }
-
-    // 2. Legacy "ITM-003-1" or "ITM-003" or "NO. 3"
-    const prefixMatch = rawItem.match(
-      /^(?:ITM|ITEM|LINE|POS|NO\.?|#)\s*[-:]?\s*0*(\d+)(?:-\d+)?$/i
-    );
-    if (prefixMatch) {
-      const n = parseInt(prefixMatch[1], 10);
-      if (!Number.isNaN(n) && n < 8000) return n;
-    }
-
-    // 3. Legacy expanded "3-1" where description has "(Piece X of Y)"
-    if (isExpandedPiece) {
-      const pieceMatch = rawItem.match(/^0*(\d+)-\d+$/);
-      if (pieceMatch) {
-        const n = parseInt(pieceMatch[1], 10);
-        if (!Number.isNaN(n)) return n;
-      }
-    }
-
-    // 4. Full "######-<No>" or "<Prefix>-######-<No>" stored in itemNumber (e.g. "123456-03", "LC-482910-03")
-    const parsedFromItem = parseBarcodeDocketNo(rawItem);
-    if (parsedFromItem && parsedFromItem.numericNo !== null) {
-      return parsedFromItem.numericNo;
-    }
-  }
-
-  return typeof part.docketLineIndex === 'number' && part.docketLineIndex > 0
-    ? part.docketLineIndex
-    : null;
-}
-
-/**
- * Normalizes part numbers for comparison (preserving leading zeros, hyphens, and alphanumeric chars)
- */
-function normalizePartCodeForMatch(raw: string): string {
-  return (raw || '')
-    .trim()
-    .toUpperCase()
-    .replace(/[–—−]/g, '-')
-    .replace(/\s*-\s*/g, '-')
-    .replace(/\s+/g, ' ');
+  return getPartDocketNumericNoCanonical(part);
 }
 
 /**
  * Checks if a QR payload or scanned string matches a part's internal Part Number
  */
-function doesPartNumberMatchQrPayload(part: DeliveryPart, normalizedInput: string): boolean {
-  const partNumNorm = normalizePartCodeForMatch(part.partNumber);
-  const inputNorm = normalizePartCodeForMatch(normalizedInput);
-  if (!partNumNorm || !inputNorm) return false;
-
-  if (partNumNorm === inputNorm) return true;
-
-  // Match full part number including revision (e.g. "PLT-2048-A", "PLT-2048 A", "PLT-2048 REV A")
-  const revNorm = normalizePartCodeForMatch(part.revision || '');
-  if (revNorm) {
-    if (
-      `${partNumNorm}-${revNorm}` === inputNorm ||
-      `${partNumNorm} ${revNorm}` === inputNorm ||
-      `${partNumNorm} REV ${revNorm}` === inputNorm
-    ) {
-      return true;
-    }
-  }
-
-  // Separator-agnostic exact match for full part numbers (e.g. "PLT2048" === "PLT-2048")
-  const strippedPart = partNumNorm.replace(/[^A-Z0-9]/g, '');
-  const strippedInput = inputNorm.replace(/[^A-Z0-9]/g, '');
-  const strippedPartWithRev = revNorm ? `${strippedPart}${revNorm.replace(/[^A-Z0-9]/g, '')}` : '';
-  if (
-    strippedPart.length >= 4 &&
-    (strippedPart === strippedInput || (strippedPartWithRev && strippedPartWithRev === strippedInput))
-  ) {
-    return true;
-  }
-
-  // Support structured QR payloads (e.g. "PART: PLT-105\nQTY: 4" or JSON/CSV) containing the part number token
-  if (partNumNorm.length >= 3 && inputNorm.includes(partNumNorm)) {
-    const escaped = partNumNorm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const tokenRegex = new RegExp(`(?:^|[^A-Z0-9-])${escaped}(?:$|[^A-Z0-9-])`, 'i');
-    if (tokenRegex.test(inputNorm)) {
-      return true;
-    }
-  }
-
-  return false;
+function doesPartNumberMatchQrPayload(part: DeliveryPart, rawInput: string): boolean {
+  return doesPartNumberMatchPayload(part, rawInput);
 }
-
-const GENERIC_PART_DESCRIPTIONS = new Set([
-  'LASER CUT PART',
-  'UNSPECIFIED PART',
-  'UNLISTED PART',
-  'PART',
-  'N/A',
-  'NONE',
-]);
 
 /**
  * Checks if a QR payload, barcode, OCR text, or manual entry matches a part's Part Description.
  */
 export function doesDescriptionMatchPayload(
   part: DeliveryPart,
-  normalizedInput: string
+  rawInput: string
 ): boolean {
-  const descNorm = normalizePartCodeForMatch(part.description || '');
-  const inputNorm = normalizePartCodeForMatch(normalizedInput);
-  if (!descNorm || !inputNorm || descNorm.length < 2) return false;
-  if (GENERIC_PART_DESCRIPTIONS.has(descNorm)) return false;
-
-  if (descNorm === inputNorm) return true;
-
-  const strippedDesc = descNorm.replace(/[^A-Z0-9]/g, '');
-  const strippedInput = inputNorm.replace(/[^A-Z0-9]/g, '');
-  if (strippedDesc.length >= 4 && strippedDesc === strippedInput) {
-    return true;
-  }
-
-  // Structured QR payloads containing Part Description token
-  if (descNorm.length >= 4 && inputNorm.includes(descNorm)) {
-    const escaped = descNorm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const tokenRegex = new RegExp(`(?:^|[^A-Z0-9-])${escaped}(?:$|[^A-Z0-9-])`, 'i');
-    if (tokenRegex.test(inputNorm)) {
-      return true;
-    }
-  }
-
-  return false;
+  return doesDescriptionMatchCanonical(part, rawInput);
 }
 
 /**
  * Checks if a part on the delivery docket matches the scanned code:
- * 1. If the barcode is "######-<No>", cross-references <No> (the numbers after the dash)
- *    against the part's sequential number in the "No" section of the docket.
- * 2. Matches on either "Client Part Code" (`partNumber`) OR "Part Description" (`description`),
- *    as well as docket line `itemNumber`.
+ * 1. Exact Client Part Code (`partNumber`), Part Description (`description`), or `itemNumber`.
+ * 2. Sequential Barcode "######-<No>" cross-referencing <No> against the docket "No" column.
  */
 function doesPartMatchScannedCode(
   part: DeliveryPart,
   normalizedInput: string,
   parsedBarcode: ReturnType<typeof parseBarcodeDocketNo>,
   supplierRuleId: SupplierRuleId = 'laser_central'
-): { matched: boolean; matchMode: 'exact-part' | 'exact-description' | 'docket-no' | 'exact-item' } {
-  const itemNumUpper = part.itemNumber.trim().toUpperCase();
-
-  // If GCI (QR code rule), check internal Client Part Code / Description match first
-  if (supplierRuleId === 'gci') {
-    if (doesPartNumberMatchQrPayload(part, normalizedInput)) {
-      return { matched: true, matchMode: 'exact-part' };
-    }
-    if (doesDescriptionMatchPayload(part, normalizedInput)) {
-      return { matched: true, matchMode: 'exact-description' };
-    }
-  }
-
-  // 1. Laser Central Primary: Long Barcode "######-<No>" extracting sequential item number <No>
-  if (parsedBarcode.hasDashFormat && parsedBarcode.numericNo !== null) {
-    const partDocketNo = getPartDocketNumericNo(part);
-    if (partDocketNo !== null && partDocketNo === parsedBarcode.numericNo) {
-      return { matched: true, matchMode: 'docket-no' };
-    }
-  }
-
-  // 2. Exact / QR match on Client Part Code (`partNumber`), Part Description (`description`), or Item Number
-  if (doesPartNumberMatchQrPayload(part, normalizedInput)) {
-    return { matched: true, matchMode: 'exact-part' };
-  }
-  if (itemNumUpper === normalizedInput || part.id.toUpperCase() === normalizedInput) {
-    return { matched: true, matchMode: 'exact-item' };
-  }
-  if (doesDescriptionMatchPayload(part, normalizedInput)) {
-    return { matched: true, matchMode: 'exact-description' };
-  }
-
-  // 3. Direct numeric Docket "No" match (e.g. entering "3" or "03" directly)
-  if (parsedBarcode.numericNo !== null) {
-    const partDocketNo = getPartDocketNumericNo(part);
-    if (partDocketNo !== null && partDocketNo === parsedBarcode.numericNo) {
-      return { matched: true, matchMode: 'docket-no' };
-    }
-  }
-
-  return { matched: false, matchMode: 'exact-item' };
+): { matched: boolean; matchMode: PartMatchMode } {
+  void supplierRuleId;
+  return matchSinglePartCanonical(part, normalizedInput, parsedBarcode);
 }
 
 export function mergePartAttributionList(
@@ -1658,7 +1452,7 @@ export function mergePartAttributionList(
 export interface ScopedPartMatch {
   delivery: Delivery;
   part: DeliveryPart;
-  matchMode: 'exact-part' | 'exact-description' | 'docket-no' | 'exact-item';
+  matchMode: PartMatchMode;
   detectedType: 'qr' | 'barcode';
   alreadyFullyScanned: boolean;
 }
@@ -1671,57 +1465,51 @@ export function findMatchingPartsInDelivery(
   rawCode: string
 ): ScopedPartMatch[] {
   if (isIgnoredNonPartQrPayload(rawCode)) return [];
-  const cleaned = rawCode.trim().replace(/^\*+|\*+$/g, '').trim();
+  const cleaned = sanitizeScannedPayload(rawCode);
   if (!cleaned || !delivery) return [];
-  const normalizedInput = cleaned.toUpperCase();
-  const parsedBarcode = parseBarcodeDocketNo(cleaned);
-  const supplierRule = getDeliverySupplierRule(delivery);
-  const matches: ScopedPartMatch[] = [];
 
-  for (const part of delivery.parts) {
-    const check = doesPartMatchScannedCode(
+  const canonicalHits = matchPartsListCanonical(delivery.parts || [], cleaned);
+  return canonicalHits.map(({ part, matchMode }) => {
+    const detectedType: 'qr' | 'barcode' =
+      matchMode === 'exact-part' || matchMode === 'exact-description' ? 'qr' : 'barcode';
+    const req = Math.max(1, part.quantity ?? 1);
+    const rec =
+      part.status === 'received'
+        ? typeof part.receivedQuantity === 'number'
+          ? part.receivedQuantity
+          : req
+        : 0;
+    return {
+      delivery,
       part,
-      normalizedInput,
-      parsedBarcode,
-      supplierRule.id
-    );
-    if (check.matched) {
-      const detectedType: 'qr' | 'barcode' =
-        check.matchMode === 'exact-part' || check.matchMode === 'exact-description'
-          ? 'qr'
-          : 'barcode';
-      const req = Math.max(1, part.quantity ?? 1);
-      const rec =
-        part.status === 'received'
-          ? typeof part.receivedQuantity === 'number'
-            ? part.receivedQuantity
-            : req
-          : 0;
-      matches.push({
-        delivery,
-        part,
-        matchMode: check.matchMode,
-        detectedType,
-        alreadyFullyScanned: part.status === 'received' && rec >= req,
-      });
-    }
-  }
-  return matches;
+      matchMode,
+      detectedType,
+      alreadyFullyScanned: part.status === 'received' && rec >= req,
+    };
+  });
 }
 
 /**
  * Matches a scanned barcode or QR code strictly within the dockets belonging to a Docket Group.
+ * Prioritizes direct Client Part Code / Description / exact-item hits over fallback docket-no matches
+ * so a genuine hyphenated part code on one docket is never shadowed by a line number on another.
  */
 export function findMatchingPartsInGroup(
   groupDeliveries: Delivery[],
   rawCode: string
 ): ScopedPartMatch[] {
-  const results: ScopedPartMatch[] = [];
+  if (isIgnoredNonPartQrPayload(rawCode)) return [];
+  const cleaned = sanitizeScannedPayload(rawCode);
+  if (!cleaned) return [];
+
+  const allMatches: ScopedPartMatch[] = [];
   for (const del of groupDeliveries) {
-    const sub = findMatchingPartsInDelivery(del, rawCode);
-    results.push(...sub);
+    const sub = findMatchingPartsInDelivery(del, cleaned);
+    allMatches.push(...sub);
   }
-  return results;
+
+  const directMatches = allMatches.filter((m) => m.matchMode !== 'docket-no');
+  return directMatches.length > 0 ? directMatches : allMatches;
 }
 
 export function processScannedCode(
@@ -1739,90 +1527,17 @@ export function processScannedCode(
       },
     };
   }
-  const cleaned = rawCode.trim().replace(/^\*+|\*+$/g, '').trim();
+  const cleaned = sanitizeScannedPayload(rawCode);
   const now = new Date().toISOString();
-  const normalizedInput = cleaned.toUpperCase();
+  const normalizedInput = normalizePartCodeForMatch(cleaned);
   const parsedBarcode = parseBarcodeDocketNo(cleaned);
   const supplierRule = getDeliverySupplierRule(delivery);
 
-  let matchingOutstandingPart: DeliveryPart | undefined;
-  let matchedMode: 'exact-part' | 'exact-description' | 'docket-no' | 'exact-item' =
-    supplierRule.id === 'gci' ? 'exact-part' : 'docket-no';
-
-  if (supplierRule.id === 'gci') {
-    // GCI Supplier Rule: Prioritize QR Code -> Client Part Code, then Part Description
-    for (const p of delivery.parts) {
-      if (p.status !== 'outstanding') continue;
-      if (doesPartNumberMatchQrPayload(p, normalizedInput)) {
-        matchingOutstandingPart = p;
-        matchedMode = 'exact-part';
-        break;
-      }
-    }
-    if (!matchingOutstandingPart) {
-      for (const p of delivery.parts) {
-        if (p.status !== 'outstanding') continue;
-        if (doesDescriptionMatchPayload(p, normalizedInput)) {
-          matchingOutstandingPart = p;
-          matchedMode = 'exact-description';
-          break;
-        }
-      }
-    }
-  } else {
-    // Laser Central (or OCR Label mode with live barcode/QR):
-    // First check if the scanned code is an exact Client Part Code or Part Description when not a docket barcode
-    if (!parsedBarcode.hasDashFormat) {
-      for (const p of delivery.parts) {
-        if (p.status !== 'outstanding') continue;
-        if (doesPartNumberMatchQrPayload(p, normalizedInput)) {
-          matchingOutstandingPart = p;
-          matchedMode = 'exact-part';
-          break;
-        }
-      }
-      if (!matchingOutstandingPart) {
-        for (const p of delivery.parts) {
-          if (p.status !== 'outstanding') continue;
-          if (doesDescriptionMatchPayload(p, normalizedInput)) {
-            matchingOutstandingPart = p;
-            matchedMode = 'exact-description';
-            break;
-          }
-        }
-      }
-    }
-
-    // Laser Central Barcode "######-<No>" -> sequential Docket "No" matching (ignoring order number)
-    if (!matchingOutstandingPart && parsedBarcode.hasDashFormat && parsedBarcode.numericNo !== null) {
-      for (const p of delivery.parts) {
-        if (p.status !== 'outstanding') continue;
-        if (getPartDocketNumericNo(p) === parsedBarcode.numericNo) {
-          matchingOutstandingPart = p;
-          matchedMode = 'docket-no';
-          break;
-        }
-      }
-    }
-  }
-
-  // Fallback check across all supported matching modes so Client Part Code, Part Description, barcodes, and QR codes work interchangeably
-  if (!matchingOutstandingPart) {
-    for (const p of delivery.parts) {
-      if (p.status !== 'outstanding') continue;
-      const check = doesPartMatchScannedCode(
-        p,
-        normalizedInput,
-        parsedBarcode,
-        supplierRule.id
-      );
-      if (check.matched) {
-        matchingOutstandingPart = p;
-        matchedMode = check.matchMode;
-        break;
-      }
-    }
-  }
+  const canonicalMatches = matchPartsListCanonical(delivery.parts || [], cleaned);
+  const outstandingMatch = canonicalMatches.find((m) => m.part.status === 'outstanding');
+  const matchingOutstandingPart: DeliveryPart | undefined = outstandingMatch?.part;
+  const matchedMode: PartMatchMode =
+    outstandingMatch?.matchMode || (supplierRule.id === 'gci' ? 'exact-part' : 'docket-no');
 
   // If found an outstanding match:
   if (matchingOutstandingPart) {
@@ -1929,11 +1644,13 @@ export function processScannedCode(
 
   // 2. Check if this code belongs to an ALREADY RECEIVED part (Duplicate scan)
   // Do NOT allow duplicate scans to overwrite previously recorded quantities!
-  const alreadyReceivedPart = delivery.parts.find((p) => {
-    if (p.status !== 'received') return false;
-    if (p.scannedCode?.toUpperCase() === normalizedInput) return true;
-    return doesPartMatchScannedCode(p, normalizedInput, parsedBarcode).matched;
-  });
+  const alreadyReceivedPart =
+    canonicalMatches.find((m) => m.part.status === 'received')?.part ||
+    delivery.parts.find((p) => {
+      if (p.status !== 'received') return false;
+      if (normalizePartCodeForMatch(p.scannedCode || '') === normalizedInput) return true;
+      return doesPartMatchScannedCode(p, cleaned, parsedBarcode, supplierRule.id).matched;
+    });
 
   if (alreadyReceivedPart) {
     const detectedType: 'qr' | 'barcode' = parsedBarcode.hasDashFormat ? 'barcode' : 'qr';
@@ -2212,6 +1929,11 @@ export async function commitScanPartAuthoritative(
       realtimeClient.acceptDeliveryVersion(delivery.id, res.deliveryVersion);
     }
 
+    const latestDelivery =
+      getStoredDeliveries().find((d) => d.id === delivery.id) || delivery;
+    const basePart =
+      latestDelivery.parts.find((p) => p.id === pending.part.id) || pending.part;
+
     const now = new Date().toISOString();
     const committedRecQty =
       typeof res.part?.receivedQuantity === 'number'
@@ -2226,7 +1948,7 @@ export async function commitScanPartAuthoritative(
       Array.isArray(res.part?.scannedByUsers) && res.part!.scannedByUsers!.length > 0
         ? res.part!.scannedByUsers
         : mergePartAttributionList(
-            pending.part.scannedByUsers,
+            basePart.scannedByUsers,
             {
               userId: fallbackActorId,
               employeeName: res.scanEvent?.employeeName || fallbackActorName,
@@ -2238,7 +1960,7 @@ export async function commitScanPartAuthoritative(
           );
 
     const updatedPart: DeliveryPart = {
-      ...pending.part,
+      ...basePart,
       ...(res.part || {}),
       status: 'received',
       receivedQuantity: committedRecQty,
@@ -2252,10 +1974,10 @@ export async function commitScanPartAuthoritative(
       pendingSync: false,
     };
 
-    const newParts = delivery.parts.map((p) =>
+    const newParts = latestDelivery.parts.map((p) =>
       p.id === pending.part.id ? updatedPart : p
     );
-    const docketNoLabel = pending.part.itemNumber.replace(/^ITM-0*/i, '');
+    const docketNoLabel = basePart.itemNumber.replace(/^ITM-0*/i, '');
 
     const scanEvent: ScanEvent = res.scanEvent
       ? {
@@ -2265,8 +1987,8 @@ export async function commitScanPartAuthoritative(
           codeType: (res.scanEvent.codeType as ScanMethod) || pending.detectedType,
           status: isCorrectQuantity ? 'match_success' : 'quantity_mismatch',
           partId: pending.part.id,
-          partNumber: pending.part.partNumber,
-          itemNumber: pending.part.itemNumber,
+          partNumber: basePart.partNumber,
+          itemNumber: basePart.itemNumber,
           requiredQuantity,
           receivedQuantity: committedRecQty,
           addedQuantity: enteredQty,
@@ -2275,8 +1997,8 @@ export async function commitScanPartAuthoritative(
           message:
             res.scanEvent.message ||
             (isCorrectQuantity
-              ? `Verified ${pending.part.partNumber} [No. ${docketNoLabel}] — Qty ${committedRecQty}/${requiredQuantity} matched`
-              : `Qty Mismatch ${pending.part.partNumber} [No. ${docketNoLabel}] — Scanned ${committedRecQty} of ${requiredQuantity} required`),
+              ? `Verified ${basePart.partNumber} [No. ${docketNoLabel}] — Qty ${committedRecQty}/${requiredQuantity} matched`
+              : `Qty Mismatch ${basePart.partNumber} [No. ${docketNoLabel}] — Scanned ${committedRecQty} of ${requiredQuantity} required`),
         }
       : {
           id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -2285,23 +2007,26 @@ export async function commitScanPartAuthoritative(
           codeType: pending.detectedType,
           status: isCorrectQuantity ? 'match_success' : 'quantity_mismatch',
           partId: pending.part.id,
-          partNumber: pending.part.partNumber,
-          itemNumber: pending.part.itemNumber,
+          partNumber: basePart.partNumber,
+          itemNumber: basePart.itemNumber,
           requiredQuantity,
           receivedQuantity: committedRecQty,
           addedQuantity: enteredQty,
           message: isCorrectQuantity
-            ? `Verified ${pending.part.partNumber} [No. ${docketNoLabel}] — Qty ${committedRecQty}/${requiredQuantity} matched`
-            : `Qty Mismatch ${pending.part.partNumber} [No. ${docketNoLabel}] — Scanned ${committedRecQty} of ${requiredQuantity} required`,
+            ? `Verified ${basePart.partNumber} [No. ${docketNoLabel}] — Qty ${committedRecQty}/${requiredQuantity} matched`
+            : `Qty Mismatch ${basePart.partNumber} [No. ${docketNoLabel}] — Scanned ${committedRecQty} of ${requiredQuantity} required`,
         };
 
     const updatedDelivery: Delivery = {
-      ...delivery,
-      version: res.deliveryVersion || (delivery.version || 1) + 1,
+      ...latestDelivery,
+      version: Math.max(
+        res.deliveryVersion || 0,
+        (latestDelivery.version || 1) + (res.deliveryVersion ? 0 : 1)
+      ),
       parts: newParts,
       scanHistory: [
         scanEvent,
-        ...delivery.scanHistory.filter((e) => e.id !== scanEvent.id),
+        ...latestDelivery.scanHistory.filter((e) => e.id !== scanEvent.id),
       ].slice(0, 300),
       updatedAt: now,
     };
@@ -2716,9 +2441,7 @@ export function addPartToDelivery(
   if (deliveryIdx === -1) return null;
 
   const delivery = deliveries[deliveryIdx];
-  const cleanPartNumber = String(input.partNumber || '')
-    .trim()
-    .toUpperCase();
+  const cleanPartNumber = sanitizeStoredPartText(input.partNumber).toUpperCase();
   if (!cleanPartNumber) {
     throw new Error('Client Part Code is required when adding a part.');
   }
@@ -2740,9 +2463,9 @@ export function addPartToDelivery(
 
   const nextLineIndex = maxLineIdx + 1;
   const cleanItemNo =
-    String(input.itemNumber || '').trim() || String(Math.max(nextLineIndex, maxNumericNo + 1));
-  const cleanDescription = String(input.description || '').trim() || `Part ${cleanPartNumber}`;
-  const cleanRevision = input.revision ? String(input.revision).trim() : undefined;
+    sanitizeStoredPartText(input.itemNumber) || String(Math.max(nextLineIndex, maxNumericNo + 1));
+  const cleanDescription = sanitizeStoredPartText(input.description) || `Part ${cleanPartNumber}`;
+  const cleanRevision = input.revision ? sanitizeStoredPartText(input.revision) : undefined;
   const now = new Date().toISOString();
   const actor = getActiveActorInfo();
   const newPartId = `part_${deliveryId}_manual_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -2757,6 +2480,7 @@ export function addPartToDelivery(
     quantity: reqQty,
     verificationStatus: 'unscanned',
     status: 'outstanding',
+    version: 2,
     material: input.material ? String(input.material).trim() : undefined,
     thickness: input.thickness ? String(input.thickness).trim() : undefined,
     dimensions: input.dimensions ? String(input.dimensions).trim() : undefined,
@@ -2798,6 +2522,7 @@ export function addPartToDelivery(
 
   const updatedDelivery: Delivery = {
     ...delivery,
+    version: (delivery.version || 1) + 1,
     parts: [...delivery.parts, newPart],
     scanHistory: [scanEvent, ...(delivery.scanHistory || [])].slice(0, 300),
     updatedAt: now,
@@ -2862,7 +2587,7 @@ export function editPartInDelivery(
   const existing = delivery.parts[partIdx];
   const newPartNumber =
     updates.partNumber !== undefined
-      ? String(updates.partNumber).trim().toUpperCase()
+      ? sanitizeStoredPartText(updates.partNumber).toUpperCase()
       : existing.partNumber;
   if (!newPartNumber) {
     throw new Error('Client Part Code cannot be empty.');
@@ -2870,15 +2595,17 @@ export function editPartInDelivery(
 
   const newItemNumber =
     updates.itemNumber !== undefined
-      ? String(updates.itemNumber).trim() || existing.itemNumber
+      ? sanitizeStoredPartText(updates.itemNumber) || existing.itemNumber
       : existing.itemNumber;
 
   const newDescription =
-    updates.description !== undefined ? String(updates.description).trim() : existing.description;
+    updates.description !== undefined
+      ? sanitizeStoredPartText(updates.description)
+      : existing.description;
 
   const newRevision =
     updates.revision !== undefined
-      ? String(updates.revision).trim() || undefined
+      ? sanitizeStoredPartText(updates.revision) || undefined
       : existing.revision;
 
   let newReqQty = Math.max(1, existing.quantity ?? 1);
@@ -2985,6 +2712,7 @@ export function editPartInDelivery(
     weight: newWeight,
     palletNumber: newPalletNumber,
     notes: newNotes,
+    version: (existing.version || 1) + 1,
     manuallyEdited: true,
     lastEditedBy: actor.name,
     lastEditedAt: now,
@@ -3035,6 +2763,7 @@ export function editPartInDelivery(
 
   const updatedDelivery: Delivery = {
     ...delivery,
+    version: (delivery.version || 1) + 1,
     parts: newParts,
     scanHistory: [scanEvent, ...(delivery.scanHistory || [])].slice(0, 300),
     updatedAt: now,
@@ -3193,14 +2922,14 @@ export function saveDeliveryPartsBatch(
 
   const updatedParts: DeliveryPart[] = editedParts.map((row, idx) => {
     const existing = row.id ? existingById.get(row.id) : undefined;
-    const cleanPartNo = String(row.partNumber).trim().toUpperCase();
-    const cleanItemNo = String(row.itemNumber || idx + 1).trim();
-    const cleanDesc = String(row.description || '').trim() || `Part ${cleanPartNo}`;
-    const cleanRev = row.revision ? String(row.revision).trim() : undefined;
+    const cleanPartNo = sanitizeStoredPartText(row.partNumber).toUpperCase();
+    const cleanItemNo = sanitizeStoredPartText(row.itemNumber) || String(idx + 1);
+    const cleanDesc = sanitizeStoredPartText(row.description) || `Part ${cleanPartNo}`;
+    const cleanRev = row.revision ? sanitizeStoredPartText(row.revision) : undefined;
     const cleanQty = Math.max(1, Math.round(Number(row.quantity ?? 1)));
-    const cleanPallet = row.palletNumber ? String(row.palletNumber).trim() : undefined;
-    const cleanMat = row.material ? String(row.material).trim() : undefined;
-    const cleanThk = row.thickness ? String(row.thickness).trim() : undefined;
+    const cleanPallet = row.palletNumber ? sanitizeStoredPartText(row.palletNumber) : undefined;
+    const cleanMat = row.material ? sanitizeStoredPartText(row.material) : undefined;
+    const cleanThk = row.thickness ? sanitizeStoredPartText(row.thickness) : undefined;
 
     if (!existing) {
       const createdId = row.id || `part_${deliveryId}_manual_${Date.now()}_${idx}`;
@@ -3307,6 +3036,7 @@ export function saveDeliveryPartsBatch(
       dimensions: row.dimensions ?? existing.dimensions,
       weight: row.weight ?? existing.weight,
       notes: row.notes ?? existing.notes,
+      version: (existing.version || 1) + 1,
       manuallyEdited: true,
       lastEditedBy: actor.name,
       lastEditedAt: now,
@@ -3316,6 +3046,7 @@ export function saveDeliveryPartsBatch(
 
   const updatedDelivery: Delivery = {
     ...delivery,
+    version: (delivery.version || 1) + 1,
     parts: updatedParts,
     scanHistory: [...newAuditEvents, ...(delivery.scanHistory || [])].slice(0, 300),
     updatedAt: now,

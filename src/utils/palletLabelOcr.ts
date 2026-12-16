@@ -1,6 +1,11 @@
 import { DeliveryPart } from '../types/delivery';
 import { getAuthToken } from '../services/palletTrackApi';
 import { resolveApiUrl } from './apiConfig';
+import {
+  normalizePartCodeForMatch,
+  doesPartNumberMatchPayload,
+  doesDescriptionMatchPayload,
+} from './partMatching';
 
 export interface PalletLabelExtractionResult {
   partNumber: string;
@@ -101,13 +106,7 @@ export function computeFrameSignatureDifference(sigA: number[], sigB: number[]):
  * leading zeros, hyphens, slashes, and alphanumeric characters.
  */
 export function normalizePartNumberForComparison(raw: string): string {
-  return (raw || '')
-    .trim()
-    .toUpperCase()
-    .replace(/[–—−]/g, '-') // Normalize unicode dashes to ASCII hyphen
-    .replace(/\s*-\s*/g, '-') // Collapse harmless spaces around hyphens
-    .replace(/\s*\/\s*/g, '/') // Collapse harmless spaces around slashes
-    .replace(/\s+/g, ' ');
+  return normalizePartCodeForMatch(raw);
 }
 
 /**
@@ -137,21 +136,13 @@ export function evaluatePalletLabelMatch(
     };
   }
 
-  // 1. Check for strict exact match against Client Part Code OR Part Description
-  const codeExactMatches = docketParts.filter(
-    (p) => normalizePartNumberForComparison(p.partNumber) === normalizedTarget
+  // 1. Check for canonical exact match against Client Part Code OR Part Description
+  const codeExactMatches = docketParts.filter((p) =>
+    doesPartNumberMatchPayload(p, extractedPartNumber)
   );
   const descExactMatches =
     codeExactMatches.length === 0
-      ? docketParts.filter((p) => {
-          const descNorm = normalizePartNumberForComparison(p.description || '');
-          return (
-            descNorm.length >= 2 &&
-            descNorm !== 'LASER CUT PART' &&
-            descNorm !== 'UNSPECIFIED PART' &&
-            descNorm === normalizedTarget
-          );
-        })
+      ? docketParts.filter((p) => doesDescriptionMatchPayload(p, extractedPartNumber))
       : [];
   const exactMatches = codeExactMatches.length > 0 ? codeExactMatches : descExactMatches;
 

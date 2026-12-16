@@ -21,6 +21,11 @@ import {
   verifySetupSecretConstantTime,
 } from '../auth/crypto.ts';
 import { isIgnoredNonPartQrPayload } from '../../utils/ignoredQrCodes.ts';
+import {
+  sanitizeStoredPartText,
+  sanitizeScannedPayload,
+  matchPartsListCanonical,
+} from '../../utils/partMatching.ts';
 
 export interface BusinessSummaryDto {
   id: string;
@@ -651,11 +656,16 @@ export class PalletTrackDbService {
             : 'quantity_mismatch'
           : 'unscanned';
 
+      const cleanPartNo = sanitizeStoredPartText(p.partNumber).toUpperCase();
+      const cleanItemNo = sanitizeStoredPartText(p.itemNumber) || String(lineIndex);
+      const cleanDesc = sanitizeStoredPartText(p.description) || `Part ${cleanPartNo}`;
+      const cleanRev = p.revision ? sanitizeStoredPartText(p.revision) || null : null;
+
       const originalOcrObj = p.originalOcrValues || {
-        partNumber: p.partNumber.trim().toUpperCase(),
-        itemNumber: p.itemNumber.trim(),
-        description: p.description.trim(),
-        revision: p.revision ? String(p.revision).trim() : undefined,
+        partNumber: cleanPartNo,
+        itemNumber: cleanItemNo,
+        description: cleanDesc,
+        revision: cleanRev || undefined,
         quantity: reqQty,
       };
 
@@ -675,11 +685,11 @@ export class PalletTrackDbService {
             partId,
             bizId,
             id,
-            p.partNumber.trim().toUpperCase(),
-            p.itemNumber.trim(),
+            cleanPartNo,
+            cleanItemNo,
             lineIndex,
-            p.description.trim(),
-            p.revision ? String(p.revision).trim() : null,
+            cleanDesc,
+            cleanRev,
             reqQty,
             recQty,
             verStatus,
@@ -928,9 +938,7 @@ export class PalletTrackDbService {
       throw new Error(`Delivery not found: ${deliveryId}`);
     }
 
-    const partNumber = String(input.partNumber || '')
-      .trim()
-      .toUpperCase();
+    const partNumber = sanitizeStoredPartText(input.partNumber).toUpperCase();
     if (!partNumber) {
       throw new Error('Part Number is required when adding a part.');
     }
@@ -970,10 +978,10 @@ export class PalletTrackDbService {
     }, 0);
 
     const nextIndex = maxLineIndex + 1;
-    const explicitItemNumber = String(input.itemNumber || '').trim();
+    const explicitItemNumber = sanitizeStoredPartText(input.itemNumber);
     const itemNumber = explicitItemNumber || String(Math.max(nextIndex, maxItemNum + 1));
-    const description = String(input.description || '').trim() || `Part ${partNumber}`;
-    const revision = input.revision ? String(input.revision).trim() : null;
+    const description = sanitizeStoredPartText(input.description) || `Part ${partNumber}`;
+    const revision = input.revision ? sanitizeStoredPartText(input.revision) || null : null;
     const palletNumber =
       input.palletNumber !== undefined && input.palletNumber !== null && String(input.palletNumber).trim() !== ''
         ? String(input.palletNumber).trim()
@@ -1137,7 +1145,7 @@ export class PalletTrackDbService {
 
     const newPartNumber =
       updates.partNumber !== undefined
-        ? String(updates.partNumber).trim().toUpperCase()
+        ? sanitizeStoredPartText(updates.partNumber).toUpperCase()
         : existing.part_number;
     if (!newPartNumber) {
       throw new Error('Part Number cannot be empty.');
@@ -1148,18 +1156,18 @@ export class PalletTrackDbService {
 
     const newItemNumber =
       updates.itemNumber !== undefined
-        ? String(updates.itemNumber).trim() || existing.item_number
+        ? sanitizeStoredPartText(updates.itemNumber) || existing.item_number
         : existing.item_number;
 
     const newDescription =
       updates.description !== undefined
-        ? String(updates.description).trim()
+        ? sanitizeStoredPartText(updates.description)
         : existing.description;
 
     const newRevision =
       updates.revision !== undefined
         ? updates.revision
-          ? String(updates.revision).trim()
+          ? sanitizeStoredPartText(updates.revision) || null
           : null
         : existing.revision || null;
 
@@ -1549,9 +1557,7 @@ export class PalletTrackDbService {
 
     for (let i = 0; i < partsInput.length; i++) {
       const p = partsInput[i];
-      const cleanPartNo = String(p?.partNumber || '')
-        .trim()
-        .toUpperCase();
+      const cleanPartNo = sanitizeStoredPartText(p?.partNumber).toUpperCase();
       if (!cleanPartNo) {
         throw new Error(`Row ${i + 1}: All parts must have a non-empty Part Number.`);
       }
@@ -1564,17 +1570,17 @@ export class PalletTrackDbService {
           `Row ${i + 1}: Invalid quantity for part ${cleanPartNo}: must be between 1 and 100,000.`
         );
       }
-      const normRev = p.revision ? String(p.revision).trim() : null;
+      const normRev = p.revision ? sanitizeStoredPartText(p.revision) || null : null;
       const normPallet =
         p.palletNumber !== undefined && p.palletNumber !== null && String(p.palletNumber).trim() !== ''
-          ? String(p.palletNumber).trim()
+          ? sanitizeStoredPartText(String(p.palletNumber)) || null
           : null;
 
       if (!p.allowDuplicatePartNumber) {
         const conflict = validatedBatchItems.find((prev) =>
           this.isSamePartConflict(prev, {
             partNumber: cleanPartNo,
-            explicitItemNumber: p.itemNumber ? String(p.itemNumber).trim() : null,
+            explicitItemNumber: p.itemNumber ? sanitizeStoredPartText(p.itemNumber) : null,
             revision: normRev,
             palletNumber: normPallet,
           })
@@ -1587,7 +1593,7 @@ export class PalletTrackDbService {
       }
       validatedBatchItems.push({
         partNumber: cleanPartNo,
-        itemNumber: p.itemNumber ? String(p.itemNumber).trim() : null,
+        itemNumber: p.itemNumber ? sanitizeStoredPartText(p.itemNumber) : null,
         revision: normRev,
         palletNumber: normPallet,
       });
@@ -1645,10 +1651,10 @@ export class PalletTrackDbService {
       const item = partsInput[idx];
       const existing = item.id ? existingById.get(item.id) : undefined;
       if (existing) {
-        const cleanPartNo = String(item.partNumber).trim().toUpperCase();
-        const cleanItemNo = String(item.itemNumber ?? existing.item_number).trim() || existing.item_number;
-        const cleanDesc = String(item.description ?? existing.description).trim();
-        const cleanRev = item.revision ? String(item.revision).trim() : null;
+        const cleanPartNo = sanitizeStoredPartText(item.partNumber).toUpperCase();
+        const cleanItemNo = sanitizeStoredPartText(item.itemNumber ?? existing.item_number) || existing.item_number;
+        const cleanDesc = sanitizeStoredPartText(item.description ?? existing.description);
+        const cleanRev = item.revision ? sanitizeStoredPartText(item.revision) || null : null;
         const cleanQty = Math.max(1, Math.round(Number(item.quantity ?? existing.required_quantity)));
         const cleanPallet =
           item.palletNumber !== undefined && item.palletNumber !== null && String(item.palletNumber).trim() !== ''
@@ -1757,10 +1763,10 @@ export class PalletTrackDbService {
           );
         }
       } else {
-        const cleanPartNo = String(item.partNumber).trim().toUpperCase();
-        const cleanItemNo = String(item.itemNumber || idx + 1).trim();
-        const cleanDesc = String(item.description || '').trim() || `Part ${cleanPartNo}`;
-        const cleanRev = item.revision ? String(item.revision).trim() : null;
+        const cleanPartNo = sanitizeStoredPartText(item.partNumber).toUpperCase();
+        const cleanItemNo = sanitizeStoredPartText(item.itemNumber) || String(idx + 1);
+        const cleanDesc = sanitizeStoredPartText(item.description) || `Part ${cleanPartNo}`;
+        const cleanRev = item.revision ? sanitizeStoredPartText(item.revision) || null : null;
         const cleanQty = Math.max(1, Math.round(Number(item.quantity ?? 1)));
         const partId = item.id || `part_${deliveryId}_manual_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
         const scanId = `ev_${Date.now()}_add_${idx}_${Math.random().toString(36).slice(2, 6)}`;
@@ -1841,12 +1847,11 @@ export class PalletTrackDbService {
     };
   }
 
-  private static partReceiveLocks = new Map<string, Promise<any>>();
-
   /**
    * Update received quantity for a specific part with atomic scan logging,
-   * idempotency key deduplication, per-part concurrency serialization, and
-   * strict SQL-level race-condition protection.
+   * idempotency key deduplication, and SQL Compare-And-Swap concurrency protection.
+   * Deliberately avoids module-level Promise locks so requests remain strictly isolated
+   * in Cloudflare Workers.
    */
   async updatePartReceivedQuantity(
     deliveryId: string,
@@ -1855,28 +1860,7 @@ export class PalletTrackDbService {
     businessId: string
   ) {
     const bizId = this.requireBusinessId(businessId);
-    const lockKey = `${bizId}:${deliveryId}:${partId}`;
-    const prevLock = PalletTrackDbService.partReceiveLocks.get(lockKey) || Promise.resolve();
-
-    let releaseLock!: () => void;
-    const currentLock = new Promise<void>((resolve) => {
-      releaseLock = resolve;
-    });
-    PalletTrackDbService.partReceiveLocks.set(
-      lockKey,
-      prevLock.then(() => currentLock).catch(() => currentLock)
-    );
-
-    await prevLock.catch(() => {});
-
-    try {
-      return await this.executeUpdatePartReceivedQuantityAtomic(deliveryId, partId, input, bizId);
-    } finally {
-      releaseLock();
-      if (PalletTrackDbService.partReceiveLocks.get(lockKey) === currentLock) {
-        PalletTrackDbService.partReceiveLocks.delete(lockKey);
-      }
-    }
+    return await this.executeUpdatePartReceivedQuantityAtomic(deliveryId, partId, input, bizId);
   }
 
   /**
@@ -2533,14 +2517,6 @@ export class PalletTrackDbService {
     return { deleted: true, id: groupId, name: existing.name };
   }
 
-  private normalizePartMatchCode(raw: string): string {
-    return String(raw || '')
-      .trim()
-      .toUpperCase()
-      .replace(/^P(?:ART)?\s*[:#-]?\s*/i, '')
-      .trim();
-  }
-
   /**
    * Scan a part code against a manually curated Docket Group.
    * Strictly tenant-scoped to `businessId`.
@@ -2576,7 +2552,7 @@ export class PalletTrackDbService {
       };
     }
 
-    const cleanCode = String(input.code || '').trim();
+    const cleanCode = sanitizeScannedPayload(input.code);
     if (!cleanCode) {
       throw new Error('Scanned code is required.');
     }
@@ -2651,10 +2627,6 @@ export class PalletTrackDbService {
       .all<DeliveryPartRow>();
 
     const delById = new Map((deliveriesRes.results || []).map((d) => [d.id, d]));
-    const normUpper = cleanCode.toUpperCase();
-    const normCode = this.normalizePartMatchCode(cleanCode);
-    const barcodeIdxMatch = cleanCode.match(/^\d{4,10}-(\d{1,5})$/);
-    const docketNoSuffix = barcodeIdxMatch ? String(parseInt(barcodeIdxMatch[1], 10)) : null;
 
     type CandidateMatch = {
       deliveryId: string;
@@ -2665,51 +2637,28 @@ export class PalletTrackDbService {
       matchedMode: 'exact-part' | 'exact-description' | 'docket-no' | 'exact-item';
     };
 
-    const genericDescriptions = new Set([
-      'LASER CUT PART',
-      'UNSPECIFIED PART',
-      'UNLISTED PART',
-      'PART',
-      'N/A',
-      'NONE',
-    ]);
+    const canonicalInputs = (partsRes.results || [])
+      .filter((part) => delById.has(part.delivery_id))
+      .map((part) => ({
+        id: part.id,
+        partNumber: part.part_number,
+        itemNumber: part.item_number,
+        docketLineIndex: part.docket_line_index,
+        description: part.description,
+        revision: part.revision,
+        row: part,
+        del: delById.get(part.delivery_id)!,
+      }));
 
-    const candidates: CandidateMatch[] = [];
-    for (const part of partsRes.results || []) {
-      const del = delById.get(part.delivery_id);
-      if (!del) continue;
-      const pNorm = this.normalizePartMatchCode(part.part_number);
-      const pRawUpper = String(part.part_number || '').trim().toUpperCase();
-      const descRawUpper = String(part.description || '').trim().toUpperCase().replace(/\s+/g, ' ');
-      const descNorm = this.normalizePartMatchCode(part.description || '');
-      const itemNorm = String(part.item_number || '').trim();
-
-      let matchedMode: CandidateMatch['matchedMode'] | null = null;
-      if (pRawUpper === normUpper || (normCode && pNorm === normCode)) {
-        matchedMode = 'exact-part';
-      } else if (docketNoSuffix && itemNorm === docketNoSuffix) {
-        matchedMode = 'docket-no';
-      } else if (itemNorm === cleanCode) {
-        matchedMode = 'exact-item';
-      } else if (
-        descRawUpper &&
-        !genericDescriptions.has(descRawUpper) &&
-        (descRawUpper === normUpper || (normCode.length >= 4 && descNorm === normCode))
-      ) {
-        matchedMode = 'exact-description';
-      }
-
-      if (matchedMode) {
-        candidates.push({
-          deliveryId: del.id,
-          docketNumber: del.docket_number,
-          deliveryName: del.name || undefined,
-          supplier: del.supplier,
-          part,
-          matchedMode,
-        });
-      }
-    }
+    const matchedCanonical = matchPartsListCanonical(canonicalInputs, cleanCode);
+    const candidates: CandidateMatch[] = matchedCanonical.map(({ part: item, matchMode }) => ({
+      deliveryId: item.del.id,
+      docketNumber: item.del.docket_number,
+      deliveryName: item.del.name || undefined,
+      supplier: item.del.supplier,
+      part: item.row,
+      matchedMode: matchMode,
+    }));
 
     if (candidates.length === 0) {
       return {
@@ -2941,21 +2890,19 @@ export class PalletTrackDbService {
   // ==========================================
 
   private static verifiedDbs = new WeakSet<D1Database>();
-  private static inFlightSchemaInit = new WeakMap<D1Database, Promise<void>>();
+  private schemaInitPromise: Promise<void> | null = null;
 
   async ensureSchemaReady(): Promise<void> {
     if (PalletTrackDbService.verifiedDbs.has(this.db)) return;
 
-    const existingPromise = PalletTrackDbService.inFlightSchemaInit.get(this.db);
-    if (existingPromise) {
-      return existingPromise;
+    if (this.schemaInitPromise) {
+      return this.schemaInitPromise;
     }
 
-    const initPromise = this.runSchemaBootstrap().finally(() => {
-      PalletTrackDbService.inFlightSchemaInit.delete(this.db);
+    this.schemaInitPromise = this.runSchemaBootstrap().finally(() => {
+      this.schemaInitPromise = null;
     });
-    PalletTrackDbService.inFlightSchemaInit.set(this.db, initPromise);
-    return initPromise;
+    return this.schemaInitPromise;
   }
 
   private async probeSchemaColumns(): Promise<boolean> {

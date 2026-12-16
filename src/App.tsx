@@ -364,11 +364,18 @@ export function App() {
         if (!target) return;
         setActiveDeliveryId(target.id);
         setActiveDelivery(target);
+      } else if (scope.mode === 'group') {
+        refreshGroups().catch(() => {});
+      }
+      if (hasActiveBusinessWorkspace) {
+        syncDeliveriesFromCentralDatabase()
+          .then(() => reloadDelivery())
+          .catch(() => {});
       }
       setScanContext(scope);
       setActiveTab('scanner');
     },
-    [activeDelivery]
+    [activeDelivery, hasActiveBusinessWorkspace, refreshGroups, reloadDelivery]
   );
 
   const getGroupsForDelivery = useCallback(
@@ -532,6 +539,11 @@ export function App() {
       );
       setIsTestSheetOpen(false);
       setExternalPendingQuantity(result.pendingQuantityConfirmation);
+      setScanContext({
+        mode: 'delivery',
+        deliveryId: activeDelivery.id,
+        returnTab: 'checklist',
+      });
       setActiveTab('scanner');
       return;
     }
@@ -733,8 +745,13 @@ export function App() {
         {activeTab === 'dashboard' && (
           <DeliveryDashboard
             deliveries={deliveries}
+            groups={groups}
             onNavigateToOrders={() => setActiveTab('orders')}
             onNavigateToGroups={() => setActiveTab('groups')}
+            onOpenGroup={(groupId) => {
+              setSelectedGroupId(groupId);
+              setActiveTab('groups');
+            }}
             onNavigateToReports={() => setActiveTab('reports')}
             onOpenSettings={() => setIsSettingsOpen(true)}
             onOpenUserManagement={openUserManagement}

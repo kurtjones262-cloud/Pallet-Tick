@@ -42,9 +42,11 @@ import {
   findMatchingPartsInDelivery,
   findMatchingPartsInGroup,
   commitScanPartAuthoritative,
+  syncDeliveriesFromCentralDatabase,
 } from '../utils/storage';
 import {
   apiScanGroupPart,
+  apiGetGroup,
   isBackendOnline,
   getStoredUser,
   syncScanningSessionsWithCentralDb,
@@ -515,14 +517,103 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   const scanScopeRef = useRef(scanScope);
   scanScopeRef.current = scanScope;
 
-  const groupRef = useRef(group);
-  groupRef.current = group;
+  const [fetchedGroup, setFetchedGroup] = useState<DocketGroup | null>(null);
+  const resolvedGroup = group || (scanScope?.mode === 'group' && fetchedGroup?.id === scanScope.groupId ? fetchedGroup : null);
+
+  const groupRef = useRef(resolvedGroup);
+  groupRef.current = resolvedGroup;
 
   const groupDeliveriesRef = useRef<Delivery[]>(groupDeliveries);
   groupDeliveriesRef.current = groupDeliveries;
 
   const onUpdateDeliveryRef = useRef(onUpdateDelivery);
   onUpdateDeliveryRef.current = onUpdateDelivery;
+
+  // Hydrate fresh deliveries and group metadata on scanner open/scope switch so edits or new parts
+  // from other devices/views are always reflected before matching.
+  useEffect(() => {
+    let active = true;
+    if (!isBackendOnline()) return;
+
+    syncDeliveriesFromCentralDatabase().catch(() => {});
+
+    if (scanScope?.mode === 'group' && scanScope.groupId) {
+      apiGetGroup(scanScope.groupId)
+        .then((freshGroup) => {
+          if (active && freshGroup) {
+            setFetchedGroup(freshGroup);
+          }
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      active = false;
+    };
+  }, [scanScope?.mode, scanScope?.mode === 'group' ? scanScope.groupId : scanScope?.deliveryId]);
+
+  const getLiveScopedContext = useCallback((): {
+    isGroupMode: boolean;
+    scopedGroup: DocketGroup | null;
+    scopedDeliveries: Delivery[];
+  } => {
+    const storedMap = new Map<string, Delivery>(
+      getStoredDeliveries().map((d) => [d.id, d])
+    );
+    const pickFresher = (propDel: Delivery): Delivery => {
+      const stored = storedMap.get(propDel.id);
+      if (!stored) return propDel;
+      const propVer = propDel.version ?? 1;
+      const storedVer = stored.version ?? 1;
+      if (storedVer !== propVer) {
+        return storedVer > propVer ? stored : propDel;
+      }
+      const propTs = propDel.updatedAt ? Date.parse(propDel.updatedAt) || 0 : 0;
+      const storedTs = stored.updatedAt ? Date.parse(stored.updatedAt) || 0 : 0;
+      return storedTs > propTs ? stored : propDel;
+    };
+
+    const scope = scanScopeRef.current;
+    if (scope?.mode === 'group') {
+      const scopedGroup = groupRef.current;
+      const byId = new Map<string, Delivery>();
+      for (const gd of groupDeliveriesRef.current) {
+        byId.set(gd.id, pickFresher(gd));
+      }
+      if (scopedGroup && Array.isArray(scopedGroup.deliveryIds)) {
+        for (const id of scopedGroup.deliveryIds) {
+          if (!byId.has(id)) {
+            const fromStore = storedMap.get(id);
+            if (fromStore) byId.set(id, fromStore);
+          }
+        }
+      }
+      return {
+        isGroupMode: true,
+        scopedGroup,
+        scopedDeliveries: Array.from(byId.values()),
+      };
+    }
+
+    const targetId = scope?.mode === 'delivery' ? scope.deliveryId : deliveryRef.current?.id;
+    const propDelivery = deliveryRef.current;
+    let resolvedDelivery: Delivery | null = propDelivery ? pickFresher(propDelivery) : null;
+    if (targetId) {
+      const fromStore = storedMap.get(targetId);
+      if (fromStore) {
+        resolvedDelivery =
+          resolvedDelivery && resolvedDelivery.id === targetId
+            ? pickFresher(resolvedDelivery)
+            : fromStore;
+      }
+    }
+
+    return {
+      isGroupMode: false,
+      scopedGroup: null,
+      scopedDeliveries: resolvedDelivery ? [resolvedDelivery] : [],
+    };
+  }, []);
 
   const appendDiagnosticLog = useCallback(
     (category: DiagnosticCategory, message: string) => {
@@ -900,15 +991,8 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         }
       }
 
-      const isGroupMode =
-        scanScopeRef.current?.mode === 'group' && Boolean(groupRef.current);
-      const currentDelivery = deliveryRef.current;
-      const scopedGroup = groupRef.current;
-      const scopedDeliveries = isGroupMode
-        ? groupDeliveriesRef.current
-        : currentDelivery
-        ? [currentDelivery]
-        : [];
+      const { isGroupMode, scopedGroup, scopedDeliveries } = getLiveScopedContext();
+      const currentDelivery = scopedDeliveries[0] || deliveryRef.current;
 
       if (scopedDeliveries.length === 0) return;
 
@@ -1075,7 +1159,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       activeScanConfirmationRef.current = newScanData;
       setActiveScanConfirmation(newScanData);
     },
-    [appendDiagnosticLog, appSettings, rejectUnscopedCode, triggerDuplicateWarning]
+    [appendDiagnosticLog, appSettings, getLiveScopedContext, rejectUnscopedCode, triggerDuplicateWarning]
   );
 
   /**
@@ -1085,13 +1169,17 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   const handleSaveAndScanNext = useCallback(
     async (payload: ConfirmedScanPayload) => {
       const activeConfirm = activeScanConfirmationRef.current;
-      const isGroupMode =
-        scanScopeRef.current?.mode === 'group' && Boolean(groupRef.current);
+      const { isGroupMode, scopedGroup, scopedDeliveries } = getLiveScopedContext();
+      const activeGroupId =
+        scopedGroup?.id ||
+        (scanScopeRef.current?.mode === 'group' ? scanScopeRef.current.groupId : null);
 
       const currentDelivery =
         (activeConfirm?.targetDeliveryId
-          ? groupDeliveriesRef.current.find((d) => d.id === activeConfirm.targetDeliveryId)
-          : undefined) || deliveryRef.current;
+          ? scopedDeliveries.find((d) => d.id === activeConfirm.targetDeliveryId)
+          : undefined) ||
+        scopedDeliveries[0] ||
+        deliveryRef.current;
 
       if (!currentDelivery && !isGroupMode) return;
 
@@ -1112,10 +1200,10 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       setActiveScanConfirmation(null);
 
       // Group Scan Path -> authoritative group scan endpoint
-      if (isGroupMode && groupRef.current) {
+      if (isGroupMode && activeGroupId) {
         try {
-          const idempotencyKey = `gscan_${groupRef.current.id}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-          const res = await apiScanGroupPart(groupRef.current.id, {
+          const idempotencyKey = `gscan_${activeGroupId}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+          const res = await apiScanGroupPart(activeGroupId, {
             scannedCode: payload.rawCode || payload.partNumber,
             scannedVia: scanMethodToCodeType,
             receivedQuantity: payload.quantity,
@@ -1307,7 +1395,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
         setScanFeedback(null);
       }, 3500);
     },
-    [appSettings, rejectUnscopedCode, triggerVisualFlash, triggerDuplicateWarning]
+    [appSettings, getLiveScopedContext, rejectUnscopedCode, triggerVisualFlash, triggerDuplicateWarning]
   );
 
   /**
@@ -1730,13 +1818,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       const t0 = performance.now();
 
       try {
-        const isGroupMode =
-          scanScopeRef.current?.mode === 'group' && Boolean(groupRef.current);
-        const scopedDeliveries = isGroupMode
-          ? groupDeliveriesRef.current
-          : deliveryRef.current
-          ? [deliveryRef.current]
-          : [];
+        const { isGroupMode, scopedDeliveries } = getLiveScopedContext();
         const partsPool = scopedDeliveries.flatMap((d) => d.parts || []);
 
         const result = await recognizePalletLabelWithGemini(
@@ -2298,13 +2380,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       }
 
       // 2. Run Gemini Vision pallet label OCR on the cropped camera frame
-      const isGroupMode =
-        scanScopeRef.current?.mode === 'group' && Boolean(groupRef.current);
-      const scopedDeliveries = isGroupMode
-        ? groupDeliveriesRef.current
-        : deliveryRef.current
-        ? [deliveryRef.current]
-        : [];
+      const { isGroupMode, scopedDeliveries } = getLiveScopedContext();
       const partsPool = scopedDeliveries.flatMap((d) => d.parts || []);
 
       const t0 = performance.now();
@@ -2611,13 +2687,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       }
 
       // 2. Run Gemini Vision pallet label OCR on picked file
-      const isGroupMode =
-        scanScopeRef.current?.mode === 'group' && Boolean(groupRef.current);
-      const scopedDeliveries = isGroupMode
-        ? groupDeliveriesRef.current
-        : deliveryRef.current
-        ? [deliveryRef.current]
-        : [];
+      const { isGroupMode, scopedDeliveries } = getLiveScopedContext();
       const partsPool = scopedDeliveries.flatMap((d) => d.parts || []);
 
       const t0 = performance.now();
@@ -3238,13 +3308,22 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       {/* ============================================================ */}
       {activeScanConfirmation && (
         (() => {
+          const liveCtx = getLiveScopedContext();
           const confirmTargetDelivery =
             (activeScanConfirmation.targetDeliveryId
-              ? groupDeliveries.find((d) => d.id === activeScanConfirmation.targetDeliveryId)
-              : undefined) || delivery;
+              ? liveCtx.scopedDeliveries.find(
+                  (d) => d.id === activeScanConfirmation.targetDeliveryId
+                ) ||
+                getStoredDeliveries().find(
+                  (d) => d.id === activeScanConfirmation.targetDeliveryId
+                )
+              : undefined) ||
+            liveCtx.scopedDeliveries[0] ||
+            delivery;
           if (!confirmTargetDelivery) return null;
           return (
             <ScanConfirmationModal
+              key={`${activeScanConfirmation.rawCode}::${activeScanConfirmation.matchedPart?.id || 'unlisted'}::${activeScanConfirmation.targetDeliveryId || confirmTargetDelivery.id}`}
               scan={activeScanConfirmation}
               delivery={confirmTargetDelivery}
               onSaveAndScanNext={handleSaveAndScanNext}
@@ -3265,8 +3344,15 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           ).size;
           const isMultiDocket = distinctDeliveryCount > 1;
           const firstCand = groupConflictModal.candidates[0];
+          const liveCtx = getLiveScopedContext();
           const targetPool =
-            scanScope?.mode === 'group' ? groupDeliveries : delivery ? [delivery] : [];
+            liveCtx.scopedDeliveries.length > 0
+              ? liveCtx.scopedDeliveries
+              : scanScope?.mode === 'group'
+              ? groupDeliveries
+              : delivery
+              ? [delivery]
+              : [];
 
           return (
             <div

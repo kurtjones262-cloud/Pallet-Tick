@@ -650,11 +650,6 @@ export const DocketOcrReviewModal: React.FC<DocketOcrReviewModalProps> = ({
     if (isSaving || isSavingRef.current) return;
     setRetryOcrError(null);
 
-    if (drafts.length > 1 && groupIntoOneDelivery && !deliveryGroupName.trim()) {
-      setRetryOcrError('Please enter a Delivery Name to group these invoices together.');
-      return;
-    }
-
     // Validate all separated dockets before committing any
     const seenBatchDockets = new Set<string>();
     for (let dIdx = 0; dIdx < drafts.length; dIdx++) {
@@ -763,10 +758,11 @@ export const DocketOcrReviewModal: React.FC<DocketOcrReviewModalProps> = ({
           dataUrl: p.dataUrl,
         }));
 
+        const isAutoGroupedBatch = drafts.length > 1 && groupIntoOneDelivery;
         const newDelivery: Delivery = {
           id: deliveryId,
           docketNumber: draft.docketNumber.trim().toUpperCase(),
-          name: draft.name.trim().slice(0, 120) || undefined,
+          name: isAutoGroupedBatch ? undefined : draft.name.trim().slice(0, 120) || undefined,
           supplier: draft.supplier.trim() || SUPPLIER_RULES[draft.supplierRule].name,
           supplierProfile: draft.supplierRule,
           deliveryDate: draft.deliveryDate,
@@ -1021,7 +1017,7 @@ export const DocketOcrReviewModal: React.FC<DocketOcrReviewModalProps> = ({
                   <span>Group all {drafts.length} invoices as 1 Delivery</span>
                 </span>
                 <span className="block text-[11px] text-zinc-600 mt-0.5">
-                  Scanner recognizes parts across all {drafts.length} invoices together, while each invoice keeps its own docket # and PDF.
+                  Scanner works across all {drafts.length} invoices together. Name the group here — individual invoices can be named later in the Groups tab.
                 </span>
               </label>
             </div>
@@ -1032,20 +1028,36 @@ export const DocketOcrReviewModal: React.FC<DocketOcrReviewModalProps> = ({
                   htmlFor="review-delivery-group-name"
                   className="text-[10px] font-mono uppercase text-zinc-600 font-semibold whitespace-nowrap shrink-0"
                 >
-                  Delivery Name
+                  Group Name
                 </label>
-                <input
-                  id="review-delivery-group-name"
-                  type="text"
-                  maxLength={120}
-                  value={deliveryGroupName}
-                  onChange={(e) => {
-                    setHasEditedDeliveryGroupName(true);
-                    setDeliveryGroupName(e.target.value);
-                  }}
-                  placeholder="e.g. Morning Delivery Batch"
-                  className="w-full h-8 px-2.5 text-xs font-semibold bg-white border border-emerald-300 focus:border-[#059669] rounded-[4px] text-[#18181B] outline-none"
-                />
+                <div className="relative w-full">
+                  <input
+                    id="review-delivery-group-name"
+                    type="text"
+                    maxLength={120}
+                    value={deliveryGroupName}
+                    onFocus={(e) => e.currentTarget.select()}
+                    onChange={(e) => {
+                      setHasEditedDeliveryGroupName(true);
+                      setDeliveryGroupName(e.target.value);
+                    }}
+                    placeholder={buildSuggestedDeliveryGroupName(drafts)}
+                    className="w-full h-8 px-2.5 pr-7 text-xs font-semibold bg-white border border-emerald-300 focus:border-[#059669] rounded-[4px] text-[#18181B] outline-none"
+                  />
+                  {deliveryGroupName && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setHasEditedDeliveryGroupName(true);
+                        setDeliveryGroupName('');
+                      }}
+                      title="Clear group name"
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700 p-0.5 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
               </div>
             )}
           </div>
@@ -1174,22 +1186,28 @@ export const DocketOcrReviewModal: React.FC<DocketOcrReviewModalProps> = ({
           <div className="flex-1 flex flex-col overflow-y-auto">
             {/* Header Metadata Form */}
             <div className="p-3.5 bg-white border-b border-[#E4E3DE] space-y-2.5 text-xs">
-              <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5">
-                <div>
-                  <label className="text-[10px] font-mono uppercase text-zinc-400 block mb-1">
-                    Docket Name (Optional)
-                  </label>
-                  <input
-                    type="text"
-                    maxLength={120}
-                    value={activeDraft.name}
-                    onChange={(e) =>
-                      updateActiveDraft((d) => ({ ...d, name: e.target.value }))
-                    }
-                    placeholder="e.g. Frame Pack 1"
-                    className="w-full h-8 px-2.5 text-xs font-medium bg-white border border-[#E4E3DE] focus:border-zinc-500 rounded-[3px] text-[#18181B] outline-none"
-                  />
-                </div>
+              <div
+                className={`grid grid-cols-2 ${
+                  drafts.length > 1 && groupIntoOneDelivery ? 'sm:grid-cols-5' : 'sm:grid-cols-6'
+                } gap-2.5`}
+              >
+                {!(drafts.length > 1 && groupIntoOneDelivery) && (
+                  <div>
+                    <label className="text-[10px] font-mono uppercase text-zinc-400 block mb-1">
+                      Docket Name (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={120}
+                      value={activeDraft.name}
+                      onChange={(e) =>
+                        updateActiveDraft((d) => ({ ...d, name: e.target.value }))
+                      }
+                      placeholder="e.g. Frame Pack 1"
+                      className="w-full h-8 px-2.5 text-xs font-medium bg-white border border-[#E4E3DE] focus:border-zinc-500 rounded-[3px] text-[#18181B] outline-none"
+                    />
+                  </div>
+                )}
 
                 <div>
                   <label className="text-[10px] font-mono uppercase text-zinc-400 block mb-1">
